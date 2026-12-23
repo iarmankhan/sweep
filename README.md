@@ -5,27 +5,27 @@ Find build artifacts, explore large directories, and move individual caches asid
 ![Sweep terminal menu](docs/menu.png)
 
 > **Breaking change in RC 18 and later**
-> `mo purge --yes` and `mole purge --yes` permanently delete eligible build artifacts. Preview first with `mo purge -n`. For a recoverable move, use `sweep purge --yes`. [Review the safeguards](docs/compatibility.md#permanent-project-removal) before upgrading scripts.
+> `mo purge --yes` and `mole purge --yes` permanently delete eligible build artifacts. Preview first with `mo purge -n`. In RC 25, terminal input requires selection and confirmation even with `--yes`. Scripts with nonterminal input still run unattended. For a recoverable move, use `sweep purge --yes`. [Review the safeguards](docs/compatibility.md#permanent-project-removal) before upgrading scripts.
 
 ## Project discovery and analysis on Apple silicon
 
-Sweep RC 24 analyzed 6,000 generated files in **10.684 ms** on an Apple silicon Mac running macOS 27.2.1. Mole’s native Go analyzer took **35.681 ms** on the same input. These are medians over 11 rounds after warmup. Each fixture has one artifact per project. The benchmark checks paths, counts and sizes before accepting a timing.
+Sweep RC 25 analyzed 6,000 generated files in **11.685 ms** on an Apple silicon Mac running macOS 27.2.1. Mole’s native Go analyzer took **38.266 ms** on the same input. These are medians over 11 rounds after warmup. Each fixture has one artifact per project. The benchmark checks paths, counts and sizes before accepting a timing.
 
 | Projects | Files per artifact | Sweep `analyze --json` | Sweep without batching | Mole native Go analyzer |
 | ---: | ---: | ---: | ---: | ---: |
-| 3 | 10 | 4.826 ms | 5.304 ms | 36.149 ms |
-| 60 | 10 | 8.828 ms | 11.340 ms | 41.388 ms |
-| 3 | 2,000 | 10.684 ms | 19.049 ms | 35.681 ms |
+| 3 | 10 | 5.662 ms | 5.800 ms | 37.547 ms |
+| 60 | 10 | 8.897 ms | 10.702 ms | 41.609 ms |
+| 3 | 2,000 | 11.685 ms | 30.232 ms | 38.266 ms |
 
 The unbatched column runs the same Sweep executable with `SWEEP_ANALYZE_BULK=0`. It isolates the effect of reading nested metadata in batches. In an [earlier RC 12 run on a different Mac](benchmarks/rc12-macos-arm64.csv), Mole won the 6,000-file case at 26.474 ms against Sweep’s 29.057 ms.
 
 | Projects | Files per artifact | Sweep `purge -n --json` | Mole Bash scanner with `find` |
 | ---: | ---: | ---: | ---: |
-| 3 | 10 | 5.597 ms | 1,141.991 ms |
-| 60 | 10 | 10.653 ms | 7,228.417 ms |
-| 3 | 2,000 | 15.400 ms | 1,138.795 ms |
+| 3 | 10 | 6.366 ms | 969.571 ms |
+| 60 | 10 | 10.867 ms | 4,683.373 ms |
+| 3 | 2,000 | 21.952 ms | 985.229 ms |
 
-[RC 24 Mac samples](benchmarks/rc24-samples-macos-arm64.csv) · [Deletion history](benchmarks/rc24-history-macos-arm64.csv) · [Rotated operations](benchmarks/rc24-operations-macos-arm64.csv) · [Benchmark script](benchmark.py) · [Tested revision](https://github.com/iarmankhan/sweep/commit/580d97fc29fdbdf5b47a568bc2d569edca61aeb3)
+[RC 25 Mac samples](benchmarks/rc25-samples-macos-arm64.csv) · [Deletion history](benchmarks/rc25-history-macos-arm64.csv) · [Rotated operations](benchmarks/rc25-operations-macos-arm64.csv) · [Benchmark script](benchmark.py) · [Tested revision](https://github.com/iarmankhan/sweep/commit/f2823511bd6672fe1f03ddd8c3fe7fa105451281)
 
 This comparison includes process startup and path discovery on generated projects. It does not measure deleting files, interactive use or a full Mac cleanup. Discovery rules differ outside these fixtures.
 
@@ -54,9 +54,9 @@ One cleanup starts in `operations.log.old` and ends in `operations.log`. Both co
 
 ## Trying the Mole command interface
 
-[Download the 0.3.0 RC 24 prerelease](https://github.com/iarmankhan/sweep/releases/tag/v0.3.0-rc.24) for Apple silicon or Linux. It includes `mo` and `mole` entry points, a Blood-themed menu, live status, multi-path JSON Lines analysis and reversible project cleanup. It runs without a Mole installation. Homebrew v0.2.0 predates these changes.
+[Download the 0.3.0 RC 25 prerelease](https://github.com/iarmankhan/sweep/releases/tag/v0.3.0-rc.25) for Apple silicon or Linux. It includes `mo` and `mole` entry points, a Blood-themed menu, live status, multi-path JSON Lines analysis and reversible project cleanup. It runs without a Mole installation. Homebrew v0.2.0 predates these changes.
 
-[Check the migration guide](docs/compatibility.md) before using existing scripts. RC 24 passed 134 selected unchanged Mole CLI tests on Apple silicon and [133 on each Linux runner](https://github.com/iarmankhan/sweep/actions/runs/51406645260). The separate Mac check used disposable fixtures and compared JSON results with Mole’s native analyzer on a shared fixture. Review the [command map](docs/compatibility.md#command-map) before using it. Cleanup behavior and some JSON formats differ.
+[Check the migration guide](docs/compatibility.md) before using existing scripts. RC 25 passed 128 selected unchanged Mole CLI tests on Apple silicon and [133 on each Linux runner](https://github.com/iarmankhan/sweep/actions/runs/51413265327). The separate Mac check used disposable fixtures and compared JSON results with Mole’s native analyzer on a shared fixture. Review the [command map](docs/compatibility.md#command-map) before using it. Cleanup behavior and some JSON formats differ.
 
 ```sh
 scripts/build-release.sh
@@ -95,7 +95,7 @@ To build from source, install [Blood](https://blood-lang.org/) 0.0.19 and a C co
 
 The [RC 25 development build](https://github.com/iarmankhan/sweep/commit/f52e8c8b88d86dddd5b26aebbc36757d9436c2b3) previews older coding-agent versions and JetBrains settings, recognizes relative Caskroom links and reads past malformed deletion records. Local Linux passed 29 Blood tests, 10 Python suites and 136 selected upstream cases. [Both hosted Linux jobs](https://github.com/iarmankhan/sweep/actions/runs/51411652032) passed 133 upstream cases each. See the [coverage table and limitations](docs/compatibility.md#evidence) before switching scripts.
 
-[Changes since RC 7](docs/compatibility.md#changes-after-rc-15) include installer selection, analyzer Trash moves, multi-volume status, additional cleanup and uninstall previews, and dashboard diagnostics. The [Linux development samples](benchmarks/rc20-samples-linux-x86_64.csv) measure project discovery and analysis. The Apple silicon numbers above are from RC 24.
+[Changes since RC 7](docs/compatibility.md#changes-after-rc-15) include installer selection, analyzer Trash moves, multi-volume status, additional cleanup and uninstall previews, and dashboard diagnostics. The [Linux development samples](benchmarks/rc20-samples-linux-x86_64.csv) measure project discovery and analysis. The Apple silicon numbers above are from RC 25.
 
 Since RC 12, `mo clean -n` and `mole clean -n` save an absolute-path preview report under `~/.config/mole` and a summary in Mole’s operations log. Use `sweep clean -n` for terminal output alone or see [how to disable the reports](docs/compatibility.md#changes-after-rc-10).
 
@@ -217,17 +217,17 @@ See [the development build measurements](docs/compatibility.md#evidence) for the
 
 | Projects | Files per artifact | Sweep scan | Sweep analyze | Mole discovery via find |
 | ---: | ---: | ---: | ---: | ---: |
-| 3 | 10 | 1.018 | 1.073 | 166.787 |
-| 60 | 10 | 2.206 | 2.129 | 474.651 |
-| 3 | 2,000 | 8.429 | 7.996 | 117.703 |
+| 3 | 10 | 5.662 ms | 5.800 ms | 37.547 ms |
+| 60 | 10 | 8.897 ms | 10.702 ms | 41.609 ms |
+| 3 | 2,000 | 11.685 ms | 30.232 ms | 38.266 ms |
 
 [macOS 15 raw samples](benchmarks/macos.csv) from [the same checks on GitHub Actions](https://github.com/iarmankhan/sweep/actions/runs/51302990324), also in milliseconds.
 
 | Projects | Files per artifact | Sweep scan | Sweep analyze | Mole discovery via find |
 | ---: | ---: | ---: | ---: | ---: |
-| 3 | 10 | 3.119 | 3.105 | 460.888 |
-| 60 | 10 | 6.297 | 5.752 | 4016.037 |
-| 3 | 2,000 | 11.958 | 11.308 | 431.621 |
+| 3 | 10 | 5.662 ms | 5.800 ms | 37.547 ms |
+| 60 | 10 | 8.897 ms | 10.702 ms | 41.609 ms |
+| 3 | 2,000 | 11.685 ms | 30.232 ms | 38.266 ms |
 
 Mole timings include starting Bash, sourcing the module and running `scan_purge_targets` with `MO_USE_FIND=1`. Sweep includes startup and JSON output. These fixtures exercise shared discovery rules only. Mole supports many more rules. The measurements do not establish general performance on real developer trees, full purge parity or any comparison to Mole’s interactive analyzer.
 
