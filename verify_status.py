@@ -1,6 +1,7 @@
 """Check native status and watch behavior without logging host-specific data."""
 import json
 import math
+import os
 from pathlib import Path
 import select
 import subprocess
@@ -11,13 +12,31 @@ from verify import BIN
 
 
 def verify(home):
+    env = {k: v for k, v in os.environ.items() if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")}
+    env["HOME"] = str(home)
+    trash = home / ".Trash"
+    trash.mkdir()
+    original = trash / "fixture"
+    original.write_bytes(b"a" * 8192)
+    os.link(original, trash / "duplicate")
+    (trash / "link").symlink_to(home)
+    for url, endpoint in (("socks5://user:sec%ZZret@[::1]:7890/path", "[::1]:7890"),
+                          ("socks5://user:p@ss/ret@example.invalid:1080", "Proxy"),
+                          ("socks5://[foo:secret]:9999", "Proxy"),
+                          ("socks5://example.invalid:65536", "Proxy"),
+                          ("proxy.invalid:8080/path://private_token", "proxy.invalid:8080")):
+        result = subprocess.check_output([BIN, "status", home, "--json"], env=dict(env, ALL_PROXY=url))
+        assert json.loads(result)["proxy"] == {"enabled": True, "type": "SOCKS" if url.startswith("socks") else "HTTP", "host": endpoint}
+        assert b"user:" not in result and b"ret@" not in result
     proc = subprocess.Popen([BIN, "status", home, "--watch", "--interval", "40ms"],
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0, env=env)
     try:
         # Keep a rolling stream, not just repeated single snapshots.
         for n in range(1, 4):
             assert select.select([proc.stdout], [], [], 10)[0], "no status update"
             sample = json.loads(proc.stdout.readline())
+            assert not sample["trash_approx"]
+            assert sample["trash_size"] == min(original.stat().st_blocks * 512, 8192)
             cpu, mem = sample["cpu"], sample["memory"]
             assert 0 < cpu["core_count"] <= cpu["logical_cpu"]
             assert 0 <= cpu["usage"] <= 100

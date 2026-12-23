@@ -161,6 +161,58 @@ def purge_discovery(home):
     assert snapshot(home) == before
 
 
+def purge_build_outputs(home):
+    home.mkdir(mode=0o700)
+    # SwiftPM packages and index builds retain their own source repositories.
+    swift = home / "dev/client"
+    put(swift / "Package.swift")
+    put(swift / ".build/checkouts/lib/.git/HEAD", b"checkout")
+    put(swift / ".build/index-build/repositories/dep/ref", b"keep")
+    put(swift / ".build/index-build/arm64-apple-macosx/obj", b"123")
+    put(swift / ".build/out/bin", b"4567")
+    tag = b"Signature: 8a477f597d28d172789f06886806bc55\n# "
+    # A custom scratch path can also look like a movable Rust target.
+    put(swift / "Cargo.toml")
+    put(swift / "target/CACHEDIR.TAG", tag + b"Swift Package Manager")
+    put(swift / "target/repositories/dep/ref", b"keep")
+    put(swift / "target/out/bin", b"abc")
+    swift.chmod(0o700)
+    (swift / "target").chmod(0o700)
+    put(swift / "scratch/CACHEDIR.TAG", tag + b"Swift Package Manager")
+    put(swift / "scratch/repositories/dep/ref", b"keep")
+    put(swift / "scratch/out/bin", b"89")
+    cargo = tag + b"created by cargo"
+    put(swift / "custom/CACHEDIR.TAG", cargo)
+    put(swift / "backup/CACHEDIR.TAG", tag + b"exclude from backups")
+    put(swift / "late/CACHEDIR.TAG", tag + b"x" * 1024 + b"created by cargo")
+    (swift / "linked").mkdir()
+    (swift / "linked/CACHEDIR.TAG").symlink_to(swift / "custom/CACHEDIR.TAG")
+    env = dict(os.environ, HOME=str(home))
+    before = snapshot(home)
+    data = json.loads(subprocess.check_output([BIN, "purge", "-n", "--json"], env=env))
+    assert data["errors"] == 0 and data["bytes"] == len(cargo) + 12
+    assert {Path(row["path"]).relative_to(swift).as_posix() for row in data["items"]} == {
+        ".build/index-build/arm64-apple-macosx", ".build/out", "scratch/out", "target/out", "custom"}
+    assert all(row["review_only"] for row in data["items"])
+    refused = subprocess.run([BIN, "quarantine", swift / "target"], env=env, capture_output=True)
+    assert refused.returncode and b"protected" in refused.stderr, refused
+    subprocess.run([BIN, "purge", "--yes"], env=env, check=True, capture_output=True)
+    assert snapshot(home) == before
+
+    # A configured search root can overlap a normally movable user cache.
+    roots = home / ".config/mole/purge_paths"
+    put(roots, b"~/.cache\n")
+    roots.chmod(0o600)
+    cache = home / ".cache/uv"
+    put(cache / "CACHEDIR.TAG", cargo)
+    cache.parent.chmod(0o700)
+    cache.chmod(0o700)
+    [row] = json.loads(subprocess.check_output([BIN, "purge", "-n", "--json"], env=env))["items"]
+    assert row["review_only"] and row["path"] == str(cache)
+    refused = subprocess.run([BIN, "quarantine", cache, "--apply"], env=env, capture_output=True)
+    assert refused.returncode and b"protected" in refused.stderr and cache.is_dir(), refused
+
+
 def inventory(root):
     # Recognize only exact cache roots, leaving nearby user data alone.
     home = root / "profile"
@@ -282,6 +334,7 @@ if __name__ == "__main__":
             (physical / "link").unlink()
         check(physical)
         purge_discovery(physical / "discovery")
+        purge_build_outputs(physical / "outputs")
         if sys.platform.startswith("linux"):
             overview(physical / "overview")
         inventory(Path(tmp).resolve())

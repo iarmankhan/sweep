@@ -73,3 +73,70 @@ pub fn cache_path(home: str, path: str) -> bool {
     let .Some(Task.Size) = cache_task(relative, 0) else { return false }
     true
 }
+
+// A backup-exclusion tag by itself says nothing about whether data is
+// rebuildable. Only recognize an explicit tool signature in the first KiB.
+@derive(Copy)
+priv enum BuildTag { Unknown, SwiftPM, Cargo }
+
+priv fn build_tag(dir: u64) -> BuildTag needs { Directory } {
+    let fd = Directory.slim_open(dir, "CACHEDIR.TAG")
+    if fd < 0 { return .Unknown }
+    defer Directory.slim_close(fd)
+    let buf = std.bytes.Bytes.zeroed(1024)
+    let n = Directory.slim_read(fd, 0, mut buf.slice_mut(0, 1024))
+    if n <= 0 { return .Unknown }
+    let text = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch { std.Malformed { .. } => { return .Unknown }, }
+    if !text.starts_with("Signature: 8a477f597d28d172789f06886806bc55") { return .Unknown }
+    if text.contains("Swift Package Manager") { return .SwiftPM }
+    if text.contains("created by cargo") { return .Cargo }
+    .Unknown
+}
+
+// A link, a non-directory or unreadable state never proves the scratch
+// directory is disposable. Keep scanning separate from the candidate walk.
+priv fn swift_dependencies(dir: u64) -> bool needs { Directory } {
+    let stream = Directory.open(dir, ".")
+    if stream == 0 { return true }
+    defer Directory.close(stream)
+    let buf = std.bytes.Bytes.zeroed(1024)
+    let meta: Vec<u64> = [0, 0]
+    loop {
+        let n = Directory.next(stream, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, 2))
+        if n <= 0 { return n < 0 }
+        let name = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+            std.Malformed { .. } => { return true },
+        }
+        if name != "checkouts" && name != "repositories" { continue }
+        if meta[0] != 2 { return true }
+        let child = Directory.open(dir, name)
+        if child == 0 { return true }
+        defer Directory.close(child)
+        if Directory.device(child) != Directory.device(dir) ||
+            Directory.next(child, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, 2)) != 0 { return true }
+    }
+}
+
+// As in Mole's emit_purge_candidate_or_swiftpm_outputs, leave downloaded
+// packages, bare repositories and workspace metadata in place. SourceKit's
+// index-build can resolve its own dependencies one level down.
+priv fn swift_outputs(dir: u64, path: str, depth: u64, index: bool, mut report: Report) needs { Directory, std.sys.Stdio } {
+    let device = Directory.device(dir)
+    for name in ["out", "index-build", "arm64-apple-macosx", "x86_64-apple-macosx",
+                 "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"] {
+        let child = Directory.open(dir, name)
+        if child == 0 { continue }
+        defer Directory.close(child)
+        let target = join(path, name)
+        if device == 0 || Directory.device(child) != device { problem(target, mut report); continue }
+        if name == "index-build" && swift_dependencies(child) {
+            if !index { swift_outputs(child, target, depth + 1, true, mut report) }
+            continue
+        }
+        let errors = report.errors
+        let .Some(size) = walk(child, target, Task.Candidate, depth + 1, mut report) else { continue }
+        if report.errors == errors {
+            report.items.push(Item { path: target, bytes: size, is_dir: true, review_only: true })
+        }
+    }
+}

@@ -95,3 +95,62 @@ test "routed tunnel counts once and disconnected interfaces do not spike history
     let fresh = traffic_rows([wifi], missing, 60000, mut history)
     assert fresh.is_empty() && history.rx_history[2] == 0.0
 }
+
+@derive(std.Json)
+priv struct ProxyStatus { enabled: bool, type: str, host: str }
+
+// Never print the raw proxy string. Credentials may themselves contain @ or
+// invalid URL escapes, and a delimiter before the final @ is ambiguous.
+priv fn proxy_endpoint(raw: str) -> str needs { Directory } {
+    if raw.len() > 4096 { return "Proxy" }
+    let lower = folded(raw)
+    let start = for prefix in ["http://", "https://", "socks://", "socks4://", "socks4a://", "socks5://", "socks5h://"] {
+        if lower.starts_with(prefix) { break prefix.len() }
+    } else { 0u64 }
+    let end = raw.len()
+    for i in start..raw.len() {
+        let c = raw.byte(i)
+        if c == '/' || c == '?' || c == '#' { end = i; break }
+        if c == '@' { start = i + 1 }
+    }
+    if start >= end || raw[end..].contains("@") { return "Proxy" }
+    let host = raw[start..end]
+    let boundary = if host.starts_with("[") {
+        let close = try { host.find("]")? } catch { std.NotFound { .. } => { return "Proxy" }, }
+        if Directory.ipv6(host[1..close]) != 1 { return "Proxy" }
+        close + 1
+    } else {
+        for i in 0..host.len() {
+            let c = host.byte(i)
+            if c == ':' { break i }
+            if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+               c == '.' || c == '-' || c == '_' { continue }
+            return "Proxy"
+        } else { host.len() }
+    }
+    if boundary == 0 { return "Proxy" }
+    if boundary < host.len() {
+        if host.byte(boundary) != ':' { return "Proxy" }
+        let port = positive(host[boundary+1..])
+        if port == 0 || port > 65535 { return "Proxy" }
+    }
+    host.clone()
+}
+
+priv fn proxy_status() -> ProxyStatus needs { std.sys.Env, Directory } {
+    for key in ["https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"] {
+        let .Some(raw) = std.os.env_bytes(key) else { continue }
+        let value = try { raw.to_str()? } catch { std.Malformed { .. } => { continue }, }
+        let url = value.trim()
+        if url.is_empty() { continue }
+        let kind = if folded(url).starts_with("socks") { "SOCKS" } else { "HTTP" }
+        return ProxyStatus { enabled: true, type: kind.clone(), host: proxy_endpoint(url) }
+    }
+    let buf = std.bytes.Bytes.zeroed(4096)
+    let kind = match Directory.proxy(mut buf.slice_mut(0, 4096)) {
+        1 => "SOCKS", 2 => "HTTPS", 3 => "HTTP", 4 => "PAC", 5 => "WPAD", _ => "",
+    }
+    let host = if kind.is_empty() { "" } else if kind == "WPAD" { "Auto Discovery" }
+        else { proxy_endpoint(sample_text(buf, 0, 4096)) }
+    ProxyStatus { enabled: !kind.is_empty(), type: kind.clone(), host: move host }
+}

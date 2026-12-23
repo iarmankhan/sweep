@@ -48,7 +48,7 @@ priv struct Metrics {
     cpu: CpuInfo, gpu: Vec<GpuInfo>, memory: MemoryInfo, disks: Vec<DiskInfo>, hardware: HardwareInfo,
     batteries: Vec<BatteryInfo>, thermal: ThermalInfo, network_history: TrafficHistory,
     health_score: u64, health_score_msg: str,
-    disk_io: Option<Transfer>, network: Vec<Traffic>,
+    trash_size: u64, trash_approx: bool, proxy: ProxyStatus, disk_io: Option<Transfer>, network: Vec<Traffic>,
 }
 
 priv fn interval_ms(raw: str) -> u64 {
@@ -221,7 +221,7 @@ priv fn append_rate(mut samples: Vec<f64>, value: f64) {
 
 // Counters follow status.c. Read one initial sample and use consecutive
 // deltas on later updates, so --watch doesn't pay for a second sampling loop.
-priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, debug: bool) -> u8 needs { Directory, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, debug: bool) -> u8 needs { std.sys.Env, Directory, std.sys.Stdio } fails { std.sys.IoError } {
     if words.len() > 1 { return usage_error("expected at most one volume path") }
     if !watch && !interval.is_empty() { return usage_error("--interval requires --watch") }
     let period = interval_ms(interval)
@@ -240,6 +240,8 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
     let volume = std.bytes.Bytes.zeroed(2176)
     let external = Directory.volume_info(dir, mut volume.slice_mut(0, 2176))
     let history = TrafficHistory {}
+    let proxy = proxy_status()
+    let trash = trash_sample(Directory.clock_ms())
     let before = sample_slots()
     if Directory.metrics(mut before.items.slice_mut(0, 1064), mut text.slice_mut(0, 960)) != 0 {
         std.sys.Stdio.eprintln("sweep: unable to sample system metrics")
@@ -285,6 +287,7 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
                 usage: v[37].to_i64() - 1, core_count: v[38], memory_used: v[39].to_f64()/1048576.0,
                 note: if v[37] == 0 { "Usage unavailable" } else { "" } })
         }
+        if now >= trash.refresh { trash = trash_sample(now) }
         let m = Metrics {
             path: path.clone(), capacity: sizes[0], available: sizes[1],
             host: host, collected_at: time, uptime_seconds: v[5], uptime: up_for(v[5]), platform: platform.trim(), procs: v[23],
@@ -300,7 +303,8 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
             thermal: ThermalInfo { battery_temp: v[29].to_f64()/100.0,
                 adapter_power: v[30].to_f64(), system_power: v[31].to_f64()/1000.0,
                 battery_power: (v[32].to_f64() - v[33].to_f64())/1000.0 },
-            batteries: move batteries, disk_io: move io, network: move network, network_history: history.clone(),
+            trash_size: trash.bytes, trash_approx: trash.approx,
+            proxy: proxy.clone(), batteries: move batteries, disk_io: move io, network: move network, network_history: history.clone(),
         }
         if interactive {
             let screen = Directory.menu_screen()
@@ -329,4 +333,23 @@ test "Mole health thresholds separate normal use from pressure, low space and se
     let busy = health(95.0, 95.0, "critical", 98.0, 1000000000, 200.0, [failing], 1209601)
     assert busy.score == 1
     assert busy.message == "Needs Attention: High CPU, High Memory, Critical Memory, Disk Almost Full, Heavy Disk IO, Battery Service Soon, Restart Recommended"
+}
+
+@derive(Copy)
+priv struct TrashSample { bytes: u64 = 0, approx: bool = false, refresh: u64 }
+
+priv fn trash_sample(now: u64) -> TrashSample needs { Directory, std.sys.Env } {
+    let unknown = TrashSample { approx: true, refresh: now + 30000 }
+    let .Some(base) = home_path() else { return unknown }
+    let path = join(base, ".Trash")
+    let dir = Directory.open(0, path)
+    if dir == 0 { return TrashSample { approx: Directory.probe(path) != 0, refresh: now + 5000 } }
+    defer Directory.close(dir)
+    let device = Directory.device(dir)
+    if device == 0 || Directory.local(dir) != 1 { return unknown }
+    let scan = AnalysisScan { home: "", deadline: now + 2000, details: true, remaining: 100000 }
+    let report = Report { mode: "trash_size" }
+    let _ = analysis_walk(dir, path, device, 0, false, mut scan, mut report)
+    TrashSample { bytes: scan.measured, approx: report.errors != 0,
+        refresh: now + (if report.errors != 0 { 30000u64 } else { 5000u64 }) }
 }

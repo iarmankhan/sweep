@@ -22,6 +22,9 @@ After building from source, run these commands from the checkout. The parenthese
 
 - With no purge configuration, Sweep also checks for project markers in top-level home folders and their immediate children. Discovery stops at six levels under each project root. Extra inferred roots are excluded from unattended `--yes` runs. Explicit `scan` still uses Sweep’s original traversal.
 - `clean -n` recognizes more developer, desktop and browser caches. Review-only paths remain in place. `uninstall -n --with-data` separates shared containers, ByHost preferences and name-only matches from verified bundle data.
+- Xcode DeviceSupport retention and embedded helper data appear in previews. Sweep checks container metadata for UUID-named directories. Shared and inferred matches stay review-only.
+- Purge recognizes Cargo and SwiftPM cache tags. When a SwiftPM build contains checkouts or repositories, Sweep lists individual build outputs for review and keeps the dependencies.
+- Status reports allocated Trash bytes and marks incomplete measurements with `trash_approx`. It reads proxy configuration without fetching PAC files. Redact proxy endpoints before sharing diagnostics.
 - `status --json` shows up to three interfaces. History counts a routed tunnel once even when its carrier is also visible. **Redact hostnames, interface names and IPv4 addresses before sharing status output.**
 
 ## Command map

@@ -3,6 +3,7 @@
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE 1
 #include <CoreFoundation/CoreFoundation.h>
+#include <SystemConfiguration/SystemConfiguration.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/ps/IOPowerSources.h>
 #include <IOKit/ps/IOPSKeys.h>
@@ -578,4 +579,55 @@ int32_t sweep_pause_ms(uint64_t ms) {
     struct timespec delay = { .tv_sec = ms / 1000, .tv_nsec = (ms % 1000) * 1000000 };
     while (nanosleep(&delay, &delay)) if (errno != EINTR) return -1;
     return 0;
+}
+
+// Query configuration only. Never fetch or execute a proxy auto-config URL.
+int32_t sweep_proxy(uint8_t *text, size_t cap) {
+#ifdef __APPLE__
+    if (cap < 2) return 0;
+    CFDictionaryRef config = SCDynamicStoreCopyProxies(NULL);
+    if (!config) return 0;
+    const CFStringRef flags[] = {CFSTR("SOCKSEnable"), CFSTR("HTTPSEnable"), CFSTR("HTTPEnable"),
+                                 CFSTR("ProxyAutoConfigEnable"), CFSTR("ProxyAutoDiscoveryEnable")};
+    const CFStringRef hosts[] = {CFSTR("SOCKSProxy"), CFSTR("HTTPSProxy"), CFSTR("HTTPProxy"),
+                                 CFSTR("ProxyAutoConfigURLString")};
+    const CFStringRef ports[] = {CFSTR("SOCKSPort"), CFSTR("HTTPSPort"), CFSTR("HTTPPort")};
+    int kind = 0;
+    for (int i = 0; i < 5; i++) {
+        CFNumberRef flag = CFDictionaryGetValue(config, flags[i]);
+        int enabled = 0;
+        if (!flag || CFGetTypeID(flag) != CFNumberGetTypeID() ||
+            !CFNumberGetValue(flag, kCFNumberIntType, &enabled) || !enabled) continue;
+        kind = i + 1;
+        if (i == 4) break;
+        CFStringRef host = CFDictionaryGetValue(config, hosts[i]);
+        char raw[4096];
+        if (!host || CFGetTypeID(host) != CFStringGetTypeID() ||
+            !CFStringGetCString(host, raw, sizeof raw, kCFStringEncodingUTF8)) break;
+        int port = 0;
+        CFNumberRef number = i < 3 ? CFDictionaryGetValue(config, ports[i]) : NULL;
+        int n;
+        if (number && CFGetTypeID(number) == CFNumberGetTypeID() &&
+            CFNumberGetValue(number, kCFNumberIntType, &port) && port > 0 && port <= 65535)
+            n = snprintf((char *)text, cap, strchr(raw, ':') && raw[0] != '[' ? "[%s]:%d" : "%s:%d", raw, port);
+        else n = snprintf((char *)text, cap, "%s", raw);
+        if (n < 0 || (size_t)n >= cap) text[0] = 0;
+        break;
+    }
+    CFRelease(config);
+    return kind;
+#else
+    (void)text;
+    (void)cap;
+    return 0;
+#endif
+}
+
+int32_t sweep_ipv6(const uint8_t *raw, size_t len) {
+    char text[INET6_ADDRSTRLEN];
+    struct in6_addr address;
+    if (!len || len >= sizeof text || memchr(raw, 0, len)) return 0;
+    memcpy(text, raw, len);
+    text[len] = 0;
+    return inet_pton(AF_INET6, text, &address) == 1;
 }

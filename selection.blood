@@ -34,7 +34,8 @@ priv fn select_cleanup(report: Report, base: str, yes: bool, protected_paths: Ve
     for item in report.items {
         index += 1
         if !yes && !choices.contains(index) { continue }
-        if !item.path.starts_with(join(base, "")) || excluded(item.path, protected_paths) ||
+        if yes && item.review_only { continue }
+        if item.review_only || !item.path.starts_with(join(base, "")) || excluded(item.path, protected_paths) ||
             (report.mode == "clean" && !cache_path(base, item.path)) || artifact(base, item.path).is_none() {
             std.sys.Stdio.eprintln("sweep: protected or unsupported ${terminal_path(item.path)}")
             code = 1

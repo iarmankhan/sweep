@@ -74,15 +74,7 @@ priv fn cleanable_entry(dir: u64, path: str, name: str) -> bool needs { Director
         "Pods" | ".build" | "Carthage" | ".dart_tool" | ".terraform" => { return true },
         _ => {},
     }
-    let fd = Directory.slim_open(dir, "CACHEDIR.TAG")
-    if fd < 0 { return false }
-    defer Directory.slim_close(fd)
-    let buf = std.bytes.Bytes.zeroed(1024)
-    let n = Directory.slim_read(fd, 0, mut buf.slice_mut(0, 1024))
-    if n <= 0 { return false }
-    let text = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch { std.Malformed { .. } => { return false }, }
-    text.starts_with("Signature: 8a477f597d28d172789f06886806bc55") &&
-        (text.contains("created by cargo") || text.contains("Swift Package Manager"))
+    !(build_tag(dir) is .Unknown)
 }
 
 priv fn access_time(seconds: u64) -> str {
@@ -142,6 +134,7 @@ priv fn skip_analysis_dir(path: str, name: str) -> bool {
 priv fn analysis_walk(dir: u64, path: str, device: u64, depth: u64, track_large: bool, mut scan: AnalysisScan, mut report: Report) -> u64 needs { Directory } {
     let buf = std.bytes.Bytes.zeroed(1024)
     let meta: Vec<u64> = [0,0,0,0,0,0,0,0,0,0,0]
+    let trash = report.mode == "trash_size"
     let fields = if scan.details { 11u64 } else { 2u64 }
     let total = 0u64
     loop {
@@ -153,7 +146,7 @@ priv fn analysis_walk(dir: u64, path: str, device: u64, depth: u64, track_large:
         if n == 0 { break }
         if !scan.explicit { scan.remaining -= 1 }
         if n < 0 { report.errors += 1; if n == -2 { break }; continue }
-        if meta[0] == 0 { continue }
+        if meta[0] == 0 || (trash && (meta[0] == 3 || meta[8] != device)) { continue }
         let name = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
             std.Malformed { .. } => { report.errors += 1; continue },
         }
@@ -164,12 +157,12 @@ priv fn analysis_walk(dir: u64, path: str, device: u64, depth: u64, track_large:
         let size = meta[1]
         if meta[0] == 2 {
             if scan.explicit && skip_analysis_dir(path, name) { continue }
-            if !scan.explicit && ((path == scan.home && name == "Library") || overview_skip(scan.home, path, name)) { continue }
+            if !trash && !scan.explicit && ((path == scan.home && name == "Library") || overview_skip(scan.home, path, name)) { continue }
             if depth >= 128 { report.errors += 1; continue }
             let child = Directory.open(dir, name)
             if child == 0 {
                 report.errors += 1
-                if scan.details && depth == 0 {
+                if !trash && scan.details && depth == 0 {
                     scan.entries.push(Entry { name: name.clone(), path: join(path, name), size: 0,
                         is_dir: true, scan_status: "unavailable" })
                 }
@@ -179,14 +172,14 @@ priv fn analysis_walk(dir: u64, path: str, device: u64, depth: u64, track_large:
             let child_device = Directory.device(child)
             if child_device == 0 { report.errors += 1; continue }
             if child_device != device {
-                if scan.details && depth == 0 {
+                if !trash && scan.details && depth == 0 {
                     scan.entries.push(Entry { name: name.clone(), path: join(path, name), size: 0,
                         is_dir: true, scan_status: "complete" })
                 }
                 continue
             }
             let target = join(path, name)
-            if scan.details && depth == 0 { cleanable = cleanable_entry(child, target, name) }
+            if !trash && scan.details && depth == 0 { cleanable = cleanable_entry(child, target, name) }
             size = analysis_walk(child, target, device, depth+1, track_large && !folded_directory(path, name), mut scan, mut report)
             if !scan.explicit && report.mode == "analyze" && size > 0 && target.starts_with(join(scan.home, "")) {
                 let title = insight_name(target[scan.home.len()+1..])

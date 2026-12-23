@@ -30,6 +30,8 @@ pub extern service Directory {
     fn menu_state(state: i32) = "sweep_menu_state"
     fn menu_key() -> i32 = "sweep_menu_key"
     fn menu_screen() -> i32 = "sweep_menu_screen"
+    fn ipv6(raw: [u8]) -> i32 = "sweep_ipv6"
+    fn proxy(mut text: [u8]) -> i32 = "sweep_proxy"
     fn interfaces(mut counters: [u64], mut text: [u8]) -> i32 = "sweep_interfaces"
     fn metrics(mut counters: [u64], mut text: [u8]) -> i32 = "sweep_metrics"
     fn pause_ms(ms: u64) -> i32 = "sweep_pause_ms"
@@ -281,7 +283,19 @@ priv fn walk(dir: u64, path: str, task: Task, depth: u64, mut report: Report) ->
                 problem(child_path, mut report)
                 continue
             }
+            let review = false
+            if report.mode == "purge" && task is .Discover {
+                let tag = build_tag(child)
+                if (name == ".build" && Directory.file(dir, "Package.swift") == 1) || tag is .SwiftPM {
+                    if swift_dependencies(child) {
+                        swift_outputs(child, child_path, depth + 1, false, mut report)
+                        continue
+                    }
+                    review = true
+                } else if tag is .Cargo && kind(name) is .Other { review = true }
+            }
             let next: Task = match task {
+                .Discover if review => .Candidate,
                 .Discover => {
                     let candidate = try { discover(dir, child, name)? } catch {
                         std.os.Errno { .. } => {
@@ -307,7 +321,7 @@ priv fn walk(dir: u64, path: str, task: Task, depth: u64, mut report: Report) ->
             if next is .Candidate && errors != report.errors { continue }
             size = count
             if next is .Candidate || (next is .Size && !(task is .Size)) {
-                report.items.push(Item { path: child_path, bytes: size, is_dir: true, partial: errors != report.errors })
+                report.items.push(Item { path: child_path, bytes: size, is_dir: true, partial: errors != report.errors, review_only: review })
             }
         } else {
             match task {
@@ -339,6 +353,10 @@ pub fn approved(parent: u64, child: u64, name: str, path: str, unattended: bool)
 }
 
 pub fn approved_cache(child: u64, path: str, unattended: bool) -> bool needs { Directory, std.sys.Stdio } {
+    // SwiftPM --scratch-path can reuse another tool's artifact name.
+    // Recheck the open directory even when the caller supplied a path directly.
+    let tag = build_tag(child)
+    if tag is .SwiftPM || (tag is .Cargo && kind(basename(path)) is .Other) { return false }
     let report = Report { mode: if unattended { "inactive" } else { "scan" } }
     let .Some(_) = walk(child, path, Task.Candidate, 0, mut report) else { return false }
     report.errors == 0
