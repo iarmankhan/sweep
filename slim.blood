@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+// As in Mole's slim_arm_slice, require one plain arm64 slice and only Intel
+// companions. Report logical slice sizes, never promise an app is safe to edit.
+priv fn intel_bytes(fd: i32, length: u64) -> Option<u64> needs { Directory } {
+    let table = std.bytes.Bytes.zeroed(520)
+    let n = Directory.slim_read(fd, 0, mut table.slice_mut(0, 520))
+    if n < 0 { return .None }
+    if n < 8 { return .Some(0) }
+    let stride: u64 = match std.bytes.load_u32_be(table, 0) {
+        0xcafebabe => 20, 0xcafebabf => 32, _ => { return .Some(0) },
+    }
+    let count = std.bytes.load_u32_be(table, 4).to_u64()
+    if count < 2 || count > 16 || 8 + count * stride > n.to_u64() { return .Some(0) }
+    let arm = false
+    let intel: u64 = 0
+    let head = std.bytes.Bytes.zeroed(32)
+    let ranges: Vec<SliceRange> = []
+    for i in 0..count {
+        let p = 8 + i * stride
+        let cpu = std.bytes.load_u32_be(table, p)
+        let subtype = std.bytes.load_u32_be(table, p + 4)
+        let start = if stride == 20 { std.bytes.load_u32_be(table, p + 8).to_u64() }
+            else { std.bytes.load_u64_be(table, p + 8) }
+        let size = if stride == 20 { std.bytes.load_u32_be(table, p + 12).to_u64() }
+            else { std.bytes.load_u64_be(table, p + 16) }
+        let alignment = std.bytes.load_u32_be(table, p + if stride == 20 { 16u64 } else { 24u64 })
+        if alignment > 31 || start % (1u64 << alignment.to_u64()) != 0 { return .Some(0) }
+        if stride == 32 && std.bytes.load_u32_be(table, p + 28) != 0 { return .Some(0) }
+        if start < 8 + count * stride || start > length || size > length - start { return .Some(0) }
+        for previous in ranges {
+            if previous.start < start + size && start < previous.end { return .Some(0) }
+        }
+        ranges.push(SliceRange { start: start, end: start + size })
+        if cpu == 0x0100000c {
+            if arm || (subtype & 0x00ffffff) == 2 { return .Some(0) }
+            arm = true
+        } else if cpu == 0x01000007 || cpu == 7 {
+            intel += size
+        } else { return .Some(0) }
+        let header: u64 = if cpu == 7 { 28 } else { 32 }
+        let magic: u32 = if cpu == 7 { 0xfeedface } else { 0xfeedfacf }
+        if size < header { return .Some(0) }
+        let got = Directory.slim_read(fd, start, mut head.slice_mut(0, header))
+        if got < 0 { return .None }
+        if got.to_u64() != header || std.bytes.load_u32_le(head, 0) != magic ||
+            std.bytes.load_u32_le(head, 4) != cpu || std.bytes.load_u32_le(head, 8) != subtype { return .Some(0) }
+        let commands = std.bytes.load_u32_le(head, 16).to_u64()
+        let command_bytes = std.bytes.load_u32_le(head, 20).to_u64()
+        if commands == 0 || commands * 8 > command_bytes || command_bytes > size - header { return .Some(0) }
+    }
+    .Some(if arm { intel } else { 0u64 })
+}
+
+@derive(Copy)
+priv struct SliceRange { start: u64, end: u64 }
+
+@derive(Copy)
+priv enum SlimWalk { Find, Bundle, Code }
+
+priv fn inspect_app(dir: u64, path: str, phase: SlimWalk, depth: u64, mut report: Report) needs { Directory, std.sys.Stdio } {
+    let buf = std.bytes.Bytes.zeroed(1024)
+    let meta: Vec<u64> = [0, 0]
+    loop {
+        let n = Directory.next(dir, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, 2))
+        if n == 0 { break }
+        if n < 0 {
+            problem(path, mut report)
+            if n == -2 { break }
+            continue
+        }
+        let name = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+            std.Malformed { .. } => { problem(path, mut report); continue },
+        }
+        if meta[0] == 2 {
+            if git_entry(name) || name == ".sweep-quarantine" || name == "Resources" || name == "_CodeSignature" { continue }
+            let next: SlimWalk = match phase {
+                .Find => if suffix_matches(name, ".app") { .Bundle } else { .Find },
+                .Bundle if name != "Contents" => continue,
+                .Bundle | .Code => .Code,
+            }
+            let child_path = join(path, name)
+            if depth >= 128 { problem(child_path, mut report); continue }
+            let child = Directory.open(dir, name)
+            if child == 0 { problem(child_path, mut report); continue }
+            defer Directory.close(child)
+            inspect_app(child, child_path, next, depth + 1, mut report)
+        } else if phase is .Code && meta[0] == 1 && meta[1] >= 108 {
+            let fd = Directory.slim_open(dir, name)
+            if fd < 0 { problem(join(path, name), mut report); continue }
+            defer Directory.slim_close(fd)
+            report.files += 1
+            let .Some(bytes) = intel_bytes(fd, meta[1]) else { problem(join(path, name), mut report); continue }
+            if bytes == 0 { continue }
+            if bytes > 18446744073709551615u64 - report.bytes { problem(join(path, name), mut report); continue }
+            report.items.push(Item { path: join(path, name), bytes: bytes })
+            report.bytes += bytes
+        }
+    }
+}
+
+priv fn slim(roots: Vec<str>, json: bool, debug: bool) -> u8 needs { Directory, std.sys.Stdio } fails { std.sys.IoError } {
+    let report = Report { mode: "slim" }
+    for path in roots {
+        if debug { std.sys.Stdio.eprintln("sweep: inspecting universal binaries under ${terminal_path(path)}") }
+        let dir = Directory.open(0, path)
+        if dir == 0 { problem(path, mut report); continue }
+        defer Directory.close(dir)
+        let end = path.len()
+        while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+        let phase = if suffix_matches(path[..end], ".app") { SlimWalk.Bundle } else { SlimWalk.Find }
+        inspect_app(dir, path, phase, 0, mut report)
+    }
+    rank(mut report)
+    output(report, json, false)?
+    if !json { std.sys.Stdio.write_out("\nPreview only. Intel slice bytes in universal binaries. No signature checks or changes.\n")? }
+    if report.errors == 0 { 0 } else { 1 }
+}

@@ -70,6 +70,11 @@ def check(root):
         top = dev / p.relative_to(dev).parts[0]
         sizes[top] = sizes.get(top, 0) + (p.stat().st_size if p.is_file() else 0)
     assert report(dev, "analyze") == sizes
+    output = subprocess.check_output([BIN, "analyse", "--json", dev, dev / "web"])
+    parent, child = map(json.loads, output.splitlines())
+    assert parent["total_size"] == sum(sizes.values()) and child["total_size"] == sizes[dev / "web"]
+    assert child["path"] == str(dev / "web") and child["total_files"] > 0
+    assert any(e["name"] == "web" and e["is_dir"] for e in parent["entries"])
     for args in (["clean", dev, "--apply"], ["scan", dev, "--delete"], ["scan", dev / "link"],
                  ["analyze", dev / "loop/web"], ["scan", dev / "missing"]):
         assert subprocess.run([BIN, *args], capture_output=True).returncode != 0, args

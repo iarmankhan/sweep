@@ -28,35 +28,6 @@ priv fn installer(name: str) -> bool {
     suffix_matches(name, ".appimage")
 }
 
-@derive(std.Json)
-priv struct Space {
-    path: str,
-    capacity: u64,
-    available: u64,
-}
-
-priv fn status(path: str, json: bool) -> u8 needs { Directory, std.sys.Stdio } fails { std.sys.IoError } {
-    let dir = Directory.open(0, path)
-    if dir == 0 {
-        std.sys.Stdio.eprintln("sweep: cannot open ${terminal_path(path)}")
-        return 1
-    }
-    defer Directory.close(dir)
-    let sizes: Vec<u64> = [0, 0]
-    if Directory.space(dir, mut sizes.items.slice_mut(0, 2)) != 0 {
-        std.sys.Stdio.eprintln("sweep: unable to read volume capacity")
-        return 1
-    }
-    let space = Space { path: path.clone(), capacity: sizes[0], available: sizes[1] }
-    if json {
-        std.sys.Stdio.write_out(std.json.encode(space))?
-        std.sys.Stdio.write_out("\n")?
-    } else {
-        std.sys.Stdio.write_out("Volume  ${terminal_path(path)}\nAvailable  ${display_size(space.available)} of ${display_size(space.capacity)}\n")?
-    }
-    0
-}
-
 // A cache path must match a whole, known home-relative location.
 pub fn cache_path(home: str, path: str) -> bool {
     if home.is_empty() || home == "/" { return false }

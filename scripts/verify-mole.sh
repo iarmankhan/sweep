@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Run unchanged, non-destructive Mole CLI tests with Sweep as the executable.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+reference=$(cd "${1:?pass the path to a Mole checkout}" && pwd -P)
+revision=e1180cc9e61de3461f4179e51d8da640848784bc
+test "$(git -C "$reference" rev-parse HEAD)" = "$revision"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+git -C "$reference" archive "$revision" tests/cli.bats tests/helpers | tar -xf - -C "$work"
+mkdir "$work/bin"
+cp ./sweep "$work/mole"
+ln -s mole "$work/mo"
+for command in status analyze optimize; do
+    printf '#!/bin/sh\nexec "$(dirname "$0")/../mole" %s "$@"\n' "$command" > "$work/bin/$command.sh"
+    chmod +x "$work/bin/$command.sh"
+done
+export MOLE_TEST_ANALYZE_BIN="$work/bin/analyze.sh" MOLE_TEST_STATUS_BIN="$work/bin/status.sh"
+# Only run contract tests with temporary fixture paths. In particular do not
+# scan the host's /tmp, modify system services or invoke admin commands.
+filter='^(mole --help |mole refuses a deleted cwd|mole unknown command |every subcommand sends|every command answers |mole (check|doctor) is not |mole optimize --check |optimize accepts -n |mole uninstall --whitelist |mo analyze --json with multiple paths|mo status --(json|watch) )'
+bats --formatter tap --filter "$filter" "$work/tests/cli.bats"

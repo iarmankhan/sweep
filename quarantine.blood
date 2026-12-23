@@ -90,7 +90,7 @@ priv struct Origin {
     folder: Vec<u64>,
 }
 
-priv fn place(home: u64, base: str, path: str, apply: bool) -> u8 needs { Directory, Quarantine, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn place(home: u64, base: str, path: str, apply: bool, unattended: bool) -> u8 needs { Directory, Quarantine, std.sys.Stdio } fails { std.sys.IoError } {
     let .Some(a) = artifact(base, path) else { return refuse("expected an absolute path to a supported artifact") }
     if base == path || base.starts_with("${path}/") { return refuse("artifact contains the home directory") }
     let parent = Directory.open(0, a.parent)
@@ -103,7 +103,8 @@ priv fn place(home: u64, base: str, path: str, apply: bool) -> u8 needs { Direct
     let .Some(data) = snapshot(child, 0) else { return refuse("unsafe artifact owner or permissions") }
     let .Some(root) = snapshot(home, 0) else { return refuse("unsafe home directory") }
     if root[0] != data[0] || data[0] != project[0] { return refuse("quarantine requires a single filesystem") }
-    let ok = if cache_path(base, path) { approved_cache(child, path) } else { approved(parent, child, a.name, path) }
+    if unattended && Directory.inactive(child) != 1 { return refuse("recent or unknown activity. Skipping artifact") }
+    let ok = if cache_path(base, path) { approved_cache(child, path, unattended) } else { approved(parent, child, a.name, path, unattended) }
     if !ok { return refuse("protected, unreadable or unverified artifact") }
     if Quarantine.untracked(a.parent, a.name) != 1 { return refuse("tracked files or Git status unavailable") }
     if Quarantine.idle(path) != 1 { return refuse("artifact is in use or lsof could not verify it") }
@@ -202,21 +203,23 @@ priv fn home_path() -> Option<str> needs { std.sys.Env } {
     .Some(base)
 }
 
-pub fn quarantine(command: str, path: str, apply: bool) -> u8 needs { Directory, Quarantine, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+priv fn quarantine(command: str, path: str, apply: bool, unattended: bool) -> u8 needs { Directory, Quarantine, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     let .Some(base) = home_path() else { return refuse("invalid HOME") }
     let home = Directory.open(0, base)
     if home == 0 { return refuse("cannot open HOME safely") }
     defer Directory.close(home)
     if snapshot(home, 0).is_none() { return refuse("unsafe HOME permissions") }
-    if command == "quarantine" { return place(home, base, path, apply)? }
+    if command == "quarantine" { return place(home, base, path, apply, unattended)? }
     if command == "restore" || command == "trash" { return release_payload(home, base, path, apply, command == "trash")? }
     refuse("unknown operation")
 }
 
+priv struct Timed { time: u64, entry: Active }
+
 @derive(std.Json)
 priv struct Active { path: str, receipt: str }
 
-priv fn active_receipt(base: str, store: u64, ticket: str, mut entries: Vec<Active>) -> bool needs { Directory, Quarantine } {
+priv fn active_receipt(base: str, store: u64, ticket: str, mut entries: Vec<Timed>) -> bool needs { Directory, Quarantine } {
     if !valid_ticket(ticket) { return false }
     let folder = Directory.open(store, ticket)
     if folder == 0 { return false }
@@ -229,11 +232,11 @@ priv fn active_receipt(base: str, store: u64, ticket: str, mut entries: Vec<Acti
     if payload == 0 { return false }
     defer Directory.close(payload)
     if !same(payload, origin.artifact, 0) { return false }
-    entries.push(Active { path: origin.path, receipt: "${base}/${STORE}/${ticket}" })
+    entries.push(Timed { time: Directory.modified(folder), entry: Active { path: origin.path, receipt: "${base}/${STORE}/${ticket}" } })
     true
 }
 
-pub fn history(json: bool) -> u8 needs { Directory, Quarantine, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+pub fn history(json: bool, limit: u64) -> u8 needs { Directory, Quarantine, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     let .Some(base) = home_path() else { return refuse("invalid HOME") }
     let home = Directory.open(0, base)
     if home == 0 { return refuse("cannot open HOME safely") }
@@ -241,7 +244,7 @@ pub fn history(json: bool) -> u8 needs { Directory, Quarantine, std.sys.Stdio, s
     if snapshot(home, 0).is_none() { return refuse("unsafe HOME permissions") }
     let status = Quarantine.store(home, 0)
     if status < 0 { return refuse("unsafe quarantine") }
-    let entries: Vec<Active> = []
+    let records: Vec<Timed> = []
     let errors = false
     if status == 1 {
         let store = Directory.open(home, STORE)
@@ -258,10 +261,18 @@ pub fn history(json: bool) -> u8 needs { Directory, Quarantine, std.sys.Stdio, s
                 std.Malformed { .. } => { errors = true; continue },
             }
             if ticket == ".DS_Store" { continue }
-            if !active_receipt(base, store, ticket, mut entries) { errors = true }
+            if !active_receipt(base, store, ticket, mut records) { errors = true }
         }
     }
-    entries.sort_by { (a: Active, b: Active) -> Ordering => a.path.cmp(b.path) }
+    records.sort_by { (a: Timed, b: Timed) -> Ordering =>
+        if limit == 0 || a.time == b.time { a.entry.path.cmp(b.entry.path) }
+        else if a.time > b.time { .Less } else { .Greater }
+    }
+    let entries: Vec<Active> = []
+    for record in move records {
+        if limit > 0 && entries.len() == limit { break }
+        entries.push(move record.entry)
+    }
     if json {
         std.sys.Stdio.write_out(std.json.encode(entries))?
         std.sys.Stdio.write_out("\n")?

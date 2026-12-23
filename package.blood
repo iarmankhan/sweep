@@ -1,9 +1,9 @@
 Package {
     name: "sweep"
-    version: "0.2.0"
+    version: "0.3.0-dev"
     entry: "sweep.main"
     ffi: Ffi {
-        symbols: ["sweep_open", "sweep_close", "sweep_next", "sweep_file", "sweep_space", "sweep_q_*"]
-        common: Link { c_sources: ["directory.c", "quarantine.c"] }
+        symbols: ["sweep_open", "sweep_close", "sweep_next", "sweep_file", "sweep_space", "sweep_cwd_valid", "sweep_clock_ms", "sweep_terminal", "sweep_inactive", "sweep_modified", "sweep_probe", "sweep_paths", "sweep_q_*", "sweep_slim_*", "sweep_menu_*", "sweep_metrics", "sweep_pause_ms"]
+        common: Link { c_sources: ["directory.c", "quarantine.c", "menu.c", "status.c", "slim.c"] }
     }
 }

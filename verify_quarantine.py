@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 BINARY = Path(sys.argv[1] if len(sys.argv) > 1 else Path(__file__).with_name("sweep")).resolve()
 
@@ -108,6 +109,50 @@ def verify(home):
     assert target.stat().st_ino == before and data.read_bytes() == b"fixture"
     assert history() == []
     cli("restore", receipt, "--apply", ok=False)
+
+    # The Mole-compatible path must never widen a broken configuration or
+    # let --yes override a preview, a protected descendant or an open file.
+    config = home / ".config/mole"
+    config.mkdir(parents=True)
+    paths = config / "purge_paths"
+    paths.write_text(f"# custom scope\n~/{project.name}\n")
+    assert json.loads(cli("purge", "--paths", "--json")) == [str(project)]
+    for args in (["-n", "--yes"], ["--yes", "--dry-run", "--debug"]):
+        cli("purge", *args)
+        assert target.stat().st_ino == before and not history()
+    cli("quarantine", target, "-n", "--apply", ok=False)
+    cli("purge", "--yes", ok=False)
+    old = time.time() - 8 * 86400
+    os.utime(target, (old, old))
+    cli("purge", "--yes", ok=False)  # recent descendant
+    os.utime(data, (old, old))
+    env["MOLE_DRY_RUN"] = "1"
+    cli("purge", "--yes")
+    del env["MOLE_DRY_RUN"]
+    assert target.exists() and not history()
+    agents = home / "Library/LaunchAgents"
+    agents.mkdir(parents=True)
+    cli("purge", "--yes", ok=False)
+    agents.rmdir()
+    whitelist = config / "whitelist"
+    whitelist.write_text(f"{data}\n")
+    cli("purge", "--yes", ok=False)
+    assert target.exists() and not history()
+    whitelist.unlink()
+    paths.rename(config / "saved")
+    paths.symlink_to(config / "saved")
+    cli("purge", "--yes", ok=False)
+    assert target.exists() and not history()
+    paths.unlink()
+    (config / "saved").rename(paths)
+    with data.open("rb"):
+        cli("purge", "--yes", ok=False)
+        assert target.exists() and not history()
+    cli("purge", "--yes")
+    [entry] = json.loads(cli("history", "--json", "--limit", "1"))
+    assert not target.exists() and entry["path"] == str(target)
+    cli("restore", entry["receipt"], "--apply")
+    assert target.stat().st_ino == before and data.read_bytes() == b"fixture"
 
     subprocess.run(["git", "-C", home, "add", "-f", "--", data], env=env, check=True)
     blocked(target)

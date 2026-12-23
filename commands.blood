@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+priv const NAMES: str = "clean purge analyze analyse status installer apps uninstall history scan browse large quarantine restore trash completion help version slim optimize optimise touchid update remove"
+
+priv fn completion(shell: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let script = match shell {
+        "bash" => "complete -W '${NAMES}' sweep mo mole",
+        "zsh" => "compdef '_arguments \"1:command:(${NAMES})\" \"*:path:_files\"' sweep mo mole",
+        "fish" => "for name in sweep mo mole\n  complete -c $$name -n '__fish_use_subcommand' -a '${NAMES}'\nend",
+        _ => { return usage_error("expected bash, zsh or fish") },
+    }
+    std.sys.Stdio.write_out("${script}\n")?
+    0
+}
+
+priv struct Options {
+    json: bool = false, debug: bool = false, preview: bool = false, apply: bool = false,
+    yes: bool = false, whitelist: bool = false, paths: bool = false, include_empty: bool = false, list: bool = false,
+    watch: bool = false, interval: str = "", limit: u64 = 0,
+    words: Vec<str> = [],
+}
+
+priv fn command_name(arg: str) -> str {
+    match arg {
+        "analyse" => "analyze", "optimise" => "optimize", "-V" | "--version" => "version",
+        _ => for name in NAMES.split(" ") { if name == arg { break name.clone() } } else { "" },
+    }
+}
+
+priv fn diagnostic(prefix: str, arg: str) -> u8 needs { std.sys.Stdio } {
+    let safe = terminal_path(arg)
+    std.sys.Stdio.eprintln("${prefix}: ${safe[1..safe.len() - 1]}")
+    1
+}
+
+priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, Directory, Quarantine, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let command = ""
+    let opts = Options {}
+    let value_for = ""
+    let literal = false
+    for arg in args {
+        if arg.is_empty() { return usage_error("empty argument") }
+        if literal { opts.words.push(arg.clone()); continue }
+        if value_for == "--limit" {
+            opts.limit = positive(arg)
+            if opts.limit == 0 || opts.limit > 200 { return usage_error("expected --limit 1 to 200") }
+            value_for = ""
+        } else if value_for == "--interval" {
+            opts.interval = arg.clone()
+            value_for = ""
+        } else if arg == "--debug" { opts.debug = true }
+        else if arg == "-h" || arg == "--help" || (arg == "help" && command.is_empty()) {
+            return help(command)?
+        } else if command.is_empty() {
+            command = command_name(arg)
+            if command.is_empty() { return diagnostic("Unknown command", arg) }
+        } else if arg == "--" { literal = true }
+        else if arg == "--json" || (arg == "-json" && (command == "analyze" || command == "status")) { opts.json = true }
+        else if arg == "-n" || arg == "--dry-run" { opts.preview = true }
+        else if arg == "--apply" && !opts.apply { opts.apply = true }
+        else if command == "history" && arg == "--limit" && opts.limit == 0 { value_for = arg.clone() }
+        else if command == "status" && (arg == "--watch" || arg == "--ndjson" || arg == "-watch") { opts.watch = true }
+        else if command == "status" && arg == "--interval" && opts.interval.is_empty() { value_for = arg.clone() }
+        else if command == "purge" && arg == "--yes" { opts.yes = true }
+        else if command == "clean" && arg == "--whitelist" { opts.whitelist = true }
+        else if command == "purge" && arg == "--paths" { opts.paths = true }
+        else if command == "purge" && arg == "--include-empty" { opts.include_empty = true }
+        else if command == "uninstall" && arg == "--list" { opts.list = true }
+        else if arg.starts_with("-") { return diagnostic("Unknown ${command} option", arg) }
+        else { opts.words.push(arg.clone()) }
+    }
+    if !value_for.is_empty() { return usage_error("missing ${value_for} value") }
+    if command.is_empty() {
+        command = menu()?
+        if command.ends_with("-preview") {
+            opts.preview = true
+            command = command[..command.len() - 8].clone()
+        }
+    }
+    if command.is_empty() { return 0 }
+    if command == "help" { return help("")? }
+    let dry_run = try { std.os.env("MOLE_DRY_RUN")? } catch { std.NotFound { .. } => "0", }
+    if dry_run == "1" && command != "version" && command != "history" { opts.preview = true }
+    let count = opts.words.len()
+    if command == "quarantine" || command == "restore" || command == "trash" {
+        if count != 1 || opts.json || (opts.preview && opts.apply) { return usage_error("expected PATH and either --dry-run or --apply") }
+        return quarantine(command, opts.words[0], opts.apply, false)?
+    }
+    if opts.apply { return usage_error("--apply requires quarantine, restore or trash") }
+    if command == "version" {
+        if count > 0 || opts.preview || opts.json { return usage_error("unexpected version argument") }
+        std.sys.Stdio.write_out("sweep 0.3.0-dev\n")?
+        return 0
+    }
+    if Directory.cwd_valid() == 0 { return refuse("Cannot access the current directory. Run cd ~ and retry") }
+    if command == "history" && count == 0 && !opts.preview { return history(opts.json, opts.limit)? }
+    if command == "completion" && count <= 1 && !opts.json {
+        let shell = if count == 1 { opts.words[0].clone() } else {
+            try { basename(std.os.env("SHELL")?) } catch { std.NotFound { .. } => "zsh", }
+        }
+        return completion(shell)?
+    }
+    if command == "status" { return status_command(opts.words, opts.json, opts.watch, opts.interval, opts.debug)? }
+    if command == "slim" {
+        if count > 1 { return usage_error("expected at most one slim root") }
+        if !opts.preview { return usage_error("slim currently supports --dry-run only") }
+        if count > 0 { return slim(opts.words, opts.json, opts.debug)? }
+        let .Some(base) = home_path() else { return usage_error("invalid HOME") }
+        let roots: Vec<str> = []
+        for path in [join(base, "Applications"), "/Applications"] {
+            if Directory.probe(path) != 0 { roots.push(path.clone()) }
+        }
+        return slim(roots, opts.json, opts.debug)?
+    }
+    if command == "touchid" || command == "optimize" || command == "update" || command == "remove" {
+        return maintenance(command, opts)?
+    }
+    if opts.yes && (count > 0 || opts.paths || opts.json) { return usage_error("--yes requires purge without a root, --paths or --json") }
+    if opts.whitelist && count > 0 { return usage_error("--whitelist reads the current user configuration") }
+    if opts.paths && (count > 0 || opts.include_empty) { return usage_error("--paths lists configured roots only") }
+    inventory(command, opts)?
+}

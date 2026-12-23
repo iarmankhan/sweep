@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+priv fn answer(prompt: str) -> str needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(prompt)?
+    let buf = std.bytes.Bytes.new()
+    if std.sys.Stdio.read_in(mut buf)? == 0 { return "" }
+    try { buf.to_str()?.trim() } catch { std.Malformed { .. } => "cancel", }
+}
+
+priv fn touchid_active(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return false }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.Malformed { .. } => { fail std.sys.IoError { path: path.clone(), kind: .Invalid } },
+        _ => ?,
+    }
+    for line in text.lines() {
+        let rule = line.trim()
+        if !rule.starts_with("auth") { continue }
+        let fields = rule.split("#")
+        if fields[0].contains("pam_tid.so") { return true }
+    }
+    false
+}
+
+priv fn maintenance(command: str, opts: Options) -> u8 needs { std.sys.Env, std.sys.Stdio, Directory, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if opts.json || (command != "touchid" && !opts.words.is_empty()) || opts.words.len() > 1 {
+        return usage_error("unexpected maintenance argument")
+    }
+    if command == "update" || command == "remove" {
+        let action = if command == "update" { "upgrade" } else { "uninstall" }
+        std.sys.Stdio.write_out("For Homebrew installs, use brew ${action} iarmankhan/tap/sweep. Quarantine receipts are separate.\n")?
+        if opts.preview { return 0 }
+        return refuse("self-management is disabled. No files changed")
+    }
+    if command == "touchid" {
+        let op = if opts.words.is_empty() { "status" } else { opts.words[0].clone() }
+        if op != "status" && op != "enable" && op != "disable" { return usage_error("expected status, enable or disable") }
+        if !std.sys.Fs.exists("/etc/pam.d/sudo")? || !std.sys.Fs.exists("/System/Library/CoreServices")? {
+            return refuse("Touch ID status requires macOS")
+        }
+        let active = touchid_active("/etc/pam.d/sudo_local")? || touchid_active("/etc/pam.d/sudo")?
+        let state = if active { "present" } else { "absent" }
+        std.sys.Stdio.write_out("Touch ID rule for sudo: ${state}\n")?
+        if op == "status" { return 0 }
+        if !opts.preview { return refuse("Sweep does not change PAM configuration") }
+        std.sys.Stdio.write_out("Preview: ${op} the pam_tid.so rule for sudo. No changes made.\n")?
+        return 0
+    }
+    std.sys.Stdio.write_out("Maintenance plan for macOS\n  1  Flush directory service caches\n  2  Reset Quick Look's thumbnail cache\n")?
+    if opts.preview { std.sys.Stdio.write_out("Preview only. No changes made.\n")?; return 0 }
+    let .Some(base) = home_path() else { return usage_error("invalid HOME") }
+    for file in ["whitelist_optimize", "whitelist_checks"] {
+        if std.sys.Fs.exists(join(base, ".config/mole/${file}"))? {
+            return refuse("Mole optimization rules detected. Only --dry-run is supported with those rules")
+        }
+    }
+    if !std.sys.Fs.exists("/usr/bin/dscacheutil")? || !std.sys.Fs.exists("/usr/bin/qlmanage")? {
+        return refuse("these maintenance tools require macOS")
+    }
+    if Directory.terminal() == 0 { return refuse("interactive confirmation required. Use --dry-run to preview") }
+    if answer("Run both actions? Type yes to continue > ")? != "yes" { return 0 }
+    for program in ["/usr/bin/dscacheutil", "/usr/bin/qlmanage"] {
+        let cmd = std.sys.command(program)
+        if program == "/usr/bin/dscacheutil" { std.sys.arg(mut cmd, "-flushcache") }
+        else { std.sys.arg(mut cmd, "-r"); std.sys.arg(mut cmd, "cache") }
+        if opts.debug { std.sys.Stdio.eprintln("sweep: running ${program}") }
+        let result = std.sys.Process.run_status(cmd)?
+        if result.status != (std.sys.Exit.Code { code: 0 }) { return refuse("${program} failed") }
+        std.sys.Stdio.write_out("${program} completed\n")?
+    }
+    0
+}

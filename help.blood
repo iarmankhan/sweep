@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+priv fn help(command: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let details = match command {
+        "clean" => "clean [HOME] [-n] [--json] [--whitelist]  Preview recognized tool caches.",
+        "purge" => "purge [ROOT] [-n] [--paths] [--include-empty] [--json]  List or review build outputs.\n  --yes  Quarantine eligible inactive items under default or configured roots.",
+        "installer" => "installer [ROOT] [-n] [--json]  Locate installers without deleting them.",
+        "analyze" => "analyze [--json] [PATH...]  Use --json for multiple paths. Alias: analyse.",
+        "status" => "status [PATH] [--json | --watch [--interval 1s]]  Show system metrics.",
+        "history" => "history [--limit N] [--json]  Active receipts only. Limit is 1 to 200.",
+        "uninstall" => "uninstall [--list | --dry-run] [NAME]  Preview matching app bundles. No app deletion.",
+        "slim" => "slim --dry-run [ROOT]  Estimate Intel slices without rewriting signed apps.",
+        "optimize" => "optimize [--dry-run]  Preview or confirm two macOS cache resets. Alias: optimise.",
+        "completion" => "completion [bash|zsh|fish]  Print a script to load in your shell.",
+        "touchid" => "touchid [status | enable -n | disable -n]  Inspect macOS sudo policy. No changes.",
+        "update" | "remove" => "${command} -n  Print package manager instructions only.",
+        _ => { std.sys.Stdio.write_out(USAGE)?; return 0 },
+    }
+    std.sys.Stdio.write_out("Usage: sweep ${details}\n")?
+    if command == "clean" || command == "purge" || command == "optimize" || command == "slim" || command == "installer" || command == "uninstall" {
+        std.sys.Stdio.write_out("  --dry-run, -n     Preview without changes\n")?
+    }
+    0
+}

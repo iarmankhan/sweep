@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+priv fn excluded(path: str, protected_paths: Vec<str>) -> bool {
+    let candidate = folded(join(path, ""))
+    for entry in protected_paths {
+        let other = folded(join(entry, ""))
+        if other.starts_with(candidate) || candidate.starts_with(other) { return true }
+    }
+    false
+}
+
+priv fn select_cleanup(report: Report, base: str, yes: bool, protected_paths: Vec<str>) -> u8 needs { Directory, Quarantine, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    if report.errors > 0 { return refuse("incomplete scan. No items moved") }
+    if report.items.is_empty() { return 0 }
+    let choice: u64 = 0
+    if !yes {
+        let response = answer("\nQuarantine one item by number, or Enter to leave everything in place > ")?
+        if response.is_empty() || response == "q" { return 0 }
+        choice = positive(response)
+        if choice == 0 || choice > report.items.len() { return usage_error("invalid selection") }
+    }
+    let code: u8 = 0
+    let index: u64 = 0
+    for item in report.items {
+        index += 1
+        if !yes && index != choice { continue }
+        if !item.path.starts_with(join(base, "")) || excluded(item.path, protected_paths) ||
+            artifact(base, item.path).is_none() {
+            std.sys.Stdio.eprintln("sweep: protected or unsupported ${terminal_path(item.path)}")
+            code = 1
+            continue
+        }
+        let dir = Directory.open(0, item.path)
+        if dir == 0 { return refuse("candidate disappeared") }
+        let expected = snapshot(dir, 0)
+        Directory.close(dir)
+        let .Some(identity) = expected else { return refuse("unsafe candidate") }
+        if !yes {
+            if answer("Move ${terminal_path(item.path)} to private quarantine? Type yes > ")? != "yes" { return 0 }
+        }
+        let .Some(rules) = configured_paths(base, true) else { return refuse("cannot verify protection rules") }
+        if excluded(item.path, rules) || !pinned(item.path, identity, 0) {
+            return refuse("candidate or protection rules changed")
+        }
+        if yes && Directory.probe(join(base, "Library/LaunchAgents")) != 0 {
+            return refuse("cannot verify LaunchAgent references")
+        }
+        // Re-run the exact same ownership, Git, open-file and identity checks
+        // as a single-item quarantine. Never turn a list of paths into rm.
+        if quarantine("quarantine", item.path, true, yes)? != 0 { code = 1 }
+    }
+    code
+}
+
+@derive(std.Json)
+priv struct AppListing { name: str, path: str, uninstall_name: str, size: str, source: str, bundle_id: str }
+
+priv fn list_apps(report: Report) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let apps: Vec<AppListing> = []
+    for item in report.items {
+        let file = basename(item.path)
+        let name = file[..file.len() - 4].clone()
+        apps.push(AppListing { name: name.clone(), path: item.path.clone(), uninstall_name: name.clone(),
+            size: display_size(item.bytes), source: "App", bundle_id: "" })
+    }
+    std.sys.Stdio.write_out("${std.json.encode(apps)}\n")?
+    if report.errors == 0 { 0 } else { 1 }
+}

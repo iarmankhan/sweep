@@ -13,6 +13,17 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <time.h>
+
+static int inactive(time_t modified) {
+    time_t now = time(NULL);
+    return modified > 0 && now > 604800 && modified <= now - 604800;
+}
+
+int32_t sweep_inactive(uint64_t dir) {
+    struct stat st;
+    return fstat(dirfd((DIR *)(uintptr_t)dir), &st) == 0 && inactive(st.st_mtime);
+}
 
 // Open each component relative to a pinned directory, even for the initial
 // user-supplied path. O_NOFOLLOW alone does not protect intermediate links.
@@ -72,6 +83,7 @@ int64_t sweep_next(uint64_t dir, uint8_t *name, size_t cap, uint64_t *meta, size
         struct stat st;
         if (fstatat(dirfd(stream), s, &st, AT_SYMLINK_NOFOLLOW)) return -1;
         memcpy(name, s, n);
+        if (count >= 3) meta[2] = inactive(st.st_mtime);
         meta[0] = S_ISREG(st.st_mode) ? 1 : S_ISDIR(st.st_mode) ? 2 : 0;
         meta[1] = S_ISREG(st.st_mode) && st.st_size > 0 ? (uint64_t)st.st_size : 0;
         return (int64_t)n;
@@ -100,4 +112,62 @@ int32_t sweep_space(uint64_t dir, uint64_t *sizes, size_t count) {
     sizes[0] = (uint64_t)v.f_blocks * v.f_frsize;
     sizes[1] = (uint64_t)v.f_bavail * v.f_frsize;
     return 0;
+}
+
+int32_t sweep_terminal(void) {
+    return isatty(STDIN_FILENO) && isatty(STDOUT_FILENO);
+}
+
+// Missing optional roots are normal. Never treat an unsafe or unreadable
+// configured directory as an instruction to scan a wider parent.
+int32_t sweep_probe(const uint8_t *path, size_t len) {
+    errno = 0;
+    uint64_t dir = sweep_open(0, path, len);
+    if (!dir) return errno == ENOENT ? 0 : -1;
+    sweep_close(dir);
+    return 1;
+}
+
+uint64_t sweep_modified(uint64_t dir) {
+    struct stat st;
+    if (fstat(dirfd((DIR *)(uintptr_t)dir), &st)) return 0;
+#ifdef __APPLE__
+    struct timespec t = st.st_mtimespec;
+#else
+    struct timespec t = st.st_mtim;
+#endif
+    return (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
+// Only the user's regular configuration files are accepted. No shell expansion,
+// links, FIFOs or unbounded reads. -1 denotes absence and -2 a bad file.
+int64_t sweep_paths(uint64_t dir, int32_t protected_list, uint8_t *buf, size_t cap) {
+    int fd = openat(dirfd((DIR *)(uintptr_t)dir), protected_list ? "whitelist" : "purge_paths",
+                    O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return errno == ENOENT ? -1 : -2;
+    struct stat st;
+    size_t used = 0;
+    int valid = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid()
+                && !(st.st_mode & 0022);
+    while (valid && used < cap) {
+        ssize_t n = read(fd, buf + used, cap - used);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) valid = 0;
+        if (n <= 0) break;
+        used += n;
+    }
+    close(fd);
+    return valid && used < cap ? (int64_t)used : -2;
+}
+
+
+uint64_t sweep_clock_ms(void) {
+    struct timespec t;
+    if (clock_gettime(CLOCK_MONOTONIC, &t)) return 0;
+    return (uint64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+int32_t sweep_cwd_valid(void) {
+    char cwd[PATH_MAX];
+    return getcwd(cwd, sizeof cwd) != NULL || errno == ERANGE;
 }

@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+priv struct Choice { title: str, hint: str, command: str }
+
+priv fn menu() -> str needs { Directory, std.sys.Stdio } fails { std.sys.IoError } {
+    if Directory.terminal() == 0 { return "help" }
+    let choices: Vec<Choice> = [
+        Choice { title: "Clean     ", hint: "Preview developer caches", command: "clean-preview" },
+        Choice { title: "Apps      ", hint: "Measure installed applications", command: "apps" },
+        Choice { title: "Optimize  ", hint: "Preview system maintenance", command: "optimize-preview" },
+        Choice { title: "Analyze   ", hint: "Explore this directory", command: "analyze" },
+        Choice { title: "Status    ", hint: "Check system health", command: "status" },
+        Choice { title: "Purge     ", hint: "Find build artifacts", command: "purge-preview" },
+        Choice { title: "Installer ", hint: "Locate downloaded packages", command: "installer" },
+        Choice { title: "History   ", hint: "Review recovery receipts", command: "history" },
+    ]
+    let selected: u64 = 0
+    let redraw = ""
+    loop {
+        let screen = Directory.menu_screen()
+        let color = screen == 2 || screen == 4
+        let full = screen >= 3
+        let accent = if color { "\x1b[1;38;5;203m" } else { "" }
+        let muted = if color { "\x1b[38;5;245m" } else { "" }
+        let reset = if color { "\x1b[0m" } else { "" }
+        let lines: Vec<str> = []
+        if full {
+            lines.push("    ${accent} ▴${reset}")
+            lines.push("    ${accent}◢█◣   SWEEP${reset}   ${muted}Disk tools  /  Built in Blood${reset}")
+            lines.push("    ${accent}◥█◤${reset}   Read-only previews")
+            lines.push("")
+        } else { lines.push("${accent}Sweep${reset}  /  Preview") }
+        for i in 0..choices.len() {
+            let item = choices[i]
+            let lead = if i == selected { "${accent}  › " } else { "    " }
+            let note = if full { "  ${muted}${item.hint}" } else { "" }
+            lines.push("${lead}${i + 1}  ${item.title}${note}${reset}")
+        }
+        if full {
+            lines.push("")
+            lines.push("    ${accent}↑↓${reset} Move    Enter Open    M More    V Version    Q Quit")
+        } else { lines.push("1–8 Open   Q Quit") }
+        std.sys.Stdio.write_out("${redraw}${std.text.join(lines, "\n")}\n")?
+        if screen != 0 { redraw = "\x1b[${lines.len()}A\r\x1b[J" }
+        let key = Directory.menu_key()
+        if key < 0 || key == 3 || key == 4 || key == 27 || key == 'q' || key == 'Q' { return "" }
+        if key == 'm' || key == 'M' || key == '?' { return "help" }
+        if key == 'v' || key == 'V' { return "version" }
+        if key == 10 || key == 13 { return choices[selected].command.clone() }
+        if key >= '1' && key <= '8' { return choices[(key - '1').to_u64()].command.clone() }
+        if (key == 'k' || key == 'K') && selected > 0 { selected -= 1 }
+        if (key == 'j' || key == 'J') && selected + 1 < choices.len() { selected += 1 }
+        if key == 'g' { selected = 0 }
+        if key == 'G' { selected = choices.len() - 1 }
+    }
+}

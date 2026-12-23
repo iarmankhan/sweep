@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+// Do not source shell configuration or traverse cloud mounts on discovery.
+priv fn configured_paths(base: str, protected_list: bool) -> Option<Vec<str>> needs { Directory } {
+    let roots: Vec<str> = []
+    let config = join(base, ".config/mole")
+    if Directory.probe(config) == 0 { return .Some(roots) }
+    let dir = Directory.open(0, config)
+    if dir == 0 { return .None }
+    defer Directory.close(dir)
+    let buf = std.bytes.Bytes.zeroed(65536)
+    let n = Directory.paths(dir, if protected_list { 1 } else { 0 }, mut buf.slice_mut(0, 65536))
+    if n == -1 { return .Some(roots) }
+    if n < 0 { return .None }
+    let contents = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+        std.Malformed { .. } => { return .None },
+    }
+    for line in contents.lines() {
+        let path = line.trim()
+        if path.is_empty() || path.starts_with("#") { continue }
+        let expanded = if path.starts_with("~/") { join(base, path[2..]) } else { path.clone() }
+        if protected_list {
+            if !expanded.starts_with("/") || expanded.contains("*") || expanded.contains("?") ||
+                expanded.contains("[") || expanded.contains("..") || expanded.contains("//") ||
+                expanded.contains("/./") || expanded.ends_with("/.") || expanded.contains("\x00") { return .None }
+            roots.push(expanded)
+            continue
+        }
+        if !physical(expanded) || !expanded.starts_with(join(base, "")) || roots.len() >= 256 { return .None }
+        let relative = folded(expanded[base.len() + 1..])
+        if relative == "library" || relative.starts_with("library/cloudstorage") ||
+            relative.starts_with("library/mobile documents") || relative.starts_with("dropbox") ||
+            relative.starts_with("onedrive") || relative.starts_with("google drive") { return .None }
+        let duplicate = for other in roots {
+            if expanded == other { break true }
+            if expanded.starts_with(join(other, "")) || other.starts_with(join(expanded, "")) { return .None }
+        } else { false }
+        if duplicate { continue }
+        roots.push(expanded)
+    }
+    if !protected_list && roots.is_empty() { return .None }
+    .Some(roots)
+}
+
+priv fn locations(mode: str, base: str) -> Option<Vec<str>> needs { Directory } {
+    let paths: Vec<str> = []
+    if mode == "purge" {
+        let .Some(custom) = configured_paths(base, false) else { return .None }
+        if !custom.is_empty() { return .Some(custom) }
+        for name in ["www", "dev", "Projects", "GitHub", "Code", "Workspace", "Repos", "Development",
+                     "Developer", ".codex/worktrees", ".claude/worktrees", ".t3/worktrees"] {
+            paths.push(join(base, name))
+        }
+    } else if mode == "installer" {
+        for name in ["Downloads", "Public", "Library/Downloads", "Library/Caches/Homebrew"] {
+            paths.push(join(base, name))
+        }
+    } else if mode == "apps" || mode == "uninstall" {
+        paths.push(join(base, "Applications"))
+        paths.push("/Applications")
+    } else { paths.push(base.clone()) }
+    .Some(paths)
+}
+
+priv fn rank(mut report: Report) {
+    report.items.sort_by { (a: Item, b: Item) -> Ordering =>
+        if a.bytes == b.bytes { a.path.cmp(b.path) } else { b.bytes.cmp(a.bytes) }
+    }
+}
+
+priv fn combined(roots: Vec<str>, mode: str, optional: bool, debug: bool, include_empty: bool, filter: str) -> Report needs { Directory, std.sys.Stdio } {
+    let report = Report { mode: mode.clone() }
+    let seen = Set.new<str>()
+    for root in roots {
+        if debug { std.sys.Stdio.eprintln("sweep: checking ${terminal_path(root)}") }
+        if optional && Directory.probe(root) == 0 { continue }
+        let task: Task = match mode {
+            "purge" => .Discover,
+            "installer" => .Installer,
+            "apps" | "uninstall" => .Apps,
+            "clean" => .Caches(root.len() + if root.ends_with("/") { 0u64 } else { 1u64 }),
+            _ => { problem(root, mut report); return report },
+        }
+        let part = collect(root, mode, task)
+        report.errors += part.errors
+        for item in move part.items {
+            if mode == "purge" && !include_empty && item.bytes == 0 { continue }
+            if !filter.is_empty() {
+                if filter.contains("/") {
+                    if filter != item.path { continue }
+                } else if !folded(basename(item.path)).contains(folded(filter)) { continue }
+            }
+            if !seen.insert(item.path.clone()) { continue }
+            if item.bytes > 18446744073709551615u64 - report.bytes {
+                problem(item.path, mut report)
+                continue
+            }
+            report.bytes += item.bytes
+            report.items.push(move item)
+        }
+    }
+    rank(mut report)
+    report
+}

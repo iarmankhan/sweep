@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+@derive(std.Json)
+priv struct Entry { name: str, path: str, size: u64, is_dir: bool, scan_status: str }
+
+@derive(std.Json)
+priv struct Analysis {
+    path: str, overview: bool, entries: Vec<Entry>, total_size: u64, total_files: u64,
+    duration_ms: u64, scan_status: str,
+    // Preserve the original Sweep report fields for existing scripts.
+    mode: str, bytes: u64, items: Vec<Item>, errors: u64,
+}
+
+priv fn basename(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn analyze(roots: Vec<str>, json: bool, debug: bool) -> u8 needs { Directory, std.sys.Stdio } fails { std.sys.IoError } {
+    if !json && roots.len() > 1 { return usage_error("multiple paths require --json") }
+    if !json && Directory.terminal() == 1 { return browse(roots[0])? }
+    let code: u8 = 0
+    for root in roots {
+        if debug { std.sys.Stdio.eprintln("sweep: checking ${terminal_path(root)}") }
+        let start = Directory.clock_ms()
+        let result = collect(root, "analyze", Task.Analyze)
+        rank(mut result)
+        if result.errors != 0 { code = 1 }
+        if !json { output(result, false, false)?; continue }
+        let entries: Vec<Entry> = []
+        for item in result.items {
+            entries.push(Entry { name: basename(item.path), path: item.path.clone(), size: item.bytes,
+                is_dir: item.is_dir, scan_status: if item.partial { "partial" } else { "complete" } })
+        }
+        let state = if result.errors == 0 { "complete" } else if entries.is_empty() { "unavailable" } else { "partial" }
+        let record = Analysis { path: root.clone(), overview: false, entries: move entries, total_size: result.bytes,
+            total_files: result.files, duration_ms: Directory.clock_ms() - start, scan_status: state,
+            mode: "analyze", bytes: result.bytes, errors: result.errors, items: move result.items }
+        std.sys.Stdio.write_out("${std.json.encode(record)}\n")?
+    }
+    code
+}

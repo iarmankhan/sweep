@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+@derive(Copy, std.Json)
+priv struct CpuInfo { usage: u64, logical_cpu: u64 }
+@derive(Copy, std.Json)
+priv struct MemoryInfo { used: u64, total: u64, available: u64, used_percent: u64 }
+@derive(std.Json)
+priv struct DiskInfo { path: str, used: u64, total: u64, used_percent: u64 }
+@derive(Copy, std.Json)
+priv struct Transfer { read_rate: f64, write_rate: f64 }
+@derive(std.Json)
+priv struct Traffic { name: str, rx_rate_mbs: f64, tx_rate_mbs: f64 }
+@derive(std.Json)
+priv struct Metrics {
+    path: str, capacity: u64, available: u64,
+    collected_at: str, host: str, uptime: str, uptime_seconds: u64,
+    cpu: CpuInfo, memory: MemoryInfo, disks: Vec<DiskInfo>,
+    health_score: u64, health_score_msg: str,
+    disk_io: Option<Transfer>, network: Vec<Traffic>,
+}
+
+priv fn interval_ms(raw: str) -> u64 {
+    if raw.is_empty() { return 1000 }
+    let factor = if raw.ends_with("ms") { 1u64 } else if raw.ends_with("s") { 1000u64 }
+        else if raw.ends_with("m") { 60000u64 } else if raw.ends_with("h") { 3600000u64 }
+        else { return 0 }
+    let n = raw.len() - if factor == 1 { 2u64 } else { 1u64 }
+    let amount = try { std.num.parse_f64(raw[..n])? } catch { std.Malformed { .. } => { return 0 }, }
+    let ms = amount * factor.to_f64()
+    if ms >= 1.0 && ms <= 86400000.0 { ms.to_u64() } else { 0 }
+}
+
+priv fn percent(used: u64, total: u64) -> u64 {
+    if total == 0 { return 0 }
+    if used >= total { return 100 }
+    (used.to_f64() * 100.0 / total.to_f64()).to_u64()
+}
+
+priv fn gauge(pct: u64, color: bool) -> str {
+    let count = pct / 5
+    let fill = "████████████████████"[..count * 3]
+    let rest = "────────────────────"[count * 3..]
+    let digits = "${pct}"
+    let pad = "   "[digits.len()..]
+    if !color { return "${fill}${rest}  ${pad}${pct}%" }
+    "\x1b[38;5;203m${fill}\x1b[38;5;240m${rest}\x1b[0m  ${pad}${pct}%"
+}
+
+priv fn dashboard(m: Metrics, screen: i32) -> str {
+    let color = screen == 2 || screen == 4
+    let title = if color { "\x1b[1;38;5;203m◆  SWEEP\x1b[0m" } else { "SWEEP" }
+    if screen < 3 {
+        return "${title}  /  ${m.health_score}/100\nCPU     ${m.cpu.usage}%\nMemory  ${m.memory.used_percent}%\nDisk    ${m.disks[0].used_percent}%\nEnter to exit"
+    }
+    let used = display_size(m.memory.used)
+    let ram = display_size(m.memory.total)
+    let free = display_size(m.available)
+    let name = terminal_path(m.host)
+    let cpu = gauge(m.cpu.usage, color)
+    let mem = gauge(m.memory.used_percent, color)
+    let disk = gauge(m.disks[0].used_percent, color)
+    "${title}   ${name}   up ${m.uptime}\n\nCPU     ${cpu}   ${m.cpu.logical_cpu} logical CPUs\nMemory  ${mem}   ${used} / ${ram}\nDisk    ${disk}   ${free} available\n\nHealth  ${m.health_score}/100    ${m.health_score_msg}\n\nEnter to exit"
+}
+
+priv fn delta(now: u64, before: u64) -> u64 {
+    if now > before { now - before } else { 0 }
+}
+
+priv fn rate(now: u64, before: u64, elapsed: u64) -> f64 {
+    delta(now, before).to_f64() / elapsed.to_f64() / 1000.0
+}
+
+// Counters follow status.c. Read one initial sample and use consecutive
+// deltas on later updates, so --watch doesn't pay for a second sampling loop.
+priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, debug: bool) -> u8 needs { Directory, std.sys.Stdio } fails { std.sys.IoError } {
+    if words.len() > 1 { return usage_error("expected at most one volume path") }
+    if !watch && !interval.is_empty() { return usage_error("--interval requires --watch") }
+    let period = interval_ms(interval)
+    if period == 0 { return usage_error("invalid --interval (use 200ms or 1s)") }
+    let path = if words.is_empty() { "." } else { words[0].clone() }
+    let dir = Directory.open(0, path)
+    if dir == 0 {
+        std.sys.Stdio.eprintln("sweep: cannot open ${terminal_path(path)}")
+        return 1
+    }
+    defer Directory.close(dir)
+    let interactive = !watch && !json && Directory.terminal() == 1
+    if debug { std.sys.Stdio.eprintln("sweep: sampling system metrics for ${terminal_path(path)}") }
+    let sizes: Vec<u64> = [0, 0]
+    let text = std.bytes.Bytes.zeroed(320)
+    let before: Vec<u64> = [0,0,0,0,0,0,0,0,0,0,0,0,0]
+    let last = Directory.clock_ms()
+    if Directory.metrics(mut before.items.slice_mut(0, 13), mut text.slice_mut(0, 320)) != 0 {
+        std.sys.Stdio.eprintln("sweep: unable to sample system metrics")
+        return 1
+    }
+    let delay: u64 = 30
+    loop {
+        if Directory.pause_ms(delay) != 0 { return 1 }
+        let v: Vec<u64> = [0,0,0,0,0,0,0,0,0,0,0,0,0]
+        if Directory.metrics(mut v.items.slice_mut(0, 13), mut text.slice_mut(0, 320)) != 0 ||
+            Directory.space(dir, mut sizes.items.slice_mut(0, 2)) != 0 {
+            std.sys.Stdio.eprintln("sweep: unable to sample system or disk metrics")
+            return 1
+        }
+        let now = Directory.clock_ms()
+        let elapsed = if now > last { now - last } else { 1u64 }
+        let time = try { std.text.from_utf8_slice(text.view_range(0, 24))? } catch { std.Malformed { .. } => { return 1 }, }
+        let host = try { std.text.from_utf8_slice(text.view_range(24, 24 + v[12]))? } catch { std.Malformed { .. } => "<invalid>", }
+        let cpu = percent(delta(v[0], before[0]), delta(v[1], before[1]))
+        let ram = percent(v[3] - v[4], v[3])
+        let disk_used = delta(sizes[0], sizes[1])
+        let disk = percent(disk_used, sizes[0])
+        // Sweep's score is an explicit headroom heuristic, not a diagnosis.
+        let penalty = delta(cpu, 80) + 2 * delta(ram, 80) + 2 * delta(disk, 80)
+        let message = if disk >= 90 { "Low disk space" } else if ram >= 90 { "High memory use" }
+            else if cpu >= 90 { "High CPU use" } else { "Within normal limits" }
+        let network: Vec<Traffic> = []
+        if v[8] == 1 && before[8] == 1 {
+            network.push(Traffic { name: "all", rx_rate_mbs: rate(v[6], before[6], elapsed), tx_rate_mbs: rate(v[7], before[7], elapsed) })
+        }
+        let io: Option<Transfer> = if v[11] == 1 && before[11] == 1 {
+            .Some(Transfer { read_rate: rate(v[9], before[9], elapsed), write_rate: rate(v[10], before[10], elapsed) })
+        } else { .None }
+        let m = Metrics {
+            path: path.clone(), capacity: sizes[0], available: sizes[1],
+            host: host, collected_at: time, uptime_seconds: v[5], uptime: "${v[5] / 86400}d ${v[5] / 3600 % 24}h ${v[5] / 60 % 60}m",
+            cpu: CpuInfo { usage: cpu, logical_cpu: v[2] },
+            memory: MemoryInfo { total: v[3], used: v[3] - v[4], available: v[4], used_percent: ram },
+            disks: [DiskInfo { path: path.clone(), total: sizes[0], used: disk_used, used_percent: disk }],
+            health_score: 100 - penalty, health_score_msg: message,
+            disk_io: move io, network: move network,
+        }
+        if interactive {
+            let screen = Directory.menu_screen()
+            if screen == 0 {
+                std.sys.Stdio.write_out("CPU ${cpu}%   Memory ${ram}%   Disk ${disk}%   Health ${m.health_score}/100\n")?
+                return 0
+            }
+            std.sys.Stdio.write_out("\x1b[H\x1b[2J${dashboard(m, screen)}\n")?
+            if Directory.pause_ms(0) != 0 { return 0 }
+        } else {
+            std.sys.Stdio.write_out("${std.json.encode(m)}\n")?
+            if !watch { return 0 }
+        }
+        before = move v
+        last = now
+        delay = period
+    }
+}
