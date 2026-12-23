@@ -18,7 +18,7 @@ After building from source, run these commands from the checkout. The parenthese
 )
 ```
 
-## Changes on main since RC 5
+## Changes in RC 6
 
 - With no purge configuration, Sweep also checks for project markers in top-level home folders and their immediate children. Discovery stops at six levels under each project root. Extra inferred roots are excluded from unattended `--yes` runs. Explicit `scan` still uses Sweep’s original traversal.
 - `clean -n` recognizes more developer, desktop and browser caches. Review-only paths remain in place. `uninstall -n --with-data` separates shared containers, ByHost preferences and name-only matches from verified bundle data.
@@ -38,7 +38,7 @@ After building from source, run these commands from the checkout. The parenthese
 | `mo purge --yes` | Attempts reversible quarantine of supported inactive artifacts. Recent or unverified entries fail closed. | Does not free disk space. Files and folders must be at least seven days old. Simple LaunchAgents with a single system program are allowed. Complex jobs, links, binary plists and unreadable entries block unattended runs. Partial success is possible. Check stderr, exit status and receipts. |
 | `mo purge --paths`, `mo clean --whitelist` | Prints configuration. A terminal also offers an editor. | Saves only to ~/.config/sweep. Use -n or --json to avoid the editor. |
 | `mo analyze`, `mo analyse` | Local storage overview with no argument, or interactive drill-down for a supplied path. MO_ANALYZE_PATH takes precedence. `--json` produces one record per path. | Explicit JSON paths report allocated bytes capped at logical size and count hard-linked content once. Sweep’s original bytes field and the overview use logical sizes. Explicit JSON scans count fully shared APFS clones once when the filesystem reports their identity. Partially shared extents can overlap. Overview scans local home and library trees and macOS Applications, with a 15-second and one-million-entry budget. Nested insights overlap parent totals. No deletion from the browser. Output includes original Sweep fields alongside entries, totals, timing and scan state. |
-| `mo status` | Live terminal dashboard, automatic JSON on pipes, `--watch --interval 200ms` and `--ndjson`. | The score uses available health signals. Per-core CPU, swap, memory pressure, battery and GPU readings depend on the host. RC 5 aggregates network activity. See above for per-interface reporting on main. SMART and CPU temperature are missing. Disk throughput uses macOS storage-driver counters and stays unavailable when the device set changes. Some upstream sensors and fields are absent. |
+| `mo status` | Live terminal dashboard, automatic JSON on pipes, `--watch --interval 200ms` and `--ndjson`. | The score uses available health signals. Per-core CPU, swap, memory pressure, battery and GPU readings depend on the host. RC 5 aggregates network activity. RC 6 reports per-interface rates. SMART and CPU temperature are missing. Disk throughput uses macOS storage-driver counters and stays unavailable when the device set changes. Some upstream sensors and fields are absent. |
 | `mo uninstall --list` | Lists applications, with a JSON array on pipes. `-n` previews name matches. Interactive macOS selection can send one eligible user-owned bundle directly under Applications to Trash. | Reads XML and binary bundle metadata and local cask links. Preview associated files with `-n --with-data`. Review exact bundle-ID matches individually. Eligible cache and log entries start selected. Use --with-data to preselect personal files or --keep-data to exclude them. Ambiguous owners, managed apps and privileged removals are restricted. See the permanent option below. |
 | `mo installer -n` | Scans local folders including Desktop, Documents, Mail and Telegram downloads. Recognizes ISO files and checks the first 50 ZIP names for installers without unpacking. | ZIP64 and indexes over 8 MiB are unsupported. Only regular installers directly under Downloads, Library/Downloads, Public or the Homebrew download cache are eligible for Trash. |
 | `mo slim -n` | Inspects universal Mach-O binaries and estimates Intel slice bytes. | Without -n, select a user-owned Developer ID app on Apple silicon. Sweep thins a private clone, checks signatures and Gatekeeper, then exchanges the app with its clone. The original stays in Trash. No re-signing. Failed staging may leave a copy in Trash. Successful replacement of a real signed app has not been verified. |
@@ -66,16 +66,30 @@ Use `sweep history --receipts` and then `sweep restore RECEIPT --apply` to resto
 
 ## Evidence
 
-[The upstream test runner](../scripts/verify-mole.sh) extracts unchanged CLI tests from the pinned Git commit, replaces the launcher with Sweep and gives its analyzer and status entry points the command names they need. The Linux x86-64 run for [dc9b428](https://github.com/iarmankhan/sweep/commit/dc9b428a8cca412cadea2b170c249e0dfa67b2a3) passed 96 selected cases across six suites (31 CLI, 28 history, 4 cleanup, 5 purge, 23 completion and 5 installer). Selection depends on macOS, Zsh and timeout availability. Many other tests exercise Mole’s internal Bash functions. The separate reference workflow tests Mole itself.
+[The upstream test runner](../scripts/verify-mole.sh) extracts unchanged CLI tests from the pinned Git commit, replaces the launcher with Sweep and gives its analyzer and status entry points the command names they need. [RC 6](https://github.com/iarmankhan/sweep/commit/73306b0d8ab2ba93ebfce806bb890104f24e516b) passed all selected cases on Apple silicon macOS 27.2.1 and Linux x86-64.
+
+| Pinned Mole suite | Cases declared | Passed on Apple silicon | Passed on Linux x86-64 |
+| --- | ---: | ---: | ---: |
+| CLI | 80 | 32 | 31 |
+| History | 47 | 28 | 28 |
+| Cleanup core | 91 | 4 | 4 |
+| Purge | 153 | 5 | 5 |
+| Completion | 33 | 23 | 23 |
+| Installer | 31 | 5 | 5 |
+| Total across these six suites | 435 | 97 | 96 |
+
+These counts describe the selected executable tests. They cannot establish a percentage of feature parity. Selection depends on macOS, Zsh and timeout availability. Many other tests exercise Mole’s internal Bash functions. The separate reference workflow tests Mole itself.
+
+The local Mac run also passed five Blood tests, nine Python integration suites, an isolated Touch ID fixture, the native analyzer comparison and 132 benchmark samples. The Xcode retention fixture runs on Linux because an active Xcode or Simulator process suppresses discovery on macOS. Physical-drive recovery, replacement of a real signed app and changes to a live PAM file remain unverified.
 
 The macOS job builds Mole’s Go analyzer from the same commit. Both executables receive a directory with a nested large file, symbolic links and APFS clones, a missing path and a valid target after the error. The comparison covers paths, entry types, counts, sizes, scan state, large files and exit code. It excludes timing and enumeration order. Explicit JSON scans report links without following them. Sweep emits extra fields and returns a nonzero exit code for incomplete scans.
 
-[Raw Linux x86-64 measurements for aea38e4](../benchmarks/rc5-linux-x86_64.csv) include CLI startup and output collection. Every sample checks candidate paths on generated fixtures. Medians in milliseconds for 11 measured rounds after warmup are shown below.
+[Raw Linux x86-64 measurements for 73306b0](../benchmarks/rc6-linux-x86_64.csv) include CLI startup and output collection. Every sample checks candidate paths on generated fixtures. Medians in milliseconds for 11 measured rounds after warmup are shown below.
 
 | Projects | Files per artifact | Sweep purge -n --json | Sweep scan | Mole discovery via find |
 | ---: | ---: | ---: | ---: | ---: |
-| 3 | 10 | 0.730 | 0.777 | 109.755 |
-| 60 | 10 | 1.760 | 2.000 | 582.213 |
-| 3 | 2,000 | 7.396 | 7.718 | 111.479 |
+| 3 | 10 | 1.028 | 0.962 | 131.823 |
+| 60 | 10 | 3.447 | 3.254 | 883.656 |
+| 3 | 2,000 | 10.976 | 11.883 | 132.367 |
 
 Mole timings include starting Bash, sourcing the scanner and running `scan_purge_targets` with the find backend. Sweep and Mole have different discovery policies outside these fixtures. This measures a shared operation on Linux. It does not establish a general macOS speedup or equivalent end-to-end cleanup.

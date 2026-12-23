@@ -10,19 +10,19 @@ On a macOS 15 GitHub runner, both commands found the expected paths in every tim
 
 | Projects | Files per artifact | Sweep `purge -n --json` | Mole Bash scanner with `find` |
 | ---: | ---: | ---: | ---: |
-| 3 | 10 | 6.02 | 571.49 |
-| 60 | 10 | 9.58 | 4,796.90 |
-| 3 | 2,000 | 18.31 | 566.50 |
+| 3 | 10 | 5.93 | 599.33 |
+| 60 | 10 | 16.81 | 5,725.56 |
+| 3 | 2,000 | 26.45 | 861.48 |
 
-[Raw RC 5 samples](benchmarks/rc5-macos-arm64.csv) · [Benchmark script](benchmark.py) · [CI run](https://github.com/iarmankhan/sweep/actions/runs/51355883934)
+[Raw RC 6 samples](benchmarks/rc6-macos-arm64.csv) · [Benchmark script](benchmark.py) · [CI run](https://github.com/iarmankhan/sweep/actions/runs/51360643921)
 
 This comparison includes process startup and path discovery on generated projects. It does not measure deleting files, interactive use or a full Mac cleanup. Discovery rules differ outside these fixtures.
 
 ## Trying the Mole command interface
 
-[Download the 0.3.0 RC 5 prerelease](https://github.com/iarmankhan/sweep/releases/tag/v0.3.0-rc.5) for Apple silicon or Linux. It includes `mo` and `mole` entry points, a Blood-themed menu, live status, multi-path JSON Lines analysis and reversible project cleanup. It runs without a Mole installation. Homebrew v0.2.0 predates these changes.
+[Download the 0.3.0 RC 6 prerelease](https://github.com/iarmankhan/sweep/releases/tag/v0.3.0-rc.6) for Apple silicon or Linux. It includes `mo` and `mole` entry points, a Blood-themed menu, live status, multi-path JSON Lines analysis and reversible project cleanup. It runs without a Mole installation. Homebrew v0.2.0 predates these changes.
 
-[Check the migration guide](docs/compatibility.md) before using existing scripts. RC 5 passed [95 selected upstream tests on macOS and 96 on each Linux runner](https://github.com/iarmankhan/sweep/actions/runs/51355883934). The macOS job also compared JSON results with Mole’s native analyzer on a shared fixture. Review the [command map](docs/compatibility.md#command-map) before using it. Cleanup behavior and some JSON formats differ.
+[Check the migration guide](docs/compatibility.md) before using existing scripts. RC 6 passed [95 selected upstream tests on macOS and 96 on each Linux runner](https://github.com/iarmankhan/sweep/actions/runs/51360643921). The macOS job also compared JSON results with Mole’s native analyzer on a shared fixture. Review the [command map](docs/compatibility.md#command-map) before using it. Cleanup behavior and some JSON formats differ.
 
 ```sh
 scripts/build-release.sh
@@ -63,7 +63,7 @@ To build from source, install [Blood](https://blood-lang.org/) 0.0.19 and a C co
 
 | Command | What it shows |
 | --- | --- |
-| status [PATH] | Volume capacity and space available to the current user |
+| status [PATH] | Live CPU, memory, disk, network and battery readings, proxy configuration and Trash size |
 | analyze [ROOT] | Local storage overview or immediate children ranked by recursive size |
 | browse ROOT | Pick a directory by number, go back with b, quit with q |
 | scan ROOT or purge ROOT | Outermost project artifacts with supporting markers |
