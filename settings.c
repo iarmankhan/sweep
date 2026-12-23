@@ -362,3 +362,32 @@ int32_t sweep_optimize_log(uint64_t home, uint64_t items, uint64_t failed, int32
     }
     return append_summary(home, "sweep", "operations.log", line, (size_t)n);
 }
+
+// One atomic, path-free entry per successful move. An interrupted batch still
+// has a record for each completed item. Never describe quarantine as deletion.
+int32_t sweep_q_event(uint64_t home, int32_t event) {
+    const char *command, *action;
+    switch (event) {
+        case 1: command = "clean"; action = "QUARANTINED"; break;
+        case 2: command = "purge"; action = "QUARANTINED"; break;
+        case 3: command = "uninstall"; action = "TRASHED"; break;
+        case 4: command = "uninstall"; action = "REMOVED"; break;
+        case 5: command = "installer"; action = "TRASHED"; break;
+        case 6: command = "restore"; action = "RESTORED"; break;
+        case 7: command = "trash"; action = "TRASHED"; break;
+        case 8: command = "quarantine"; action = "QUARANTINED"; break;
+        default: return 0;
+    }
+    struct timespec now;
+    struct tm tm;
+    char stamp[32], line[512], tag[96];
+    if (clock_gettime(CLOCK_REALTIME, &now) || !localtime_r(&now.tv_sec, &tm) ||
+        !strftime(stamp, sizeof stamp, "%Y-%m-%d %H:%M:%S", &tm)) return 0;
+    int n = snprintf(tag, sizeof tag, "%s run=%lld-%09ld-%ld", command,
+                     (long long)now.tv_sec, now.tv_nsec, (long)getpid());
+    if (n <= 0 || (size_t)n >= sizeof tag) return 0;
+    n = snprintf(line, sizeof line, "[%s] [%s] %s\n"
+                 "# ========== %s session ended at %s, 1 items, unknown ==========\n",
+                 stamp, tag, action, tag, stamp);
+    return n > 0 && (size_t)n < sizeof line && append_summary(home, "sweep", "operations.log", line, (size_t)n);
+}

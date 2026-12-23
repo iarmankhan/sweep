@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+priv fn darwin_history_dir() -> str needs { Directory } {
+    let buf = std.bytes.Bytes.zeroed(4096)
+    let n = Directory.darwin_user_dir(mut buf.slice_mut(0, 4096))
+    if n <= 0 { return "" }
+    let path = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+        std.Malformed { .. } => { return "" },
+    }
+    join(path, "com.apple.notificationcenter/db2")
+}
+
+// A missing count means the source was busy, oversized, or unverified.
+// Never treat it as zero, or include history in reclaimable bytes.
+priv fn history_summary(mode: i32, status: i32, size: u64, count: u64) -> str {
+    if status <= 0 { return "unavailable" }
+    let age = if mode == 0 { "older than 30 days" } else if mode == 1 { "older than 90 days" } else { "recorded" }
+    let amount = display_size(size)
+    let scope = if mode == 1 { " allocated including WAL/SHM" } else { "" }
+    if status == 1 {
+        let threshold = if mode == 0 { "51,200 KiB" } else { "102,400 KiB" }
+        return "${amount}${scope}, below ${threshold} threshold"
+    }
+    let noun = if count == 1 { "entry" } else { "entries" }
+    if status == 3 { return "${amount}${scope}, ${count} ${noun} ${age}" }
+    "${amount}${scope}, count of entries ${age} unavailable"
+}
+
+priv fn history_audits(base: str, rules: Vec<str>, protections: Vec<str>) needs { Directory, Quarantine, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    if !std.os.macos() || Directory.login_home(base) != 1 { return }
+    if (std.sys.Env.var("MOLE_TEST_NO_AUTH") ?? "") == "1" || (std.sys.Env.var("MOLE_TEST_MODE") ?? "") == "1" { return }
+    let keys = ["notification_cleanup", "coreduet_cleanup", "quarantine_cleanup"]
+    let titles = ["Notification Center", "CoreDuet Knowledge", "Gatekeeper download history"]
+    let folders = ["Group Containers/group.com.apple.usernoted/db2", "Application Support/Knowledge", "Preferences"]
+    let files = ["db", "knowledgeC.db", "com.apple.LaunchServices.QuarantineEventsV2"]
+    for i in 0..3 {
+        if disabled(rules, keys[i]) { continue }
+        let info: Vec<u64> = [0,0]
+        let folder = join(base, "Library/${folders[i]}")
+        let result: i32 = 0
+        let protected_path = false
+        for attempt in 0..2 {
+            if attempt == 1 {
+                if i != 0 || result != 0 { break }
+                folder = darwin_history_dir()
+                if folder.is_empty() { break }
+            }
+            let path = join(folder, files[i])
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                let file = "${path}${suffix}"
+                if excluded(file, protections) ||
+                   (file.starts_with("/var/") && excluded("/private${file}", protections)) ||
+                   (file.starts_with("/private/var/") && excluded(file[8..].clone(), protections)) {
+                    protected_path = true
+                    break
+                }
+            }
+            if protected_path { break }
+            let dir = Directory.open(0, folder)
+            if dir == 0 { continue }
+            defer Directory.close(dir)
+            if Directory.local(dir) != 1 || snapshot(dir, 0).is_none() { result = -1; break }
+            result = Directory.history_stats(dir, i.to_i32(), mut info.items.slice_mut(0, 2))
+        }
+        if protected_path { continue }
+        let status = history_summary(i.to_i32(), result, info[0], info[1])
+        std.sys.Stdio.write_out("  [read-only] ${titles[i]}: ${status}. History retained.\n")?
+    }
+}

@@ -61,7 +61,10 @@ priv fn finder_caches() -> Vec<str> {
 }
 
 priv fn maintenance_plan(disk: bool) -> Vec<Action> {
+    let uid = std.os.current_euid() ?? 0u32
     let plan: Vec<Action> = [
+        Action { key: "disk_permissions_repair", title: "Reset permissions across your entire home directory for UID ${uid} (requires cached administrator access)",
+            command: ["/usr/bin/sudo", "-n", "--", "/usr/sbin/diskutil", "resetUserPermissions", "/", "${uid}"] },
         Action { key: "spotlight_index_optimize", title: "Rebuild a slow Spotlight index (may take hours, requires cached administrator access)",
             command: ["/usr/bin/sudo", "-n", "--", "/usr/bin/mdutil", "-E", "/"] },
         Action { key: "network_optimization", title: "Flush directory service caches (requires cached administrator access)", command: ["/usr/bin/sudo", "-n", "--", "/usr/bin/dscacheutil", "-flushcache"] },
@@ -86,8 +89,15 @@ priv fn maintenance_plan(disk: bool) -> Vec<Action> {
     plan
 }
 
-priv fn action_state(action: Action, rules: Vec<str>, protected_paths: Vec<str>, base: str) -> str needs { Directory, std.sys.Process, std.sys.Env } {
+priv fn action_state(action: Action, rules: Vec<str>, protected_paths: Vec<str>, base: str,
+                     mut permissions: Vec<u64>) -> str needs { Directory, std.sys.Process, std.sys.Env } {
     if disabled(rules, action.key) { return "protected" }
+    if action.key == "disk_permissions_repair" {
+        if !protected_paths.is_empty() { return "protected" }
+        if !std.os.macos() || Directory.login_home(base) != 1 || (std.os.current_euid() ?? 0u32) < 501 ||
+           std.sys.Env.var("MOLE_TEST_MODE").is_some() || std.sys.Env.var("MOLE_TEST_NO_AUTH").is_some() { return "skipped" }
+        return permission_state(base, mut permissions)
+    }
     if action.key == "spotlight_index_optimize" {
         if !std.os.macos() { return "macOS only" }
         if !protected_paths.is_empty() { return "protected" }
@@ -346,6 +356,7 @@ priv fn maintenance(command: str, opts: Options) -> u8 needs { std.sys.Env, std.
         std.sys.Stdio.write_out("Active Whitelist: ${terminal_path(std.text.join(rules, ", "))}\n")?
     }
     optimize_diagnostics(base)?
+    history_audits(base, rules, protections)?
     maintenance_audits(base, rules, protections)?
     let databases = database_plan(base, rules, protections)?
     let repairs = inspect_repairs(base, rules, protections)
@@ -360,13 +371,14 @@ priv fn maintenance(command: str, opts: Options) -> u8 needs { std.sys.Env, std.
     if repairs.incomplete { std.sys.Stdio.write_out("  [incomplete] Unverified preference files and shared lists will be kept.\n")? }
     if std.os.macos() {
         if !disabled(rules, "launch_agents_cleanup") { inspect_agents(base, protections)? }
-        if !disabled(rules, "disk_permissions_repair") { permission_audit(base)? }
     }
     let unchanged = 0u64
     let ready: Vec<u64> = []
+    let permissions: Vec<u64> = []
+    defer close_permission_dirs(permissions)
     for i in 0..plan.len() {
         let action = plan[i]
-        let marker = action_state(action, rules, protections, base)
+        let marker = action_state(action, rules, protections, base, mut permissions)
         if marker == "ready" { ready.push(i) }
         if marker == "unchanged" { unchanged += 1 }
         std.sys.Stdio.write_out("  [${marker}] ${action.title}\n")?
@@ -397,10 +409,17 @@ priv fn maintenance(command: str, opts: Options) -> u8 needs { std.sys.Env, std.
     }
     for i in ready {
         let action = plan[i]
-        if answer("${action.title}? Type yes to run, Enter to skip > ")? != "yes" { continue }
+        let consent = if action.key == "disk_permissions_repair" { "reset permissions" } else { "yes" }
+        if answer("${action.title}? Type ${consent} to run, Enter to skip > ")? != consent { continue }
         let .Some(current) = optimization_rules(base) else { std.sys.Stdio.eprintln("sweep: cannot verify optimization rules"); failed += 1; break }
         let .Some(paths) = configured_paths(base, true) else { std.sys.Stdio.eprintln("sweep: cannot verify path protections"); failed += 1; break }
-        if action_state(action, current, paths, base) != "ready" { continue }
+        let state = action_state(action, current, paths, base, mut permissions)
+        if action.key == "disk_permissions_repair" && state == "unavailable" {
+            std.sys.Stdio.eprintln("sweep: permission targets changed or cannot be verified. No permissions reset.")
+            failed += 1
+            continue
+        }
+        if state != "ready" { continue }
         if action.key == "spotlight_index_optimize" {
             if Directory.spotlight_probe(1) != 1 || Directory.spotlight_probe(2) != 1 { continue }
             let .Some(latest) = optimization_rules(base) else { std.sys.Stdio.eprintln("sweep: cannot verify optimization rules"); failed += 1; break }
@@ -418,20 +437,36 @@ priv fn maintenance(command: str, opts: Options) -> u8 needs { std.sys.Env, std.
     if failed == 0 { 0 } else { 1 }
 }
 
-priv fn permission_audit(base: str) needs { Directory, std.sys.Stdio } fails { std.sys.IoError } {
-    for path in [base.clone(), join(base, "Library"), join(base, "Library/Preferences")] {
+priv fn close_permission_dirs(dirs: Vec<u64>) needs { Directory } {
+    for dir in dirs { if dir != 0 { Directory.close(dir) } }
+}
+
+// diskutil targets the login account, never an arbitrary HOME or path.
+// Keep all three descriptors until the action finishes so an unlinked inode
+// cannot be reused during confirmation. Zero records a missing optional path.
+priv fn permission_state(base: str, mut reviewed: Vec<u64>) -> str needs { Directory } {
+    let issue = false
+    let device = 0u64
+    let first = reviewed.is_empty()
+    let paths = [base.clone(), join(base, "Library"), join(base, "Library/Preferences")]
+    if !first && reviewed.len() != paths.len() { return "unavailable" }
+    for i in 0..paths.len() {
+        let path = paths[i]
         let dir = Directory.open(0, path)
+        if first { reviewed.push(dir) }
+        defer { if !first && dir != 0 { Directory.close(dir) } }
         if dir == 0 {
-            if Directory.probe(path) < 0 { std.sys.Stdio.write_out("  [unavailable] Cannot inspect permissions for ${terminal_path(path)}\n")? }
-            continue
+            if i != 0 && reviewed[i] == 0 && Directory.probe(path) == 0 { continue }
+            return "unavailable"
         }
-        defer Directory.close(dir)
-        let issue = Directory.permission_issue(dir)
-        if issue < 0 { std.sys.Stdio.write_out("  [unavailable] Cannot inspect permissions for ${terminal_path(path)}\n")? }
-        if issue == 1 {
-            std.sys.Stdio.write_out("  [review] Check ownership and write permissions for ${terminal_path(path)}\n")?
-        }
+        if reviewed[i] == 0 { return "unavailable" }
+        if i == 0 { device = Directory.device(dir) }
+        if device == 0 || Directory.device(dir) != device || Directory.local(dir) != 1 { return "unavailable" }
+        let status = Directory.permission_issue(dir, if first { 0u64 } else { reviewed[i] })
+        if status < 0 { return "unavailable" }
+        if status == 1 { issue = true }
     }
+    if issue { "ready" } else { "unchanged" }
 }
 
 priv fn spotlight_state(base: str) -> str needs { Directory, std.sys.Env } {

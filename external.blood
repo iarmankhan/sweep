@@ -169,7 +169,7 @@ priv fn external_stamp(parent: u64, name: str, path: str, directory: bool, devic
     .Some(stamp)
 }
 
-priv fn external_place(root: u64, root_id: Vec<u64>, uuid: str, volume: str, item: Item, base: str) -> u8 needs { Directory, Quarantine, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn external_place(root: u64, root_id: Vec<u64>, uuid: str, volume: str, item: Item, base: str) -> u8 needs { Directory, Quarantine, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     if !external_target(volume, item.path) { return refuse("protected external path") }
     let leaf = basename(item.path)
     let parent_path = item.path[..item.path.len()-leaf.len()-1].clone()
@@ -215,6 +215,7 @@ priv fn external_place(root: u64, root_id: Vec<u64>, uuid: str, volume: str, ite
     if Quarantine.untracked(parent_path, leaf) != 1 || !pinned(volume, root_id, 0) ||
         !pinned(parent_path, project, 0) || !pinned(location, id, 1) ||
         Quarantine.relocate(parent, leaf, folder, "data", data) != 1 { return refuse("selection changed or external move failed") }
+    record_move(base, "clean")
     std.sys.Stdio.write_out("Quarantined ${terminal_path(item.path)}. Space is still in use.\nRestore receipt: ${terminal_path(location)}\n")?
     0
 }
@@ -250,7 +251,7 @@ priv fn external_cleanup(volume: str, base: str, rules: Vec<str>, preview: bool,
     return external_place(root, id, uuid, volume, report.items[choice-1], base)?
 }
 
-priv fn external_restore(path: str, apply: bool) -> u8 needs { Directory, Quarantine, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn external_restore(base: str, path: str, apply: bool) -> u8 needs { Directory, Quarantine, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     let parts = path.split("/")
     if parts.len() != 5 || parts[3] != STORE || !valid_ticket(parts[4]) { return refuse("invalid external receipt path") }
     let volume = join("/Volumes", parts[2])
@@ -290,6 +291,7 @@ priv fn external_restore(path: str, apply: bool) -> u8 needs { Directory, Quaran
     }
     if (external_id(root) ?? "") != record.uuid || !pinned(volume, id, 0) || !pinned(parent_path, origin.project, 0) || !pinned(path, origin.folder, 1) ||
         Quarantine.relocate(folder, "data", parent, origin.leaf, data) != 1 { return refuse("external restore failed") }
+    record_move(base, "restore")
     std.sys.Stdio.write_out("Restored ${terminal_path(origin.path)}\n")?
     0
 }

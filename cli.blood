@@ -1,14 +1,26 @@
 // SPDX-License-Identifier: GPL-3.0-only
 namespace sweep
 
-priv const USAGE: str = "Sweep 0.3.0-rc.7  •  developer disk tools\nUsage: sweep COMMAND [OPTIONS]\nWith the optional mo alias: mo clean -n, mo slim -n, mo purge -n, mo analyze, mo history, mo optimize -n\n\n  sweep status [PATH]           live system metrics or --watch\n  sweep analyze [ROOT]          overview or rank children by size\n  sweep browse ROOT             drill down into directories by number\n  sweep scan ROOT               find project artifacts (alias purge)\n  sweep clean [HOME]            preview known tool caches\n  sweep installer [ROOT]        locate installer packages\n  sweep apps [ROOT]             measure .app bundles\n  sweep large ROOT [MiB]        files at least 100 MiB by default\n  sweep purge [-n] [--paths]    preview configured project roots\n  sweep uninstall --list        inventory apps without removing them\n  sweep slim -n                 estimate Intel slices in universal apps\n  sweep optimize [-n]           review macOS cache resets\n  sweep touchid status          inspect sudo policy on macOS\n  sweep update | remove [-n]    manage a Homebrew installation\n  sweep completion SHELL        print bash, zsh or fish completions\n  sweep history [--limit N]     read Mole logs or --receipts\n  sweep quarantine PATH         preview moving one eligible artifact\n  sweep restore RECEIPT         preview recovery\n  sweep trash RECEIPT           hand off to Trash on macOS\n\nUse --json for inventories and history, --debug for scan paths.\n-n and --dry-run preview changes. Only explicit move commands accept --apply. Purge --yes uses quarantine unless --permanent is explicit.\n"
+priv const USAGE: str = "Sweep 0.3.0-rc.8  •  developer disk tools\nUsage: sweep COMMAND [OPTIONS]\nWith the optional mo alias: mo clean -n, mo slim -n, mo purge -n, mo analyze, mo history, mo optimize -n\n\n  sweep status [PATH]           live system metrics or --watch\n  sweep analyze [ROOT]          overview or rank children by size\n  sweep browse ROOT             drill down into directories by number\n  sweep scan ROOT               find project artifacts (alias purge)\n  sweep clean [HOME]            preview known tool caches\n  sweep installer [ROOT]        locate installer packages\n  sweep apps [ROOT]             measure .app bundles\n  sweep large ROOT [MiB]        files at least 100 MiB by default\n  sweep purge [-n] [--paths]    preview configured project roots\n  sweep uninstall --list        inventory apps without removing them\n  sweep slim -n                 estimate Intel slices in universal apps\n  sweep optimize [-n]           review macOS cache resets\n  sweep touchid status          inspect sudo policy on macOS\n  sweep update | remove [-n]    manage a Homebrew installation\n  sweep completion SHELL        print bash, zsh or fish completions\n  sweep history [--limit N]     read Mole logs or --receipts\n  sweep quarantine PATH         preview moving one eligible artifact\n  sweep restore RECEIPT         preview recovery\n  sweep trash RECEIPT           hand off to Trash on macOS\n\nUse --json for inventories and history, --debug for scan paths.\n-n and --dry-run preview changes. Only explicit move commands accept --apply. Purge --yes uses quarantine unless --permanent is explicit.\n"
+
+// None is a scan failure. Zero means an optional installer location was skipped.
+priv fn inventory_directory(parent: u64, path: str, task: Task) -> Option<u64> needs { Directory } {
+    if task is .Installer(_, true) {
+        let handle: Vec<u64> = [0]
+        if Directory.installer_open(parent, path, mut handle.items.slice_mut(0, 1)) < 0 { return .None }
+        return .Some(handle[0])
+    }
+    let dir = Directory.open(parent, path)
+    if dir == 0 { .None } else { .Some(dir) }
+}
 
 priv fn collect(root: str, mode: str, task: Task) -> Report needs { std.sys.Stdio, Directory } {
     let report = Report { mode: mode.clone() }
-    let dir = Directory.open(0, root)
-    if dir == 0 {
+    let .Some(dir) = inventory_directory(0, root, task) else {
         problem(root, mut report)
-    } else {
+        return report
+    }
+    if dir != 0 {
         defer Directory.close(dir)
         report.bytes = walk(dir, root, task, 0, mut report) ?? 0
     }
@@ -244,14 +256,20 @@ priv fn inventory(command: str, opts: Options) -> u8 needs { std.sys.Env, std.sy
             std.sys.Stdio.write_out("Run mo installer in a terminal to choose files.\n")?
         }
     }
-    let trash = defaults && command == "installer" && std.os.macos() &&
-        !opts.list && !opts.preview && !json && Directory.terminal() == 1
-    let select = cleanup && !opts.preview && !json && (opts.yes || Directory.terminal() == 1)
-    output(report, json, trash || (select && !opts.yes))?
-    if trash {
+    if defaults && command == "installer" {
         let .Some(base) = home_path() else { return usage_error("invalid HOME") }
-        return trash_selection(report, base)?
+        let .Some(rules) = configured_paths(base, true) else { return refuse("cannot verify protection rules") }
+        for i in 0..report.items.len() {
+            let path = report.items[i].path
+            let parent = path[..path.len()-basename(path).len()-1]
+            if !installer_folder(base, parent) || excluded(path, rules) { report.items[i].review_only = true }
+        }
+        if !json && (opts.preview || std.os.macos()) && Directory.terminal() == 1 && Directory.menu_screen() != 0 {
+            return select_installers(report, base, opts.preview)?
+        }
     }
+    let select = cleanup && !opts.preview && !json && (opts.yes || Directory.terminal() == 1)
+    output(report, json, select && !opts.yes)?
     if !select && cleanup && !json { std.sys.Stdio.write_out("Preview only. Nothing moved.\n")? }
     if select {
         let .Some(base) = home_path() else { return usage_error("invalid HOME") }

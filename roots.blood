@@ -181,9 +181,14 @@ priv fn locations(mode: str, base: str, unattended: bool) -> Option<Vec<str>> ne
         if !unattended { return discover_roots(base, paths) }
     } else if mode == "installer" {
         for name in ["Downloads", "Desktop", "Documents", "Public", "Library/Downloads", "Library/Caches/Homebrew",
+                     "Library/Mobile Documents/com~apple~CloudDocs/Downloads",
                      "Library/Containers/com.apple.mail/Data/Library/Mail Downloads",
                      "Library/Application Support/Telegram Desktop", "Downloads/Telegram Desktop"] {
             paths.push(join(base, name))
+        }
+        if Directory.login_home(base) == 1 {
+            paths.push("/Users/Shared")
+            paths.push("/Users/Shared/Downloads")
         }
     } else if mode == "apps" || mode == "uninstall" {
         paths.push(join(base, "Applications"))
@@ -203,10 +208,10 @@ priv fn combined(roots: Vec<str>, mode: str, optional: bool, debug: bool, includ
     let seen = Set.new<str>()
     for root in roots {
         if debug { std.sys.Stdio.eprintln("sweep: checking ${terminal_path(root)}") }
-        if optional && Directory.probe(root) == 0 { continue }
+        if optional && mode != "installer" && Directory.probe(root) == 0 { continue }
         let task: Task = match mode {
             "purge" => .Discover,
-            "installer" => .Installer(installer_depth),
+            "installer" => .Installer(installer_depth, optional),
             "apps" | "uninstall" => .Apps,
             "clean" => .Caches(root.len() + if root.ends_with("/") { 0u64 } else { 1u64 }),
             _ => { problem(root, mut report); return report },

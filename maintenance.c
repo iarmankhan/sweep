@@ -143,17 +143,21 @@ static int32_t run_probe(char **args, int *out, uint64_t timeout_ms) {
 
 // Accept only diskutil's top-level SMART field. Never pass
 // volume labels, paths, or arbitrary CLI arguments to the child process.
-static int disk_smart(char *device, char *result, size_t cap, int plist_mode) {
+extern uint64_t sweep_clock_ms(void);
+static int disk_smart(char *device, char *result, size_t cap, int plist_mode, uint64_t deadline) {
+    uint64_t now = sweep_clock_ms();
+    if (!now || now >= deadline) return -1;
     char *args[] = {"/usr/sbin/diskutil", "info", "-plist", device, NULL};
     if (!plist_mode) { args[2] = device; args[3] = NULL; }
     int out[2];
     if (pipe(out)) return 0;
-    int32_t elapsed = run_probe(args, out, 1000);
+    int32_t elapsed = run_probe(args, out, deadline - now);
     close(out[1]);
     uint8_t bytes[16384];
     ssize_t n = elapsed >= 0 && !fcntl(out[0], F_SETFL, O_NONBLOCK)
         ? read(out[0], bytes, sizeof bytes) : -1;
     close(out[0]);
+    if (elapsed == -2) return -1;  // A timeout must not trigger a second command.
     if (n <= 0 || (size_t)n == sizeof bytes) return 0;
     // Some enclosures omit SMARTStatus in the plist. Like Mole, retry
     // the whole disk in text mode, matching only a complete field.
@@ -186,7 +190,7 @@ static int disk_smart(char *device, char *result, size_t cap, int plist_mode) {
     return ok;
 }
 
-void sweep_smart_status(const char *source, char *result, size_t cap) {
+void sweep_smart_status(const char *source, char *result, size_t cap, uint64_t deadline) {
     if (strncmp(source, "/dev/disk", 9)) return;
     char device[64];
     if (strlcpy(device, source + 5, sizeof device) >= sizeof device) return;
@@ -200,9 +204,9 @@ void sweep_smart_status(const char *source, char *result, size_t cap) {
         if (!partition) partition = p;
         p++;
     }
-    if (!disk_smart(device, result, cap, 1)) {
+    if (disk_smart(device, result, cap, 1, deadline) == 0) {
         if (partition) *partition = 0;
-        disk_smart(device, result, cap, 0);
+        disk_smart(device, result, cap, 0, deadline);
     }
 }
 #endif
@@ -237,16 +241,21 @@ int32_t sweep_spotlight_probe(int32_t mode) {
 }
 
 // Only diagnose through a pinned directory. No write probe or chmod.
-int32_t sweep_permission_issue(uint64_t dir) {
+int32_t sweep_permission_issue(uint64_t dir, uint64_t reviewed) {
 #ifdef __APPLE__
     int fd = dirfd((DIR *)(uintptr_t)dir);
     struct stat st;
     if (fstat(fd, &st)) return -1;
+    if (reviewed) {
+        struct stat original;
+        if (fstat(dirfd((DIR *)(uintptr_t)reviewed), &original) ||
+            st.st_dev != original.st_dev || st.st_ino != original.st_ino) return -1;
+    }
     if (st.st_uid != geteuid()) return 1;
     if (!faccessat(fd, ".", W_OK, 0)) return 0;
     return errno == EACCES ? 1 : -1;
 #else
-    (void)dir;
+    (void)dir; (void)reviewed;
     return -1;
 #endif
 }

@@ -492,12 +492,12 @@ static void details(uint64_t *v, char *text) {
 }
 #endif
 
-extern int32_t sweep_external_mounted(uint64_t dir);
 #ifdef __APPLE__
-extern void sweep_smart_status(const char *source, char *result, size_t cap);
+extern void sweep_smart_status(const char *source, char *result, size_t cap, uint64_t deadline);
+extern int sweep_status_external(const struct statfs *fs);
 #endif
 
-int32_t sweep_volume_info(uint64_t dir, uint8_t *text, size_t cap) {
+int32_t sweep_volume_info(uint64_t dir, uint64_t deadline, uint8_t *text, size_t cap) {
     if (cap < 2176) return -1;
     memset(text, 0, cap);
     int fd = dirfd((DIR *)(uintptr_t)dir);
@@ -509,9 +509,10 @@ int32_t sweep_volume_info(uint64_t dir, uint8_t *text, size_t cap) {
         snprintf((char *)text + 1024, 1024, "%s", fs.f_mntfromname);
     snprintf((char *)text + 2048, 128, "%s", fs.f_fstypename);
     if (cap >= 2240 && (fs.f_flags & MNT_LOCAL))
-        sweep_smart_status(fs.f_mntfromname, (char *)text + 2176, 64);
-    return sweep_external_mounted(dir);
+        sweep_smart_status(fs.f_mntfromname, (char *)text + 2176, 64, deadline);
+    return sweep_status_external(&fs);
 #else
+    (void)deadline;
     struct stat st;
     if (fstat(fd, &st)) return -1;
     FILE *mounts = fopen("/proc/self/mountinfo", "r");

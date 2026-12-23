@@ -24,10 +24,14 @@ priv fn cache_task(relative: str, offset: u64) -> Option<Task> {
     .None
 }
 
-priv fn installer(name: str) -> bool {
+priv fn mac_installer(name: str) -> bool {
     suffix_matches(name, ".dmg") || suffix_matches(name, ".pkg") ||
     suffix_matches(name, ".mpkg") || suffix_matches(name, ".xip") ||
-    suffix_matches(name, ".deb") || suffix_matches(name, ".rpm") ||
+    suffix_matches(name, ".iso")
+}
+
+priv fn installer(name: str) -> bool {
+    mac_installer(name) || suffix_matches(name, ".deb") || suffix_matches(name, ".rpm") ||
     suffix_matches(name, ".appimage")
 }
 
@@ -68,8 +72,20 @@ pub fn cache_path(home: str, path: str) -> bool {
     if !path.starts_with(base) { return false }
     if std.os.macos() && !editor_owner(home, path).is_empty() { return true }
     let relative = path[base.len()..]
-    if relative == "Library/Caches/Homebrew/downloads" || relative == "Library/Caches/pypoetry/artifacts" ||
-       relative == "Library/Caches/pypoetry/cache" || relative == "Library/Caches/pdm/http" { return true }
+    // Keep virtualenvs, credential plugin state, signing keys and package
+    // stores outside the move. Only these individual caches are rebuildable.
+    match relative {
+        "Library/Caches/Homebrew/downloads" |
+        "Library/Caches/pypoetry/artifacts" | "Library/Caches/pypoetry/cache" |
+        "Library/Caches/pdm/http" | "Library/Caches/pdm/hashes" | "Library/Caches/pdm/wheels" |
+        "Library/Caches/pdm/metadata" | ".cache/poetry/artifacts" | ".cache/poetry/cache" |
+        ".pyenv/cache" | ".rbenv/cache" | ".turbo/cache" | ".vite/cache" |
+        ".kube/cache/discovery" | ".kube/cache/http" | ".android/build-cache" |
+        ".expo/expo-go" | ".expo/android-apk-cache" | ".expo/ios-simulator-app-cache" |
+        ".expo/native-modules-cache" | ".expo/schema-cache" | ".expo/template-cache" |
+        ".expo/versions-cache" => { return true },
+        _ => {},
+    }
     let .Some(Task.Size) = cache_task(relative, 0) else { return false }
     true
 }

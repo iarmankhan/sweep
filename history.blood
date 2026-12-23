@@ -2,7 +2,20 @@
 namespace sweep
 
 // Import the operation and deletion formats from Mole (Tw93 and contributors).
-// This is read-only. Sweep's own recovery receipts remain a separate format.
+// Recovery receipts are separate from the path-free operation log.
+priv fn record_move(base: str, operation: str) needs { Directory, Quarantine, std.sys.Env, std.sys.Stdio } {
+    if (std.sys.Env.var("MO_NO_OPLOG") ?? "") == "1" { return }
+    let event: i32 = match operation {
+        "clean" => 1, "purge" => 2, "uninstall" => 3, "permanent" => 4,
+        "installer" => 5, "restore" => 6, "trash" => 7, "quarantine" => 8,
+        _ => { return },
+    }
+    let home = Directory.open(0, base)
+    if home == 0 { return }
+    defer Directory.close(home)
+    if Quarantine.event(home, event) != 1 { std.sys.Stdio.eprintln("sweep: unable to append private move summary") }
+}
+
 @derive(Copy, std.Json)
 priv struct Actions {
     removed: u64 = 0, trashed: u64 = 0, skipped: u64 = 0,

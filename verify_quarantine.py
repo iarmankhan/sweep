@@ -44,7 +44,7 @@ def verify_installer_index(home):
     downloads = home / "Downloads"
     nested = downloads / "nested"
     nested.mkdir(parents=True)
-    env = dict(os.environ, HOME=str(home), MOLE_INSTALLER_SCAN_MAX_DEPTH="2")
+    env = dict(os.environ, HOME=str(home), MOLE_INSTALLER_SCAN_MAX_DEPTH="2", TERM="xterm")
     for name, count in (("app [1].zip", 49), ("late.zip", 50)):
         with zipfile.ZipFile(downloads / name, "w") as archive:
             for i in range(count):
@@ -59,17 +59,76 @@ def verify_installer_index(home):
     raw[raw.rindex(b"PK\x01\x02")] = 0
     damaged.write_bytes(raw)
     (downloads / "alias.zip").symlink_to(downloads / "app [1].zip")
+    forged = downloads / "forged.zip"
+    with zipfile.ZipFile(forged, "w") as archive:
+        archive.writestr("Notes.txt", b"private")
+    raw = bytearray(forged.read_bytes())
+    offset = raw.rindex(b"Notes.txt")
+    raw[offset:offset+9] = b"Notes.app"
+    forged.write_bytes(raw)
 
     def candidates():
         out = subprocess.check_output([BINARY, "installer", "-n", "--json"], env=env)
         return {Path(row["path"]).name for row in json.loads(out)["items"]}
 
     assert candidates() == {"app [1].zip", "disk.ISO"}
+    if os.geteuid() != 0:
+        # A privacy-protected default location cannot suppress accessible
+        # siblings. Explicit paths still report unreadable descendants.
+        desktop = home / "Desktop"
+        desktop.mkdir()
+        desktop.chmod(0)
+        nested.chmod(0)
+        try:
+            assert candidates() == {"app [1].zip"}
+            result = subprocess.run([BINARY, "installer", str(downloads), "--json"], env=env, capture_output=True)
+            assert result.returncode == 1 and json.loads(result.stdout)["errors"] > 0
+        finally:
+            desktop.chmod(0o700)
+            nested.chmod(0o700)
+    bundle = downloads / "package.pkg"
+    bundle.mkdir()
+    explicit = json.loads(subprocess.check_output([BINARY, "installer", str(downloads), "--json"], env=env))
+    assert any(Path(row["path"]) == bundle for row in explicit["items"])
+    assert all(row["review_only"] for row in explicit["items"])
     env["MOLE_INSTALLER_SCAN_MAX_DEPTH"] = "1"
     assert candidates() == {"app [1].zip"}
 
+    # Marking all must exclude protected, shared-inode and metadata-only
+    # entries even in a dry run. The picker starts with nothing marked.
+    cloud = home / "Library/Mobile Documents/com~apple~CloudDocs/Downloads"
+    cloud.parent.mkdir(parents=True)
+    cloud.write_bytes(b"not a directory")
+    result = subprocess.run([BINARY, "installer", "-n", "--json"], env=env, capture_output=True)
+    assert result.returncode == 1 and json.loads(result.stdout)["errors"] > 0
+    cloud.unlink()
+    cloud.mkdir()
+    (cloud / "cloud.iso").write_bytes(b"cloud")
+    (cloud / "archive.zip").write_bytes((downloads / "app [1].zip").read_bytes())
+    (downloads / "plain.deb").write_bytes(b"other platform")
+    (downloads / "shared.dmg").write_bytes(b"link")
+    os.link(downloads / "shared.dmg", home / "other-name")
+    keep = home / ".config/mole/whitelist"
+    keep.parent.mkdir(parents=True)
+    keep.write_text("~/Downloads/keep.pkg\n")
+    (downloads / "keep.pkg").write_bytes(b"protected")
+    sparse = downloads / "sparse.iso"
+    with sparse.open("wb") as stream:
+        stream.truncate(10485760)
+    data = json.loads(subprocess.check_output([BINARY, "installer", "-n", "--json"], env=env))
+    assert {Path(row["path"]).name: row["review_only"] for row in data["items"]} == {
+        "cloud.iso": True, "shared.dmg": True, "keep.pkg": True,
+        "app [1].zip": False, "sparse.iso": False,
+    }
+    interact(home, dict(env, TERM="dumb"), ("installer", "-n"), [])
+    interact(home, env, ("installer", "-n"),
+             [(b"by number", b" "), (b"1 selected", b"i"), (b"1 selected", b"a"),
+              (b"2 selected", b"\n")])
+    assert sparse.stat().st_size == 10485760 and (downloads / "keep.pkg").read_bytes() == b"protected"
+
 
 def verify_installers(home, env, trash):
+    env = dict(env, TERM="xterm")
     installer = home / "Downloads/Fixture.dmg"
     installer.parent.mkdir()
     installer.write_text("demo")
@@ -87,6 +146,13 @@ def verify_installers(home, env, trash):
         installer.write_text("swap")
         return b"yes\n"
 
+    def replace_before_selection():
+        installer.rename(installer.with_suffix(".before"))
+        installer.write_text("demo")
+        return b"1\n"
+
+    interact(home, env, ("installer",), [(b"by number", replace_before_selection)], expected=1)
+    assert installer.read_text() == "demo" and not (trash / installer.name).exists()
     interact(home, env, ("installer",), [(b"by number", b"1,2\n"),
              (b"Type yes", replace_before_confirm), yes], expected=1)
     assert installer.read_text() == "swap" and not (trash / installer.name).exists()
@@ -120,6 +186,11 @@ def verify(home):
     [active] = json.loads(cli("history", "--receipts", "--json"))
     cli("restore", active["receipt"], "--apply")
     assert (nested_target / "binary").read_bytes() == b"test"
+    moves = json.loads(cli("history", "--json"))["sessions"]
+    assert [row["command"] for row in moves] == ["restore", "quarantine"]
+    assert all(row["items"] == 1 and row["actions"]["removed"] == 0 for row in moves)
+    audit = home / "Library/Logs/sweep/operations.log"
+    assert b"target" not in audit.read_bytes() and b"bin/app" not in audit.read_bytes()
     store.rename(home / "previous-receipts")
     project = home / 'Rust "one"'
     target = project / "target"
@@ -303,6 +374,19 @@ def verify(home):
     [entry] = history()
     cli("restore", entry["receipt"], "--apply")
     assert (cache / "index").read_text() == "cached" and history() == []
+
+    # kubectl caches share their parent with credential plugins.
+    http = home / ".kube/cache/http"
+    http.mkdir(parents=True)
+    (http / "index").write_bytes(b"cache")
+    token = http.parent / "oidc-login/token"
+    token.parent.mkdir()
+    token.write_bytes(b"keep")
+    cli("quarantine", http, "--apply")
+    [entry] = history()
+    assert not http.exists() and token.read_bytes() == b"keep"
+    cli("restore", entry["receipt"], "--apply")
+    assert (http / "index").read_bytes() == b"cache" and token.read_bytes() == b"keep"
 
     # Only hand off to a private fixture Trash, never a user's system Trash.
     trash = home / ".Trash"

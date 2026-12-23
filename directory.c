@@ -67,7 +67,10 @@ int32_t sweep_inactive(uint64_t dir) {
 
 // Open each component relative to a pinned directory, even for the initial
 // user-supplied path. O_NOFOLLOW alone does not protect intermediate links.
-uint64_t sweep_open(uint64_t parent, const uint8_t *path, size_t len) {
+static uint64_t open_directory(uint64_t parent, const uint8_t *path, size_t len, int *placeholder) {
+#ifndef __APPLE__
+    (void)placeholder;
+#endif
     if (!len || (parent && path[0] == '/')) return 0;
     const int flags = O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW;
     int fd = parent ? dirfd((DIR *)(uintptr_t)parent) : AT_FDCWD;
@@ -104,6 +107,7 @@ uint64_t sweep_open(uint64_t parent, const uint8_t *path, size_t len) {
         struct stat st;
         int rc = fstatat(fd, component, &st, AT_SYMLINK_NOFOLLOW);
         if (rc || (st.st_flags & SF_DATALESS)) {
+            if (!rc && placeholder) *placeholder = 1;
             int error = rc ? errno : EAGAIN;
             if (owned) close(fd);
             errno = error;
@@ -111,15 +115,39 @@ uint64_t sweep_open(uint64_t parent, const uint8_t *path, size_t len) {
         }
 #endif
         int next = openat(fd, component, flags);
+        int error = errno;
         if (owned) close(fd);
-        if (next < 0) return 0;
+        if (next < 0) { errno = error; return 0; }
         fd = next;
         owned = 1;
     }
     if (!owned) return 0;
     DIR *dir = fdopendir(fd);
-    if (!dir) close(fd);
+    if (!dir) {
+        int error = errno;
+        close(fd);
+        errno = error;
+    }
     return (uintptr_t)dir;
+}
+
+uint64_t sweep_open(uint64_t parent, const uint8_t *path, size_t len) {
+    return open_directory(parent, path, len, NULL);
+}
+
+static int denied(void) { return errno == EACCES || errno == EPERM; }
+
+// Missing optional roots, inaccessible folders and evicted placeholders
+// cannot supply candidates. Preserve other errors, including lost children.
+int32_t sweep_installer_open(uint64_t parent, const uint8_t *path, size_t len,
+                             uint64_t *out, size_t count) {
+    if (count != 1) return -1;
+    int placeholder = 0;
+    errno = 0;
+    out[0] = open_directory(parent, path, len, &placeholder);
+    if (out[0]) return 1;
+    if (placeholder || denied() || (!parent && errno == ENOENT)) return 0;
+    return -1;
 }
 
 void sweep_close(uint64_t dir) {
@@ -134,13 +162,17 @@ int64_t sweep_next(uint64_t dir, uint8_t *name, size_t cap, uint64_t *meta, size
     for (;;) {
         errno = 0;
         struct dirent *entry = readdir(stream);
-        if (!entry) return errno ? -2 : 0;
+        if (!entry) {
+            if (count == 14 && denied()) return -3;
+            return errno ? -2 : 0;
+        }
         const char *s = entry->d_name;
         if (!strcmp(s, ".") || !strcmp(s, "..")) continue;
         size_t n = strlen(s);
         if (n > cap || count < 2) return -1;
         struct stat st;
-        if (fstatat(dirfd(stream), s, &st, AT_SYMLINK_NOFOLLOW)) return -1;
+        if (fstatat(dirfd(stream), s, &st, AT_SYMLINK_NOFOLLOW))
+            return count == 14 && denied() ? -4 : -1;
         memcpy(name, s, n);
         if (count >= 3) meta[2] = inactive(st.st_mtime);
         if (count >= 4) meta[3] = st.st_mtime > 0 && time(NULL) - st.st_mtime >= 2592000;
@@ -153,6 +185,19 @@ int64_t sweep_next(uint64_t dir, uint8_t *name, size_t cap, uint64_t *meta, size
         meta[1] = S_ISREG(st.st_mode) && st.st_size > 0 ? (uint64_t)st.st_size : 0;
         if (count == 10) meta[9] = st.st_uid == geteuid() && !(st.st_mode & 07022) &&
             (S_ISDIR(st.st_mode) || (S_ISREG(st.st_mode) && st.st_nlink == 1));
+        // Bind installer selections to the scanned file, including edits that
+        // leave its length unchanged. Never open a cloud placeholder.
+        if (count == 14) {
+#ifdef __APPLE__
+            if (st.st_flags & SF_DATALESS) continue;
+            struct timespec m = st.st_mtimespec, c = st.st_ctimespec;
+#else
+            struct timespec m = st.st_mtim, c = st.st_ctim;
+#endif
+            meta[9] = m.tv_sec; meta[10] = m.tv_nsec;
+            meta[11] = c.tv_sec; meta[12] = c.tv_nsec;
+            meta[13] = st.st_uid == geteuid() && !(st.st_mode & 07022) && st.st_nlink == 1;
+        }
         // Preserve subsecond precision when comparing installed packages
         // with their manager's install record. Unknown times fail closed.
         if (count == 12) {

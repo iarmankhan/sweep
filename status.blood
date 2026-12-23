@@ -92,7 +92,7 @@ priv fn smart_status(raw: str) -> str {
 priv fn dashboard(m: Metrics, screen: i32, partial: bool) -> str {
     let color = screen == 2 || screen == 4
     let title = if color { "\x1b[1;38;5;203m◆  SWEEP\x1b[0m" } else { "SWEEP" }
-    let warning = if m.disks[0].smart_status == "failing" { "\nSMART Failing · Back up now" } else { "" }
+    let warning = if disk_failure(m.disks) { "\nSMART Failing · Back up now" } else { "" }
     if screen < 3 {
         return "${title}  /  ${m.health_score}/100\nCPU     ${m.cpu.usage.to_u64()}%\nMemory  ${m.memory.used_percent.to_u64()}%\nDisk    ${m.disks[0].used_percent.to_u64()}%${warning}\nEnter to exit"
     }
@@ -121,7 +121,12 @@ priv fn dashboard(m: Metrics, screen: i32, partial: bool) -> str {
     let cpu = gauge(m.cpu.usage.to_u64(), color)
     let mem = gauge(m.memory.used_percent.to_u64(), color)
     let disk = gauge(m.disks[0].used_percent.to_u64(), color)
-    "${title}   ${name}   up ${m.uptime}\n\nCPU     ${cpu}   ${m.cpu.logical_cpu} logical CPUs${graphics}\nMemory  ${mem}   ${used} / ${ram}${pressure}\nDisk    ${disk}   ${free} available${warning}\n${throughput}${traffic}${power}${process_card(m.top_processes, partial)}\n\nHealth  ${m.health_score}/100    ${m.health_score_msg}\n\nEnter to exit"
+    let extra = ""
+    for i in 1..m.disks.len() {
+        let volume = m.disks[i]
+        extra.push("\n${volume.device}  ${volume.used_percent.to_u64()}% used   ${display_size(volume.total-volume.used)} available")
+    }
+    "${title}   ${name}   up ${m.uptime}\n\nCPU     ${cpu}   ${m.cpu.logical_cpu} logical CPUs${graphics}\nMemory  ${mem}   ${used} / ${ram}${pressure}\nDisk    ${disk}   ${free} available${extra}${warning}\n${throughput}${traffic}${power}${process_card(m.top_processes, partial)}\n\nHealth  ${m.health_score}/100    ${m.health_score_msg}\n\nEnter to exit"
 }
 
 priv fn delta(now: u64, before: u64) -> u64 {
@@ -254,7 +259,11 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
     let sizes: Vec<u64> = [0, 0]
     let text = std.bytes.Bytes.zeroed(960)
     let volume = std.bytes.Bytes.zeroed(2240)
-    let external = Directory.volume_info(dir, mut volume.slice_mut(0, 2240))
+    // One monotonic budget covers all SMART reads, including fallback probes.
+    let deadline = Directory.clock_ms() + 1000
+    let external = Directory.volume_info(dir, deadline, mut volume.slice_mut(0, 2240))
+    let extra = other_volumes(sample_text(volume, 1024, 1024), [], deadline)
+    let refresh_extra = Directory.clock_ms() + 5000
     let refresh_volume = Directory.clock_ms() + 120000
     let history = TrafficHistory {}
     let proxy = proxy_status()
@@ -295,10 +304,21 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
         let io_rate = match io { .Some(t) => t.read_rate + t.write_rate, .None => 0.0, }
         let batteries = sample_batteries(v, sample_text(text, 704, 128))
         if now >= refresh_volume {
-            external = Directory.volume_info(dir, mut volume.slice_mut(0, 2240))
+            external = Directory.volume_info(dir, now + 1000, mut volume.slice_mut(0, 2240))
             refresh_volume = now + 120000
+            extra = []
+            refresh_extra = 0
         }
-        let smart = smart_status(sample_text(volume, 2176, 64))
+        let device = sample_text(volume, 1024, 1024)
+        if now >= refresh_extra {
+            extra = other_volumes(device, extra, now + 1000)
+            refresh_extra = now + 5000
+        }
+        let disks: Vec<DiskInfo> = [DiskInfo { path: path.clone(), total: sizes[0], used: disk_used, used_percent: disk,
+            mount: sample_text(volume, 0, 1024), device: device.clone(), fstype: sample_text(volume, 2048, 128),
+            external: external == 1, smart_status: smart_status(sample_text(volume, 2176, 64)) }]
+        for other in extra { disks.push(other.clone()) }
+        let smart = if disk_failure(disks) { "failing" } else { disks[0].smart_status.clone() }
         let condition = health(cpu.usage, ram, pressure, disk, sizes[1], io_rate, batteries, v[5], smart)
         let version = sample_text(text, 320, 128)
         let platform = if std.os.macos() { "darwin ${version}" } else { "linux ${version}" }
@@ -324,9 +344,7 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
             cpu: move cpu, gpu: move gpu,
             memory: MemoryInfo { total: v[3], used: v[3] - v[4], available: v[4], used_percent: ram,
                 swap_used: v[19], swap_total: v[20], cached: v[21], pressure: pressure.clone() },
-            disks: [DiskInfo { path: path.clone(), total: sizes[0], used: disk_used, used_percent: disk,
-                mount: sample_text(volume, 0, 1024), device: sample_text(volume, 1024, 1024), fstype: sample_text(volume, 2048, 128),
-                external: external == 1, smart_status: smart.clone() }],
+            disks: move disks,
             health_score: condition.score, health_score_msg: condition.message,
             thermal: ThermalInfo { battery_temp: v[29].to_f64()/100.0,
                 adapter_power: v[30].to_f64(), system_power: v[31].to_f64()/1000.0,

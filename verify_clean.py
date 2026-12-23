@@ -59,7 +59,7 @@ def check_clean(home):
         support / "Figma/DesktopProfile/1/IndexedDB/db",
         support / "Arc/User Data/Profile 2/Service Worker/ScriptCache/extension",
         support / "Slack/Local Storage/db", home / ".cpan/sources/package",
-        home / ".kube/config", caches / "pdm/packages/env/bin/python",
+        home / ".kube/config", home / ".kube/cache/oidc-login/token", caches / "pdm/packages/env/bin/python",
         home / ".cache/poetry/virtualenvs/env/bin/python",
         home / ".expo/state.json", home / ".android/debug.keystore",
     ]:
@@ -79,11 +79,14 @@ def check_clean(home):
     assert {Path(item["path"]): item["bytes"] for item in data["items"]} == expected, data
     eligible = {Path(row["path"]) for row in data["items"] if not row["review_only"]}
     editors = {support / "Qoder/Cache", support / "Code/CachedExtensionVSIXs"}
-    checked = {caches / "Homebrew/downloads", home / ".bun/install/cache", home / ".cache/pip"}
+    checked = {caches / "Homebrew/downloads", home / ".bun/install/cache", home / ".cache/pip",
+               home / ".kube/cache/http", caches / "pdm/wheels", home / ".turbo/cache",
+               home / ".expo/native-modules-cache", home / ".android/build-cache"}
     if sys.platform == "darwin":
         checked.update(editors)
     assert eligible == checked, eligible
-    for target in [caches / "Example", support / "Code/Code Cache", support / "Claude/logs",
+    for target in [home / ".kube/cache", home / ".kube/cache/oidc-login", caches / "pdm/packages",
+                   home / ".cache/poetry/virtualenvs", home / ".expo", caches / "Example", support / "Code/Code Cache", support / "Claude/logs",
                    support / "Google/Chrome/Profile 1/GPUCache", caches / "Microsoft Edge/Default/Cache"]:
         refused = subprocess.run([BIN, "quarantine", target, "--apply"], env=env, capture_output=True)
         assert refused.returncode != 0 and snapshot(home) == before, refused

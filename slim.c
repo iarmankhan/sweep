@@ -13,17 +13,33 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-// Read headers from the same file descriptor even if a bundle is updated.
-int32_t sweep_slim_open(uint64_t dir, const uint8_t *name, size_t len) {
+static int archive_matches(const struct stat *st, const uint64_t *stamp) {
+    if (!S_ISREG(st->st_mode)) return 0;
+#ifdef __APPLE__
+    if (st->st_flags & SF_DATALESS) return 0;
+    struct timespec m = st->st_mtimespec, c = st->st_ctimespec;
+#else
+    struct timespec m = st->st_mtim, c = st->st_ctim;
+#endif
+    return (uint64_t)st->st_dev == stamp[0] && (uint64_t)st->st_ino == stamp[1] &&
+        (uint64_t)m.tv_sec == stamp[2] && (uint64_t)m.tv_nsec == stamp[3] &&
+        (uint64_t)c.tv_sec == stamp[4] && (uint64_t)c.tv_nsec == stamp[5];
+}
+
+// An installer may be replaced or evicted while the picker is open. Check
+// before openat to avoid hydration and again on the fd before reading.
+static int open_header(uint64_t dir, const uint8_t *name, size_t len, const uint64_t *expected) {
     if (!len || len > NAME_MAX || memchr(name, '/', len) || memchr(name, 0, len)) return -1;
     char component[NAME_MAX + 1];
     memcpy(component, name, len);
     component[len] = 0;
+    struct stat st;
+    if (expected && (fstatat(dirfd((DIR *)(uintptr_t)dir), component, &st, AT_SYMLINK_NOFOLLOW) ||
+                     !archive_matches(&st, expected))) return -1;
     int fd = openat(dirfd((DIR *)(uintptr_t)dir), component,
                     O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return -1;
-    struct stat st;
-    if (fstat(fd, &st) || !S_ISREG(st.st_mode)) {
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || (expected && !archive_matches(&st, expected))) {
         close(fd);
         return -1;
     }
@@ -35,6 +51,15 @@ int32_t sweep_slim_open(uint64_t dir, const uint8_t *name, size_t len) {
     }
 #endif
     return fd;
+}
+
+int32_t sweep_slim_open(uint64_t dir, const uint8_t *name, size_t len) {
+    return open_header(dir, name, len, NULL);
+}
+
+int32_t sweep_installer_archive(uint64_t dir, const uint8_t *name, size_t len,
+                                const uint64_t *stamp, size_t count) {
+    return count >= 6 ? open_header(dir, name, len, stamp) : -1;
 }
 
 int64_t sweep_slim_read(int32_t fd, uint64_t offset, uint8_t *buf, size_t cap) {

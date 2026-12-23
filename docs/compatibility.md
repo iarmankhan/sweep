@@ -18,6 +18,15 @@ After building from source, run these commands from the checkout. The parenthese
 )
 ```
 
+## Changes after RC 7
+
+- `installer -n` shows allocated space for a selection. Use Space to mark a row, A for all eligible files and I to invert. The default scanner treats iCloud Downloads as metadata-only and skips evicted files. Shared folders and document locations are review-only. A permission-denied optional folder can be omitted. Explicit scans still report permission errors.
+- `clean` can quarantine additional individual caches for PDM, Poetry, pyenv, rbenv, Kubernetes, Expo, Android builds, Turbo and Vite. Check the exact paths in [the cache allowlist](../inventory.blood). The Kubernetes HTTP and discovery directories are separate from sign-in plugin state.
+- `status` can show up to three local volumes. The requested disk stays first. Additional volumes use cached filesystem counts, which can differ from Finder's treatment of purgeable space. SMART checks share a one-second budget. Redact device and mount names before sharing output.
+- `optimize` checks Notification Center, Knowledge and download history. These checks report sizes and counts when possible and keep all history. They skip database queries when journals, ownership, schema, size or other safety checks prevent an isolated snapshot.
+- **Permission repair can change permissions throughout your home folder.** The option requires a verified local login home, a detected ownership or write-access issue, no configured path protections, an interactive typed confirmation and cached administrator authorization. Sweep rechecks the affected directory identities before calling diskutil. Only simulated dispatch has been tested. Disable it with `disk_permissions_repair` in the optimization whitelist.
+- Successful local moves, Trash handoffs, app removals and restores write one path-free history entry per item. `MO_NO_OPLOG=1` suppresses these records. Quarantine receipts are still required for recovery. Quarantine and restore use Mole's `other` counter, so they do not count as permanent deletions.
+
 ## Changes since RC 6
 
 - `mo analyze PATH` supports arrows, PgUp/PgDn, j/k, Enter, b, / to filter, s to switch sort order, . to toggle dotfiles, t for large files and r to rescan. Space marks entries. On macOS, o opens, f reveals in Finder, p previews the current file and c copies visible marked paths. Review the confirmation before pressing y. Opening an app can run it. The browser does not delete files.

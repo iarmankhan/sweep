@@ -256,6 +256,9 @@ int32_t sweep_q_candidate(uint64_t parent, const uint8_t *name, size_t n,
     struct stat st;
     if (fstatat(fdof(parent), child, &st, AT_SYMLINK_NOFOLLOW) || !owner(&st) ||
         (directory ? !S_ISDIR(st.st_mode) : (!S_ISREG(st.st_mode) || st.st_nlink != 1))) return 0;
+#ifdef __APPLE__
+    if (st.st_flags & SF_DATALESS) return 0;
+#endif
     int fd = openat(fdof(parent), child, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) return 0;
     struct stat pinned;

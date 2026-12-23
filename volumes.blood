@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+// A sealed snapshot such as disk3s1s1 shares capacity with disk3s5.
+// Equal-sized disks with distinct disk numbers remain separate.
+priv fn volume_base(device: str) -> str {
+    if !device.starts_with("/dev/disk") { return "" }
+    let i = 9u64
+    while i < device.len() && device.byte(i) >= 48 && device.byte(i) <= 57 { i += 1 }
+    if i == 9 { return "" }
+    let end = i
+    while i < device.len() {
+        if device.byte(i) != 115 { return "" }
+        i += 1
+        let first = i
+        while i < device.len() && device.byte(i) >= 48 && device.byte(i) <= 57 { i += 1 }
+        if i == first { return "" }
+    }
+    device[..end].clone()
+}
+
+priv fn select_volumes(primary: str, move rows: Vec<DiskInfo>) -> Vec<DiskInfo> {
+    let seen = Set.new<str>()
+    let _ = seen.insert(volume_base(primary))
+    let selected: Vec<DiskInfo> = []
+    let excluded: Vec<str> = ["afpfs", "autofs", "cifs", "devfs", "nfs", "procfs", "smbfs", "tmpfs", "webdav"]
+    for row in move rows {
+        let fs = folded(row.fstype)
+        if fs.contains("fuse") || excluded.contains(fs) { continue }
+        let base = volume_base(row.device)
+        if !row.mount.starts_with("/") || base.is_empty() || !seen.insert(base) { continue }
+        selected.push(move row)
+    }
+    selected.sort_by { (a: DiskInfo, b: DiskInfo) -> Ordering =>
+        if a.external != b.external { if a.external { .Greater } else { .Less } }
+        else if a.total != b.total { b.total.cmp(a.total) } else { a.device.cmp(b.device) }
+    }
+    while selected.len() > 2 { let _ = selected.pop() ?? { break } }
+    selected
+}
+
+priv fn other_volumes(primary: str, previous: Vec<DiskInfo>, deadline: u64) -> Vec<DiskInfo> needs { Directory } {
+    if !std.os.macos() { return [] }
+    let data: Vec<u64> = []
+    for _ in 0..96 { data.push(0) }
+    let text = std.bytes.Bytes.zeroed(36864)
+    let count = Directory.volume_list(volume_base(primary), mut data.items.slice_mut(0, 96), mut text.slice_mut(0, 36864))
+    if count <= 0 { return [] }
+    let rows: Vec<DiskInfo> = []
+    for i in 0..count.to_u64() {
+        let offset = i*1152
+        let mount = sample_text(text, offset, 1024)
+        let total = data[3*i]
+        let used = delta(total, data[3*i+1])
+        rows.push(DiskInfo { path: mount.clone(), mount: mount.clone(), device: sample_text(text, offset+1024, 64),
+            fstype: sample_text(text, offset+1088, 64), total: total, used: used, used_percent: percent(used, total),
+            external: data[3*i+2] == 1 })
+    }
+    let selected = select_volumes(primary, move rows)
+    for i in 0..selected.len() {
+        let cached = for old in previous {
+            if old.device == selected[i].device && old.mount == selected[i].mount && old.total == selected[i].total {
+                selected[i].smart_status = old.smart_status.clone()
+                break true
+            }
+        } else { false }
+        if !cached {
+            let buf = std.bytes.Bytes.zeroed(64)
+            Directory.volume_smart(selected[i].device, deadline, mut buf.slice_mut(0, 64))
+            selected[i].smart_status = smart_status(sample_text(buf, 0, 64))
+        }
+    }
+    selected
+}
+
+priv fn disk_failure(disks: Vec<DiskInfo>) -> bool {
+    for disk in disks { if disk.smart_status == "failing" { return true } }
+    false
+}
+
+test "distinct same-sized disks survive APFS deduplication and a secondary SMART failure counts" {
+    let disk = DiskInfo { path: "/", mount: "/", device: "/dev/disk3s5", fstype: "apfs",
+        total: 2147483648, used: 0, used_percent: 0.0, external: false }
+    let rows: Vec<DiskInfo> = [disk.clone()]
+    for id in ["8", "9", "10", "11"] {
+        let item = disk.clone()
+        item.device = "/dev/disk${id}s1"
+        item.external = id != "9"
+        if id == "10" { item.fstype = "macfuse" }
+        if id == "11" { item.total = 1073741824 }
+        if id == "8" { item.smart_status = "failing" }
+        rows.push(move item)
+    }
+    let result = select_volumes("/dev/disk3s1s1", move rows)
+    assert result.len() == 2 && result[0].device == "/dev/disk9s1" && result[1].device == "/dev/disk8s1"
+    assert disk_failure(result)
+}

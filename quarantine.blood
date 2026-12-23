@@ -9,6 +9,7 @@ pub extern service Quarantine {
     fn write(dir: u64, data: [u8]) -> i32 = "sweep_q_write"
     fn read(dir: u64, mut data: [u8]) -> i64 = "sweep_q_read"
     fn idle(path: [u8]) -> i32 = "sweep_q_idle"
+    fn event(home: u64, event: i32) -> i32 = "sweep_q_event"
     fn audit(home: u64, ticket: [u8], bytes: u64) -> i32 = "sweep_q_audit"
     fn ignored(parent: [u8], name: [u8]) -> i32 = "sweep_q_ignored"
     fn untracked(parent: [u8], name: [u8]) -> i32 = "sweep_q_untracked"
@@ -93,7 +94,7 @@ priv struct Origin {
     folder: Vec<u64>,
 }
 
-priv fn place(home: u64, permanent: bool, base: str, path: str, apply: bool, unattended: bool, selected: Vec<u64>) -> u8 needs { Directory, Quarantine, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+priv fn place(home: u64, command: str, permanent: bool, base: str, path: str, apply: bool, unattended: bool, selected: Vec<u64>) -> u8 needs { Directory, Quarantine, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     let .Some(rules) = configured_paths(base, true) else { return refuse("cannot verify protection rules") }
     let .Some(keep) = tool_protections(rules) else { return refuse("invalid developer tool home") }
     if excluded(path, keep) { return refuse("protected by whitelist or developer tool home") }
@@ -152,6 +153,7 @@ priv fn place(home: u64, permanent: bool, base: str, path: str, apply: bool, una
         !editor_idle(base, path) || Quarantine.relocate(parent, a.name, folder, "data", data) != 1 {
         return refuse("source changed or atomic quarantine failed")
     }
+    record_move(base, command)
     std.sys.Stdio.write_out("Quarantined ${terminal_path(path)}\nReceipt: ${terminal_path(location)}\n")?
     0
 }
@@ -171,7 +173,7 @@ priv fn read_origin(base: str, folder: u64, ticket: str) -> Option<Origin> needs
     .Some(result)
 }
 
-priv fn release_payload(home: u64, base: str, path: str, apply: bool, trash: bool) -> u8 needs { Directory, Quarantine, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn release_payload(home: u64, base: str, path: str, apply: bool, trash: bool) -> u8 needs { Directory, Quarantine, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     let prefix = "${base}/${STORE}/"
     if !path.starts_with(prefix) || !valid_ticket(path[prefix.len()..]) || Quarantine.store(home, 0) != 1 {
         return refuse("expected an absolute receipt path from sweep history")
@@ -207,6 +209,7 @@ priv fn release_payload(home: u64, base: str, path: str, apply: bool, trash: boo
         Quarantine.relocate(folder, "data", parent, name, data) != 1 {
         return refuse("source changed or atomic move failed")
     }
+    record_move(base, if trash { "trash" } else { "restore" })
     if trash {
         std.sys.Stdio.write_out("Moved to ${label}. Restore manually from Trash.\n")?
     } else {
@@ -222,19 +225,22 @@ priv fn home_path() -> Option<str> needs { std.sys.Env } {
     .Some(base)
 }
 
-priv fn quarantine(command: str, path: str, apply: bool, unattended: bool, selected: Vec<u64>) -> u8 needs { Directory, Quarantine, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+priv fn quarantine(command: str, path: str, apply: bool, unattended: bool, permanent: bool, selected: Vec<u64>) -> u8 needs { Directory, Quarantine, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     let .Some(base) = home_path() else { return refuse("invalid HOME") }
     let home = Directory.open(0, base)
     if home == 0 { return refuse("cannot open HOME safely") }
     defer Directory.close(home)
     if snapshot(home, 0).is_none() { return refuse("unsafe HOME permissions") }
-    if command == "quarantine" || command == "purge" {
-        return place(home, command == "purge", base, path, apply, unattended, selected)?
+    if command == "quarantine" || command == "clean" || command == "purge" {
+        if permanent && command != "purge" { return refuse("unexpected permanent removal request") }
+        return place(home, command, permanent, base, path, apply, unattended, selected)?
     }
     if command == "restore" && path.starts_with("/Volumes/") && !path.starts_with(join(base, "")) {
-        return external_restore(path, apply)?
+        return external_restore(base, path, apply)?
     }
-    if command == "restore" || command == "trash" { return release_payload(home, base, path, apply, command == "trash")? }
+    if command == "restore" || command == "trash" {
+        return release_payload(home, base, path, apply, command == "trash")?
+    }
     refuse("unknown operation")
 }
 

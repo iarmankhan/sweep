@@ -797,6 +797,7 @@ priv fn uninstall_selection(report: Report, apps: Vec<AppListing>, chosen: Vec<u
                 return removal_failed(moved)
             }
             moved += 1
+            record_move(base, "uninstall")
             std.sys.Stdio.write_out("Moved ${terminal_path(item.path)} to Trash as ${terminal_path(item.destination)}\n")?
         }
     }
@@ -898,7 +899,7 @@ priv fn move_reviewed(base: str, app: AppListing, item: TrashEntry, trash: u64, 
 // Only the explicitly selected bundle can be permanently removed. Its
 // self-reported identifier never authorizes deleting a second path.
 priv fn permanent_uninstall(base: str, app: AppListing, item: TrashEntry, trash: u64,
-    trash_path: str, target: Vec<u64>) -> u8 needs { Directory, Quarantine, std.sys.Stdio } fails { std.sys.IoError } {
+    trash_path: str, target: Vec<u64>) -> u8 needs { Directory, Quarantine, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     if answer("Keep all associated data. Type yes to review permanent removal of ${terminal_path(item.path)} > ")? != "yes" { return 0 }
     let manifest = Directory.app_plan(trash)
     if manifest == 0 { return refuse("cannot start a private uninstall") }
@@ -945,6 +946,7 @@ priv fn permanent_uninstall(base: str, app: AppListing, item: TrashEntry, trash:
     let result = Directory.app_purge(manifest, trash, ticket, stage)
     if result == 0 { return refuse("staged files changed. Recover staged files from Trash") }
     if result != 1 { return refuse("permanent removal interrupted. Some files may be gone. Check staging in Trash for remaining files") }
+    record_move(base, "permanent")
     std.sys.Stdio.write_out("Permanently removed selected items.\n")?
     0
 }

@@ -82,7 +82,7 @@ priv fn select_cleanup(report: Report, base: str, yes: bool, permanent: bool, pr
         }
         // Re-run the exact same ownership, Git, open-file and identity checks
         // as a single-item quarantine. Never turn a list of paths into rm.
-        if quarantine(if permanent { "purge" } else { "quarantine" }, item.path, true, yes, identity)? != 0 {
+        if quarantine(report.mode, item.path, true, yes, permanent, identity)? != 0 {
             code = 1
         } else {
             completed += 1
@@ -99,44 +99,33 @@ priv fn select_cleanup(report: Report, base: str, yes: bool, permanent: bool, pr
     code
 }
 
-priv struct InstallerMove { parent: str, name: str, stamp: Vec<u64> }
+priv struct InstallerMove { parent: str, name: str, stamp: Vec<u64>, folder: Vec<u64> }
 
 // Only regular files in known user-managed installer locations can move.
 // A recursive inventory can also include project files and package directories.
-priv fn installer_move(item: Item, base: str, rules: Vec<str>, trash: u64, device: u64) -> Option<InstallerMove> needs { Directory, Quarantine } {
-    if !physical(item.path) || item.is_dir || item.partial || excluded(item.path, rules) { return .None }
+priv fn installer_move(item: Item, base: str, rules: Vec<str>, trash: u64, device: u64, expected: Vec<u64>) -> Option<InstallerMove> needs { Directory, Quarantine } {
+    if item.review_only || !physical(item.path) || item.is_dir || item.partial || excluded(item.path, rules) { return .None }
     let name = basename(item.path)
     let parent = item.path[..item.path.len()-name.len()-1].clone()
-    let allowed = for folder in ["Downloads", "Library/Downloads", "Public", "Library/Caches/Homebrew/downloads"] {
-        if parent == join(base, folder) { break true }
-    } else { false }
-    if !allowed || Quarantine.present(trash, name) != 0 { return .None }
+    if !installer_folder(base, parent) || Quarantine.present(trash, name) != 0 { return .None }
     let source = Directory.open(0, parent)
     if source == 0 { return .None }
     defer Directory.close(source)
+    let .Some(folder) = snapshot(source, 0) else { return .None }
+    if Directory.local(source) != 1 { return .None }
     let meta: Vec<u64> = [0,0,0]
     let stamp: Vec<u64> = [0,0,0,0,0,0]
-    if !installer_file(source, name, item.bytes) || Directory.app_entry(source, name, mut meta.items.slice_mut(0, 3)) != 1 ||
-        meta[0] != device || meta[2] != item.bytes || Quarantine.untracked(parent, name) != 1 ||
+    if Directory.app_entry(source, name, mut meta.items.slice_mut(0, 3)) != 1 ||
+        meta[0] != device || meta[2] != item.bytes || !installer_file(source, name, item.bytes, expected) ||
+        Quarantine.untracked(parent, name) != 1 ||
         Quarantine.candidate(source, name, item.path, 0, mut stamp.items.slice_mut(0, 6)) != 1 ||
         stamp[0] != device || stamp[1] != meta[1] { return .None }
-    .Some(InstallerMove { parent: move parent, name: move name, stamp: move stamp })
+    .Some(InstallerMove { parent: move parent, name: move name, stamp: move stamp, folder: move folder })
 }
 
-priv fn trash_selection(report: Report, base: str) -> u8 needs { Directory, Quarantine, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn trash_selection(report: Report, base: str, choices: Set<u64>) -> u8 needs { Directory, Quarantine, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     if report.errors > 0 || report.mode != "installer" || !std.os.macos() { return refuse("expected a complete macOS installer inventory") }
     if report.items.is_empty() { return 0 }
-    let raw = answer("Select installers by number (comma-separated), A for all, or Enter to cancel > ")?
-    if raw.is_empty() || raw == "q" { return 0 }
-    let all = raw == "A" || raw == "a"
-    let choices = Set.new<u64>()
-    if !all {
-        for value in raw.split(",") {
-            let number = positive(value.trim())
-            if number == 0 || number > report.items.len() { return usage_error("invalid selection") }
-            let _ = choices.insert(number)
-        }
-    }
     let trash_path = join(base, ".Trash")
     let trash = Directory.open(0, trash_path)
     if trash == 0 { return refuse("private Trash unavailable") }
@@ -148,12 +137,16 @@ priv fn trash_selection(report: Report, base: str) -> u8 needs { Directory, Quar
     let destinations = Set.new<str>()
     let code: u8 = 0
     for i in 0..report.items.len() {
-        if !all && !choices.contains(i+1) { continue }
+        if !choices.contains(i+1) { continue }
         let item = report.items[i]
-        let .Some(plan) = installer_move(item, base, rules, trash, target[0]) else {
+        let .Some(identity) = report.identities.lookup(item.path) else { return refuse("missing installer scan identity") }
+        let .Some(plan) = installer_move(item, base, rules, trash, target[0], identity) else {
             std.sys.Stdio.eprintln("sweep: protected, changed, busy or unsupported installer ${terminal_path(item.path)}")
             code = 1
             continue
+        }
+        for k in 0..6 {
+            if identity[k] != plan.stamp[k] { return refuse("installer changed since scan. Nothing moved") }
         }
         let reply = answer("Move ${terminal_path(item.path)} to Trash? Type yes to confirm, no to skip, or Enter to cancel all > ")?
         if reply == "no" { continue }
@@ -164,25 +157,39 @@ priv fn trash_selection(report: Report, base: str) -> u8 needs { Directory, Quar
     }
     // Complete the review before moving anything. A changed item never
     // inherits approval, even when replaced by a file of the same size.
+    let moved = 0u64
     for i in 0..plans.len() {
         let plan = plans[i]
         let item = report.items[indices[i]]
-        let .Some(current) = configured_paths(base, true) else { return refuse("cannot verify protection rules") }
-        let .Some(check) = installer_move(item, base, current, trash, target[0]) else {
+        let .Some(current) = configured_paths(base, true) else { return refuse("cannot verify protection rules. ${moved} already moved to Trash") }
+        let .Some(check) = installer_move(item, base, current, trash, target[0], plan.stamp) else {
             std.sys.Stdio.eprintln("sweep: installer no longer eligible ${terminal_path(item.path)}")
             code = 1
             continue
         }
         let source = Directory.open(0, plan.parent)
-        if source == 0 { return refuse("installer parent changed. Earlier moves are in Trash") }
+        if source == 0 { return refuse("installer parent changed. ${moved} already moved to Trash") }
         defer Directory.close(source)
-        if check.stamp != plan.stamp || !pinned(trash_path, target, 1) ||
+        let .Some(latest) = configured_paths(base, true) else { return refuse("cannot verify protection rules. ${moved} already moved to Trash") }
+        if excluded(item.path, latest) || check.stamp != plan.stamp || !same(source, plan.folder, 0) ||
+            !pinned(plan.parent, plan.folder, 0) || !pinned(trash_path, target, 1) ||
             Quarantine.relocate(source, plan.name, trash, plan.name, plan.stamp) != 1 {
             std.sys.Stdio.eprintln("sweep: installer or destination changed ${terminal_path(item.path)}")
             code = 1
             continue
         }
+        // Exclusive rename prevents overwrites, but cannot make the final
+        // source identity check atomic. Never roll back an unexpected file.
+        let moved_file: Vec<u64> = [0,0,0]
+        if Directory.app_entry(trash, plan.name, mut moved_file.items.slice_mut(0, 3)) != 1 ||
+            moved_file[0] != plan.stamp[0] || moved_file[1] != plan.stamp[1] || moved_file[2] != item.bytes ||
+            !pinned(trash_path, target, 1) {
+            return refuse("move completed but identity could not be verified. Check ${terminal_path(item.path)} and Trash for ${terminal_path(plan.name)} before restoring manually. ${moved} earlier moves verified")
+        }
+        moved += 1
+        record_move(base, "installer")
         std.sys.Stdio.write_out("Moved ${terminal_path(item.path)} to Trash. Restore with Finder.\n")?
     }
+    if code != 0 { std.sys.Stdio.eprintln("sweep: installer cleanup incomplete. ${moved} moved to Trash") }
     code
 }

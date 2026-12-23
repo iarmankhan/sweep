@@ -228,6 +228,9 @@ def verify(home):
     stage.rmdir()
     interact(home, env, permanent, prompts + [(phrase, phrase + b"\n")])
     assert not sibling.exists() and beta.is_dir() and set(trash.iterdir()) == saved
+    sessions = json.loads(subprocess.check_output([BIN, "history", "--json"], env=env))["sessions"]
+    assert sessions[0]["command"] == "uninstall" and sessions[0]["actions"]["removed"] == 1
+    assert sum(row["actions"]["trashed"] for row in sessions) >= 2
     assert prefs.read_bytes() == b"keep" and protected.is_dir()
 
 

@@ -124,13 +124,13 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, Direc
     let count = opts.words.len()
     if command == "quarantine" || command == "restore" || command == "trash" {
         if count != 1 || opts.json || (opts.preview && opts.apply) { return usage_error("expected PATH and either --dry-run or --apply") }
-        return quarantine(command, opts.words[0], opts.apply, false, [])?
+        return quarantine(command, opts.words[0], opts.apply, false, false, [])?
     }
     if opts.apply { return usage_error("--apply requires quarantine, restore or trash") }
     if command == "version" {
         if count > 0 || opts.preview || opts.json { return usage_error("unexpected version argument") }
         let install = if brew_prefix().is_none() { "Manual" } else { "Homebrew" }
-        std.sys.Stdio.write_out("sweep 0.3.0-rc.7\nMole version target: 1.78.0 (partial compatibility)\nInstall: ${install}\n")?
+        std.sys.Stdio.write_out("sweep 0.3.0-rc.8\nMole version target: 1.78.0 (partial compatibility)\nInstall: ${install}\n")?
         return 0
     }
     if Directory.cwd_valid() == 0 { return refuse("Cannot access the current directory. Run cd ~ and retry") }
