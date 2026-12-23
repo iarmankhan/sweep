@@ -3,11 +3,13 @@ namespace sweep
 
 // Mole lib/clean/dev.sh keeps the launcher target in addition to the newest
 // N versions by mtime. A newer release may just be a staged download.
-priv struct AgentVersion { path: str, modified: u64, directory: bool, bytes: u64 }
+priv struct AgentReview { stamp: Vec<u64>, active: str, launcher: str, require_cli: bool }
+priv struct AgentVersion { stamp: Vec<u64>, path: str, modified: u64, directory: bool, bytes: u64 }
 
 // Empty means no launcher. A broken, indirect or out-of-tree link leaves the
 // active version unknown, so omit the family. Never execute a launcher.
-priv fn agent_pin(root: str, launcher: str) -> Option<str> needs { Directory } {
+priv fn agent_pin(root: str, launcher: str, require_cli: bool) -> Option<str> needs { Directory } {
+    if basename(launcher) == ".sdk-version" { return desktop_pin(root, launcher, require_cli) }
     let bin = picker_parent(launcher)
     let parent = Directory.open(0, bin)
     if parent == 0 { return if Directory.probe(bin) == 0 { .Some("") } else { .None } }
@@ -37,14 +39,14 @@ priv fn agent_pin(root: str, launcher: str) -> Option<str> needs { Directory } {
 }
 
 priv fn agent_versions(root: str, launcher: str, retain: u64, keep: Vec<str>, deadline: u64,
-                       mut report: Report) needs { Directory, std.sys.Stdio } {
+                       mut report: Report, require_cli: bool = false) needs { Directory, std.sys.Stdio } {
     let dir = Directory.open(0, root)
     if dir == 0 { return }
     defer Directory.close(dir)
     let device = Directory.device(dir)
     let modified = Directory.modified(dir)
     if device == 0 || modified == 0 || Directory.local(dir) != 1 { return }
-    let .Some(active) = agent_pin(root, launcher) else { return }
+    let .Some(active) = agent_pin(root, launcher, require_cli) else { return }
     let pinned = active.is_empty()
     let versions: Vec<AgentVersion> = []
     let buf = std.bytes.Bytes.zeroed(1024)
@@ -62,7 +64,7 @@ priv fn agent_versions(root: str, launcher: str, retain: u64, keep: Vec<str>, de
         let path = join(root, name)
         if path == active { pinned = true; continue }
         if protected(name, true) { continue }
-        versions.push(AgentVersion { path: move path, modified: meta[9], directory: meta[0] == 2, bytes: meta[1] })
+        versions.push(AgentVersion { stamp: [meta[8],meta[7],meta[9],meta[10],meta[11],meta[12]], path: move path, modified: meta[9], directory: meta[0] == 2, bytes: meta[1] })
     }
     if !pinned || versions.len() <= retain { return }
     versions.sort_by { (a: AgentVersion, b: AgentVersion) -> Ordering => b.modified.cmp(a.modified) }
@@ -75,6 +77,7 @@ priv fn agent_versions(root: str, launcher: str, retain: u64, keep: Vec<str>, de
         if Directory.clock_ms() >= deadline { return }
         let size = version.bytes
         if version.directory {
+            if Directory.probe(join(version.path, "com.apple.e5rt.e5bundlecache")) != 0 { continue }
             let child = Directory.open(dir, basename(version.path))
             if child == 0 { return }
             defer Directory.close(child)
@@ -87,14 +90,17 @@ priv fn agent_versions(root: str, launcher: str, retain: u64, keep: Vec<str>, de
             if tree.incomplete_review { continue }
             preview.files += tree.files
         }
+        preview.agent_files.insert(version.path.clone(), AgentReview { stamp: version.stamp.clone(), active: active.clone(), launcher: launcher.clone(), require_cli })
         clean_add(version.path, size, version.directory, mut preview)
         if preview.errors > 0 { return }
     }
-    if Directory.modified(dir) != modified || agent_pin(root, launcher) != .Some(active) ||
+    if Directory.modified(dir) != modified || agent_pin(root, launcher, require_cli) != .Some(active) ||
         preview.bytes > 18446744073709551615u64 - report.bytes { return }
     report.bytes += preview.bytes
     report.files += preview.files
     for item in move preview.items {
+        let .Some(review) = preview.agent_files.lookup(item.path) else { continue }
+        report.agent_files.insert(item.path.clone(), move review)
         item.review_only = true
         report.items.push(move item)
     }
@@ -111,4 +117,56 @@ priv fn agent_versions_preview(base: str, keep: Vec<str>, mut report: Report) ne
         agent_versions(join(base, relative), join(base, launcher), retain, keep, deadline, mut report)
         if agent == "cursor-agent" { agent_versions(join(embedded, relative), join(embedded, launcher), retain, keep, deadline, mut report) }
     }
+    desktop_versions(base, retain, keep, deadline, mut report)
+}
+
+// Re-run the same retention policy after the prompt. A download, launcher
+// switch or newer whitelist can make an otherwise unchanged version active.
+priv fn agent_selected(base: str, item: Item, review: AgentReview) -> u8
+    needs { Directory, Quarantine, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let path = item.path
+    let parent = picker_parent(path)
+    let name = basename(path)
+    let trash_path = join(base, ".Trash")
+    let trash = Directory.open(0, trash_path)
+    if trash == 0 { return refuse("private Trash unavailable") }
+    defer Directory.close(trash)
+    let .Some(target) = snapshot(trash, 1) else { return refuse("unsafe Trash") }
+    let desktop = basename(review.launcher) == ".sdk-version"
+    let family = if desktop { basename(parent) }
+        else if review.launcher.ends_with("/agent-cli/.local/bin/cursor-agent") { "cursor-agent-embedded" }
+        else { basename(picker_parent(parent)) }
+    let destination = "Sweep - ${family} - ${name}"
+    let dest = join(trash_path, destination)
+    if !physical(path) || !path.starts_with(join(base, "")) || item.partial || item.review_only ||
+       Directory.local(trash) != 1 || Quarantine.present(trash, destination) != 0 ||
+       Directory.browse_prepare() != 1 { return refuse("agent version or Trash destination unavailable") }
+    if answer("Move old agent version ${terminal_path(path)} to ${terminal_path(dest)}? Type yes > ")? != "yes" { return 2 }
+    let .Some(keep) = file_move_rules(base, true) else { return refuse("cannot verify protection rules") }
+    let source = Directory.open(0, parent)
+    if source == 0 { return refuse("version folder unavailable") }
+    defer Directory.close(source)
+    let .Some(checked) = trash_entry(path, false, trash, target[0], keep, destination) else { return refuse("agent version protected or in use") }
+    if checked.stamp != review.stamp || excluded(dest, keep) || !agents_clear(base, path) {
+        return refuse("agent version changed or protected")
+    }
+    let current = Report { mode: "clean" }
+    let .Some(limit) = installer_deadline() else { return refuse("cannot verify agent retention") }
+    let deadline = std.num.min(limit, Directory.clock_ms()+2000)
+    let retain = version_retention("MOLE_AI_AGENTS_KEEP", 1)
+    agent_versions(parent, review.launcher, retain, keep, deadline, mut current, review.require_cli)
+    let .Some(now) = current.agent_files.lookup(path) else { return refuse("agent retention changed") }
+    if now.stamp != review.stamp || now.active != review.active ||
+       (desktop && Directory.editor_idle("Claude") != 1) ||
+       (item.is_dir && Directory.probe(join(path, "com.apple.e5rt.e5bundlecache")) != 0) ||
+       agent_pin(parent, review.launcher, review.require_cli) != .Some(review.active.clone()) || !pinned(trash_path, target, 1) ||
+       Quarantine.relocate(source, name, trash, destination, checked.stamp) != 1 {
+        return refuse("agent version changed or Trash move failed")
+    }
+    if !arrived(trash, destination, checked.stamp) || !pinned(trash_path, target, 1) {
+        return refuse("move completed but identity changed. Check ${terminal_path(path)} and ${terminal_path(dest)}")
+    }
+    record_move(base, "system-trash")
+    std.sys.Stdio.write_out("Moved to ${terminal_path(dest)}. Restore manually to ${terminal_path(path)}. Space is still in use.\n")?
+    0
 }

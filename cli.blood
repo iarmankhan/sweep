@@ -203,6 +203,9 @@ priv fn inventory(command: str, opts: Options) -> u8 needs { std.sys.Env, std.sy
         }
         return 0
     }
+    if command == "clean" && defaults && !opts.preview && !json && Directory.mole_alias() == 1 {
+        if clean_write_refusal(roots[0]) is .Some(reason) { return refuse(reason) }
+    }
     let deadline = 0u64
     let installer_depth = 128u64
     if command == "installer" && defaults {
@@ -234,7 +237,10 @@ priv fn inventory(command: str, opts: Options) -> u8 needs { std.sys.Env, std.sy
     if command == "clean" && defaults {
         let eligible = 0u64
         for i in 0..report.items.len() {
-            if !report.items[i].review_only && report.items[i].is_dir && cache_path(roots[0], report.items[i].path) {
+            if !opts.preview && !json && !opts.yes && !report.incomplete_review && report.agent_files.lookup(report.items[i].path).is_some() {
+                report.items[i].review_only = false
+                eligible += report.items[i].bytes
+            } else if !report.items[i].review_only && report.items[i].is_dir && cache_path(roots[0], report.items[i].path) {
                 eligible += report.items[i].bytes
             } else if !report.incomplete_review && !report.items[i].review_only && !report.items[i].is_dir &&
                       report.system_files.lookup(report.items[i].path).is_some() {
@@ -247,6 +253,7 @@ priv fn inventory(command: str, opts: Options) -> u8 needs { std.sys.Env, std.sy
             if opts.preview || Directory.terminal() == 0 {
                 brew_cleanup(roots[0], true, protected_paths)?
                 docker_cleanup(roots[0], true, protected_paths)?
+                simulator_cleanup(roots[0], true, protected_paths)?
             }
         }
         if opts.preview && !json {
@@ -326,6 +333,7 @@ priv fn inventory(command: str, opts: Options) -> u8 needs { std.sys.Env, std.sy
         if command == "clean" && interactive && report.errors == 0 {
             brew_cleanup(base, false, protected_paths)?
             docker_cleanup(base, false, protected_paths)?
+            if defaults { simulator_cleanup(base, false, protected_paths)? }
         }
         return select_cleanup(report, base, opts, interactive, protected_paths)?
     }

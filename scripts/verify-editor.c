@@ -45,6 +45,35 @@ int main(void) {
     assert(!sweep_editor_idle(group, sizeof group - 1));
     path = "/bin/Arduino";
     assert(!sweep_editor_idle(group, sizeof group - 1));
+    const uint8_t xcode[] = "Xcode\nxcodebuild\nSimulator\nxctest\nXCTRunner\nsimctl\nXCBBuildService\nswift-frontend";
+    path = "/bin/other";
+    assert(sweep_editor_idle(xcode, sizeof xcode - 1));
+#define CORE_SIM "/Applications/Xcode.app/Contents/Developer/Library/PrivateFrameworks/CoreSimulator.framework/"
+    path = CORE_SIM "Resources/bin/simdiskimaged";
+    assert(sweep_editor_idle(xcode, sizeof xcode - 1));
+    path = CORE_SIM "CoreSimulatorService";
+    assert(sweep_editor_idle(xcode, sizeof xcode - 1));
+    const uint8_t named[] = "Xcode\nxctest\nCoreSimulatorService";
+    assert(!sweep_editor_idle(named, sizeof named - 1));
+    path = CORE_SIM "XPCServices/com.apple.CoreSimulator.CoreSimulatorService.xpc/"
+                    "Contents/MacOS/com.apple.CoreSimulator.CoreSimulatorService";
+    assert(sweep_editor_idle(xcode, sizeof xcode - 1));
+    path = CORE_SIM "CoreSimulatorServiceHelper";
+    assert(!sweep_editor_idle(xcode, sizeof xcode - 1));
+#undef CORE_SIM
+    path = "/Applications/Xcode.app/Contents/MacOS/CoreSimulatorService";
+    assert(!sweep_editor_idle(xcode, sizeof xcode - 1));
+    path = "/Applications/Xcode.app/Contents/Developer/usr/bin/simctl";
+    assert(!sweep_editor_idle(xcode, sizeof xcode - 1));
+    path = "/Apps/Arduino IDE.app/Contents/MacOS/CoreSimulatorService";
+    assert(!sweep_editor_idle(group, sizeof group - 1));
+    path = "/Developer/usr/bin/swift-frontend";
+    assert(!sweep_editor_idle(xcode, sizeof xcode - 1));
+    path = "/Developer/usr/bin/XCBBuildService";
+    assert(!sweep_editor_idle(xcode, sizeof xcode - 1));
+    path = "/Developer/com.apple.dt.XCTest/Helper";
+    assert(!sweep_editor_idle(xcode, sizeof xcode - 1));
+    assert(sweep_editor_idle(group, sizeof group - 1));
     failure = ESRCH;
     assert(sweep_editor_idle(group, sizeof group - 1));
     failure = EACCES;

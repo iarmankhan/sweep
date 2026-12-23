@@ -125,6 +125,27 @@ def verify_analyzer_trash(home):
     moves = json.loads(subprocess.check_output([BINARY, "history", "--json"], env=env))["sessions"]
     assert len(moves) == 1 and moves[0]["command"] == "analyze" and moves[0]["actions"]["trashed"] == 1
 
+    # Mole's Unicode PDF and mixed-case photos are eligible for individual
+    # review. A matching extension never overrides the executable guard.
+    photo = downloads / "Photo.JpG"
+    photo.write_bytes(b"photo")
+    photo.chmod(0o700)
+    review()
+    assert photo.exists()
+    photo.chmod(0o600)
+    pdf = downloads / "报告2024.pdf"
+    pdf.write_bytes(b"fixture document")
+    pdf.chmod(0o600)
+    interact(home, env, view, [
+        (b"q quit", b" "), (b"1 selected", b"j"), (b"> 2.", b" "),
+        (b"2 selected", delete[1]), (b"Type yes", b"yes\n"), (b"Type yes", b"no\n"),
+        (b"Press Enter to rescan", b"\n"), (b"q quit", b"q"),
+    ])
+    assert not pdf.exists() and (trash / pdf.name).read_bytes() == b"fixture document"
+    assert photo.exists() and not (trash / photo.name).exists()
+    review((b"Type yes", b"yes\n"), expected=0)
+    assert not photo.exists() and (trash / photo.name).read_bytes() == b"photo"
+
     desktop = home / "Desktop"
     desktop.mkdir(mode=0o700)
     audio = desktop / "mix.flac"

@@ -36,7 +36,7 @@ priv fn symbol_root(home: str, path: str) -> Option<str> {
 }
 
 priv fn xcode_idle() -> bool needs { Directory } {
-    !std.os.macos() || Directory.editor_idle("Xcode\nxcodebuild\nSimulator\nxctest\nXCTRunner\nsimctl") == 1
+    !std.os.macos() || Directory.editor_idle("Xcode\nxcodebuild\nSimulator\nxctest\nXCTRunner\nsimctl\nXCBBuildService\nswift-frontend") == 1
 }
 
 priv fn symbol_inventory(dir: u64, root: str, device: u64) -> Option<SymbolInventory> needs { Directory } {
@@ -98,7 +98,7 @@ priv fn symbol_eligible(root: str, target: str) -> bool needs { Directory, std.s
     false
 }
 
-priv fn support_preview(root: str, retain: u64, keep: Vec<str>, mut report: Report) needs { Directory, std.sys.Stdio } {
+priv fn support_preview(base: str, root: str, retain: u64, keep: Vec<str>, mut report: Report) needs { Directory, std.sys.Stdio } {
     let dir = Directory.open(0, root)
     if dir == 0 {
         if Directory.probe(root) < 0 { problem(root, mut report) }
@@ -108,8 +108,15 @@ priv fn support_preview(root: str, retain: u64, keep: Vec<str>, mut report: Repo
     let device = Directory.device(dir)
     if device == 0 || Directory.local(dir) != 1 { return }
     let .Some(scan) = symbol_inventory(dir, root, device) else { problem(root, mut report); return }
+    let login = !scan.logs.is_empty() && Directory.login_home(base) == 1
     for log in scan.logs {
-        if !excluded(log.path, keep) { clean_add(log.path, log.bytes, false, mut report) }
+        if excluded(log.path, keep) { continue }
+        if login {
+            if system_identity(dir, root, basename(log.path), log.bytes, base) is .Some(id) {
+                report.system_files.insert(log.path.clone(), move id)
+            }
+        }
+        clean_add(log.path, log.bytes, false, mut report)
     }
     for i in 0..scan.versions.len() {
         let path = scan.versions[i].path
@@ -132,6 +139,6 @@ priv fn xcode_preview(base: str, keep: Vec<str>, mut report: Report) needs { Dir
     for name in ["Products", "UserData/IB Support"] { clean_folder(join(root, name), keep, mut report) }
     let retain = version_retention("MOLE_XCODE_DEVICE_SUPPORT_KEEP", 2)
     for platform in device_platforms() {
-        support_preview(join(root, "${platform} DeviceSupport"), retain, keep, mut report)
+        support_preview(base, join(root, "${platform} DeviceSupport"), retain, keep, mut report)
     }
 }

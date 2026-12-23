@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+@derive(std.Json)
+priv struct SimDevice {
+    udid: str, name: str, state: str, isAvailable: bool, dataPath: str, dataPathSize: Option<u64>, runtime: Option<str>,
+}
+
+@derive(std.Json)
+priv struct SimInventory { devices: Map<str, Vec<SimDevice>> }
+
+priv fn simulator_rows(text: str) -> Option<Map<str, SimDevice>> {
+    let list = try { std.json.decode<SimInventory>(text)? } catch { std.json.Bad { .. } => { return .None }, }
+    let devices = Map.new<str, SimDevice>()
+    for runtime in list.devices.keys_view() {
+        let .Some(rows) = list.devices.lookup(runtime) else { return .None }
+        for row in rows {
+            let key = folded(row.udid)
+            if !uuid_leaf(row.udid) || devices.contains(key) || devices.len() >= 4096 { return .None }
+            let item = row.clone()
+            item.runtime = .Some(runtime.clone())
+            devices.insert(key, move item)
+        }
+    }
+    .Some(move devices)
+}
+
+priv struct SimTools { path: std.bytes.Bytes, stamp: Vec<u64> = [0,0,0,0,0,0,0,0,0] }
+
+priv fn simulator_query(base: str, mode: i32, mut tools: SimTools) -> Option<str>
+    needs { Directory, std.sys.Stdio } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.zeroed(4194304)
+    let n = Directory.simulator(base, mode, "", mut tools.path.slice_mut(0, 4096), mut tools.stamp.items.slice_mut(0, 9), mut buf.slice_mut(0, 4194304))
+    if n <= 0 {
+        if mode != 0 { return .None }
+        if n == -2 { std.sys.Stdio.write_out("Xcode unavailable simulators · multiple Xcode apps found. Set DEVELOPER_DIR\n")? }
+        if n == -1 { std.sys.Stdio.eprintln("sweep: unable to verify Xcode simulator inventory") }
+        return .None
+    }
+    let text = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch { std.Malformed { .. } => { return .None }, }
+    .Some(move text)
+}
+
+priv fn simulator_list(base: str, mut tools: SimTools) -> Option<Map<str, SimDevice>>
+    needs { Directory, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(text) = simulator_query(base, 0, mut tools)? else { return .None }
+    simulator_rows(text)
+}
+
+priv fn simulator_identity(parent: u64, id: str, device: u64) -> Option<Vec<u64>> needs { Directory, Quarantine } {
+    let child = Directory.open(parent, id)
+    if child == 0 { return .None }
+    defer Directory.close(child)
+    let .Some(identity) = snapshot(child, 0) else { return .None }
+    if identity[0] != device { return .None }
+    let data = Directory.open(child, "data")
+    if data == 0 { return .None }
+    defer Directory.close(data)
+    let .Some(contents) = snapshot(data, 0) else { return .None }
+    if contents[0] != device { return .None }
+    for n in contents { identity.push(n) }
+    .Some(move identity)
+}
+
+@derive(Copy)
+priv struct SimTotal { bytes: u64 = 0, unknown: u64 = 0, count: u64 = 0 }
+
+priv fn simulator_add(mut total: SimTotal, value: Option<u64>) {
+    total.count += 1
+    if value is .Some(bytes) && bytes <= 18446744073709551615u64 - total.bytes { total.bytes += bytes }
+    else { total.unknown += 1 }
+}
+
+priv fn simulator_size(total: SimTotal) -> str {
+    if total.unknown == 0 { return display_size(total.bytes) }
+    if total.unknown == total.count { return "size unknown" }
+    "${display_size(total.bytes)} plus ${total.unknown} unknown"
+}
+
+priv fn unavailable_simulator(row: SimDevice, root: str, keep: Vec<str>) -> bool {
+    !row.isAvailable && row.state == "Shutdown" && row.dataPath == join(join(root, row.udid), "data") &&
+        !excluded(join(root, row.udid), keep)
+}
+
+priv fn simulator_cleanup(base: str, preview: bool, keep: Vec<str>)
+    needs { Directory, Quarantine, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    if !std.os.macos() || Directory.login_home(base) != 1 || std.sys.Env.var("MOLE_TEST_MODE").is_some() ||
+       std.sys.Env.var("MOLE_TEST_NO_AUTH").is_some() { return }
+    let .Some(protected_paths) = tool_protections(keep) else { return }
+    let root = join(base, "Library/Developer/CoreSimulator/Devices")
+    let dir = Directory.open(0, root)
+    if dir == 0 { return }
+    defer Directory.close(dir)
+    if Directory.local(dir) != 1 || !xcode_idle() { return }
+    let .Some(original) = snapshot(dir, 0) else { return }
+    let tools = SimTools { path: std.bytes.Bytes.zeroed(4096) }
+    let .Some(text) = simulator_query(base, 0, mut tools)? else { return }
+    simulator_runtime_review(base, text, mut tools)?
+    let .Some(devices) = simulator_rows(text) else { return }
+    let total = SimTotal {}
+    let reviewed = Map.new<str, Vec<u64>>()
+    let ids = ""
+    for key in devices.keys_view() {
+        let .Some(row) = devices.lookup(key) else { return }
+        if !unavailable_simulator(row, root, protected_paths) { continue }
+        let .Some(identity) = simulator_identity(dir, row.udid, original[0]) else { continue }
+        simulator_add(mut total, row.dataPathSize)
+        reviewed.insert(key.clone(), move identity)
+        ids.push(row.udid)
+        let size = if row.dataPathSize is .Some(bytes) { display_size(bytes) } else { "size unknown" }
+        std.sys.Stdio.write_out("  ${terminal_path(row.name)}  ${row.udid}  ${size}\n")?
+        if reviewed.len() == 128 { break }
+    }
+    if reviewed.is_empty() { return }
+    let count = reviewed.len()
+    std.sys.Stdio.write_out("Xcode unavailable simulators · would clean ${count}, ${simulator_size(total)} estimated\n")?
+    if preview || Directory.terminal() != 1 || Directory.browse_prepare() != 1 ||
+       answer("Permanently remove these devices and all app data? Type delete ${count} > ")? != "delete ${count}" { return }
+    let .Some(current) = simulator_list(base, mut tools)? else { return }
+    let .Some(config) = configured_paths(base, true) else { return }
+    let .Some(latest) = tool_protections(config) else { return }
+    let check = Directory.open(0, root)
+    if check == 0 { return }
+    defer Directory.close(check)
+    if !same(check, original, 0) { return }
+    for key in reviewed.keys_view() {
+        let .Some(row) = current.lookup(key) else { return }
+        let .Some(before) = devices.lookup(key) else { return }
+        if !unavailable_simulator(row, root, latest) || row.udid != before.udid || row.name != before.name ||
+            row.runtime != before.runtime || row.dataPathSize != before.dataPathSize ||
+            simulator_identity(check, row.udid, original[0]) != reviewed.lookup(key) { return }
+    }
+    if !xcode_idle() { return }
+    let buf = std.bytes.Bytes.zeroed(65536)
+    if Directory.simulator(base, 3, ids, mut tools.path.slice_mut(0, 4096), mut tools.stamp.items.slice_mut(0, 9), mut buf.slice_mut(0, 65536)) != 1 {
+        std.sys.Stdio.eprintln("sweep: Xcode unavailable simulators cleanup failed. Check remaining devices")
+        return
+    }
+    record_move(base, "simulator")
+    let .Some(after) = simulator_list(base, mut tools)? else {
+        std.sys.Stdio.eprintln("sweep: unable to verify remaining devices")
+        return
+    }
+    let removed = SimTotal {}
+    for key in reviewed.keys_view() {
+        if !after.contains(key) && devices.lookup(key) is .Some(row) { simulator_add(mut removed, row.dataPathSize) }
+    }
+    std.sys.Stdio.write_out("Xcode unavailable simulators · removed ${removed.count} of ${count}, ${simulator_size(removed)} estimated\n")?
+}
+
+test "simulator cleanup only accepts unavailable shutdown devices in the selected device set" {
+    let root = "/fixture/Devices"
+    let id = "11111111-2222-3333-4444-555555555555"
+    let row = "{\"udid\":\"${id}\",\"state\":\"Shutdown\",\"name\":\"Test\",\"isAvailable\":false,\"dataPath\":\"${root}/${id}/data\"}"
+    let .Some(rows) = simulator_rows("{\"devices\":{\"runtime\":[${row}]}}") else { assert false; return }
+    let .Some(device) = rows.lookup(id) else { assert false; return }
+    assert unavailable_simulator(device, root, [])
+    assert !unavailable_simulator(device, root, [device.dataPath.clone()])
+    assert !unavailable_simulator(device, "/different", [])
+    device.state = "Booted"
+    assert !unavailable_simulator(device, root, [])
+    device.state = "Shutdown"
+    device.isAvailable = true
+    assert !unavailable_simulator(device, root, [])
+    assert simulator_rows("{\"devices\":{\"runtime\":[${row},${row}]}}").is_none()
+}

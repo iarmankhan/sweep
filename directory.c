@@ -377,6 +377,18 @@ int32_t sweep_terminal(void) {
     return isatty(STDIN_FILENO) && isatty(STDOUT_FILENO);
 }
 
+// Diagnose explicit refusals on the opened folder without writing a probe.
+// Other failures (in particular ENOSPC) are not evidence of a denied write.
+int32_t sweep_audit_write_refusal(uint64_t dir) {
+    if (!faccessat(dirfd((DIR *)(uintptr_t)dir), ".", W_OK | X_OK, 0)) return 0;
+    switch (errno) {
+        case EACCES: return 1;
+        case EPERM: return 2;
+        case EROFS: return 3;
+        default: return 0;
+    }
+}
+
 // Missing optional roots are normal. Never treat an unsafe or unreadable
 // configured directory as an instruction to scan a wider parent.
 int32_t sweep_probe(const uint8_t *path, size_t len) {

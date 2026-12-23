@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
 namespace sweep
 
-// Only direct children of these two roots are actionable. In particular,
-// no path supplied to clean HOME or test-mode preview grants move authority.
+// Only direct children of these system roots and verified login-home
+// DeviceSupport logs are actionable. An explicit scan root grants no authority.
 priv const SYSTEM_CACHE_ROOT: str = "/Library/Caches"
 priv const SYSTEM_REPORT_ROOT: str = "/Library/Logs/DiagnosticReports"
 
-priv fn system_file_policy(parent: str, name: str) -> Option<SystemFiles> {
+priv fn system_file_policy(parent: str, name: str, home: str = "") -> Option<SystemFiles> {
     let group = if parent == SYSTEM_CACHE_ROOT { SystemFiles.Caches }
         else if parent == SYSTEM_REPORT_ROOT && (name.ends_with(".ips") || name.ends_with(".crash")) { SystemFiles.Reports }
+        else if !home.is_empty() && name.ends_with(".log") && symbol_root(home, join(parent, name)) == .Some(parent.clone()) { SystemFiles.Logs }
         else { return .None }
     if !system_match(group, name) || system_protected(name) { return .None }
     for c in name.chars() { if c < 32 || c == 127 || c == '/' { return .None } }
@@ -17,11 +18,11 @@ priv fn system_file_policy(parent: str, name: str) -> Option<SystemFiles> {
 
 // Six file stamp fields and the parent inode are retained. The final field
 // is the current age, used only to re-evaluate the retention rule.
-priv fn system_identity(dir: u64, parent: str, name: str, size: u64) -> Option<Vec<u64>> needs { Directory } {
-    let .Some(group) = system_file_policy(parent, name) else { return .None }
+priv fn system_identity(dir: u64, parent: str, name: str, size: u64, home: str = "") -> Option<Vec<u64>> needs { Directory } {
+    let .Some(group) = system_file_policy(parent, name, home) else { return .None }
     let id: Vec<u64> = [0,0,0,0,0,0,0,0]
     if Directory.system_stamp(dir, name, size, mut id.items.slice_mut(0, 8)) != 1 ||
-       !system_stale(group, id[7]) { return .None }
+       (!(group is .Logs) && !system_stale(group, id[7])) { return .None }
     let _ = id.pop() ?? 0
     .Some(move id)
 }
@@ -35,7 +36,8 @@ priv fn system_file_selected(item: Item, base: str, reviewed: Vec<u64>) -> u8
     }
     let parent = picker_parent(item.path)
     let name = basename(item.path)
-    if system_file_policy(parent, name).is_none() { return refuse("unsupported system file") }
+    let .Some(group) = system_file_policy(parent, name, base) else { return refuse("unsupported system file") }
+    if group is .Logs && !xcode_idle() { return refuse("Xcode tool activity cannot be ruled out") }
     let source = Directory.open(0, parent)
     if source == 0 { return refuse("system folder unavailable") }
     defer Directory.close(source)
@@ -45,7 +47,7 @@ priv fn system_file_selected(item: Item, base: str, reviewed: Vec<u64>) -> u8
     defer Directory.close(trash)
     let .Some(target) = snapshot(trash, 1) else { return refuse("unsafe Trash") }
     if Directory.local(source) != 1 || Directory.local(trash) != 1 || target[0] != reviewed[0] ||
-       (system_identity(source, parent, name, item.bytes) ?? []) != reviewed || Quarantine.present(trash, name) != 0 {
+       (system_identity(source, parent, name, item.bytes, base) ?? []) != reviewed || Quarantine.present(trash, name) != 0 {
         return refuse("system file changed or Trash destination unavailable")
     }
     if Directory.browse_prepare() != 1 { return refuse("confirmation unavailable") }
@@ -63,8 +65,8 @@ priv fn system_file_selected(item: Item, base: str, reviewed: Vec<u64>) -> u8
     if current == 0 { return refuse("system folder changed") }
     defer Directory.close(current)
     if excluded(item.path, keep) || excluded(join(trash_path, name), keep) ||
-       (system_identity(current, parent, name, item.bytes) ?? []) != reviewed ||
-       !pinned(trash_path, target, 1) || Quarantine.relocate(source, name, trash, name, stamp) != 1 {
+       (system_identity(current, parent, name, item.bytes, base) ?? []) != reviewed ||
+       (group is .Logs && !xcode_idle()) || !pinned(trash_path, target, 1) || Quarantine.relocate(source, name, trash, name, stamp) != 1 {
         return refuse("system file or protection changed, or Trash move failed")
     }
     if !arrived(trash, name, stamp) || !pinned(trash_path, target, 1) {
@@ -83,6 +85,10 @@ test "system moves require direct stale cache or crash report leaves" {
     assert system_file_policy("/Library/Caches", "a/test.cache").is_none()
     assert system_file_policy("/Library/Caches/sub", "test.cache").is_none()
     assert system_file_policy("/tmp/Library/Caches", "test.cache").is_none()
+    let folder = "/Users/example/Library/Developer/Xcode/iOS DeviceSupport"
+    assert system_file_policy(folder, "build.log", "/Users/example").is_some()
+    assert system_file_policy(folder, "build.log", "/Users/other").is_none()
+    assert system_file_policy(folder, "private.plist", "/Users/example").is_none()
     assert !system_stale(.Reports, 604800)
     assert system_stale(.Reports, 604801)
 }

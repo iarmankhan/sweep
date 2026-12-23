@@ -275,6 +275,20 @@ def verify_standalone(home):
     if os.geteuid() == 0:
         return
 
+    mole.unlink()
+    assert b"Repair missing mole" in subprocess.check_output([binary, "update", "-n"], env=env)
+    assert not mole.is_symlink()
+
+    def insert_alias():
+        mole.symlink_to(other)
+        return b"repair\n"
+
+    verify_quarantine.interact(home, env, ["update"], [(b"Type repair", insert_alias)], 1, binary)
+    assert mole.resolve() == other
+    mole.unlink()
+    verify_quarantine.interact(home, env, ["update"], [(b"Type repair", b"repair\n")], 0, binary)
+    assert os.readlink(mole) == "../sweep" and notes.read_bytes() == b"keep"
+
     # Only a recent private Sweep notice can enable U. Dry-run proves
     # dispatch through the normal update command without using the network.
     def hidden():
@@ -533,14 +547,15 @@ fi
     assert subprocess.run([BIN, "completion", "-n"], env=fish, capture_output=True).returncode
     assert not target.exists()
     target.parent.chmod(0o700)
+    shell = dict(env, SHELL="/bin/zsh", ZDOTDIR=str(home))
+    zshrc = home / ".zshrc"
+    before = b'export PRESERVED="mo completion zsh"\n'
+    zshrc.write_bytes(before)
+    verify_quarantine.interact(home, shell, ("completion",), [(b"[y/N]", b"y\n")])
+    assert b"Already configured" in subprocess.check_output(
+        [BIN, "completion"], env=shell, stdin=subprocess.DEVNULL)
+    assert zshrc.read_text().count("# Sweep shell completion") == 1
     if Path("/bin/zsh").exists():
-        shell = dict(env, SHELL="/bin/zsh", ZDOTDIR=str(home))
-        rc = home / ".zshrc"
-        rc.write_text('export PRESERVED="mo completion zsh"\n')
-        verify_quarantine.interact(home, shell, ("completion",), [(b"[y/N]", b"y\n")])
-        assert b"Already configured" in subprocess.check_output(
-            [BIN, "completion"], env=shell, stdin=subprocess.DEVNULL)
-        assert rc.read_text().count("# Sweep shell completion") == 1
         subprocess.run(["/bin/zsh", "-f", "-c",
                         'source "$HOME/.zshrc" && [[ $PRESERVED == "mo completion zsh" && ${_comps[mo]} == _mole ]]'],
                        cwd=home, env=shell, timeout=15, check=True)
@@ -553,17 +568,22 @@ fi
         for reply in (b"no\n", b"yes\n"):
             verify_quarantine.interact(home, env, ("update",), [(b"Type yes", reply)])
         verify_quarantine.interact(home, env, ("remove",), [(b"Type yes", b"no\n")])
-        # Only the exact installed suffix is eligible, never a marker alone.
+        # Only a single matching block is eligible, never modified or duplicate blocks.
         verify_quarantine.interact(home, fish, ("completion",), [(b"[y/N]", b"y\n")])
         body = login.read_bytes()
         inode = login.stat().st_ino
         bashrc.symlink_to(login)
-        zshrc = home / ".zshrc"
-        edited = zshrc.read_bytes() + b"# later user setting\n" if zshrc.exists() else b"# Sweep shell completion\n"
+        original_rc = zshrc.read_bytes()
+        for changed in (original_rc * 2, original_rc.replace(b"# End Sweep", b"export EXTRA=yes\n# End Sweep")):
+            zshrc.write_bytes(changed)
+            assert b"~/.zshrc" not in subprocess.check_output([binary, "remove", "-n"], env=env)
+        after = b"# later user setting\nexport AFTER=yes"
+        edited = original_rc + after
         zshrc.write_bytes(edited)
+        zshrc.chmod(0o640)
         preview = subprocess.check_output([binary, "remove", "-n"], env=env)
-        assert b"~/.bash_profile" in preview and b"sweep.fish" in preview
-        assert b"~/.bashrc" not in preview and b"~/.zshrc" not in preview and login.read_bytes() == body
+        assert b"~/.bash_profile" in preview and b"sweep.fish" in preview and b"~/.zshrc" in preview
+        assert b"~/.bashrc" not in preview and zshrc.read_bytes() == edited and login.read_bytes() == body
 
         def edit_fish():
             target.write_bytes(b"# changed while confirming\n")
@@ -573,7 +593,8 @@ fi
                                    [(b"Type yes", b"yes\n"), (b"blocks too?", edit_fish)], expected=1)
         assert target.read_bytes() == b"# changed while confirming\n"
         assert login.read_bytes() == b"export PREVIOUS=yes\n" and login.stat().st_ino == inode
-        assert bashrc.is_symlink() and zshrc.read_bytes() == edited
+        assert bashrc.is_symlink() and zshrc.stat().st_mode & 0o777 == 0o640
+        assert zshrc.read_bytes() == before + after
     finally:
         verify_quarantine.BINARY = original
     assert changes.read_text().splitlines() == ["upgrade iarmankhan/tap/sweep", "uninstall iarmankhan/tap/sweep"]

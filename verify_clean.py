@@ -77,6 +77,76 @@ def check_agent_versions(home):
     (home / ".config/mole/whitelist").chmod(0o600)
     old.remove(home / ".copilot/pkg/universal/9-old")
     assert preview() == old
+    if sys.platform != "darwin":
+        return
+
+    link.unlink()
+    link.symlink_to(claude / "1-active")
+    trash = home / ".Trash"
+    trash.mkdir(mode=0o700)
+    env = dict(HOME=str(home), TERM="dumb", PATH="/usr/bin:/bin", MO_NO_OPLOG="1")
+    rows = json.loads(subprocess.check_output([BIN, "clean", "-n", "--json"], env=env))["items"]
+    index = next(i for i, row in enumerate(rows, 1) if row["path"] == str(claude / "9-old"))
+
+    def switch_launcher():
+        link.unlink()
+        link.symlink_to(claude / "9-old")
+        return b"yes\n"
+
+    pick = (b"by number", f"{index}\n".encode())
+    interact(home, env, ["clean"], [pick, (b"Move old agent version", switch_launcher)], expected=1)
+    assert link.read_bytes() == b"version" and not list(trash.iterdir())
+    link.unlink()
+    link.symlink_to(claude / "1-active")
+    interact(home, env, ["clean"], [pick, (b"Move old agent version", b"yes\n")])
+    assert (trash / "Sweep - claude - 9-old").read_bytes() == b"version"
+    assert not (claude / "9-old").exists() and link.exists() and (claude / "2-update").exists()
+
+
+def check_desktop_versions(home):
+    # The VM marker protects the active SDK across both bundled roots,
+    # even when an update has already staged a newer version.
+    support = home / "Library/Application Support/Claude"
+    cli, vm = support / "claude-code", support / "claude-code-vm"
+    marker = vm / ".sdk-version"
+    for root in (cli, vm):
+        for i in range(1, 4):
+            path = root / f"2.1.{i}"
+            payload = path / "tool" if root == vm else path
+            put(payload, b"version")
+            payload.chmod(0o600)
+            if path != payload:
+                path.chmod(0o700)
+            os.utime(path, (1700000000 + i, 1700000000 + i))
+    env = dict(HOME=str(home), TERM="dumb", PATH="/usr/bin:/bin", MO_NO_OPLOG="1")
+
+    def preview():
+        before = snapshot(home)
+        report = json.loads(subprocess.check_output([BIN, "clean", "-n", "--json"], env=env))
+        assert not report["errors"] and snapshot(home) == before
+        return [Path(row["path"]) for row in report["items"]]
+
+    marker.write_text("../2.1.1\n")
+    assert not preview()
+    marker.write_text("2.1.1\n")
+    assert set(preview()) == {cli / "2.1.2", vm / "2.1.2"}
+    (cli / "2.1.1").rename(cli / "unavailable")
+    assert not preview()
+    (cli / "unavailable").rename(cli / "2.1.1")
+    if sys.platform != "darwin":
+        return
+
+    trash = home / ".Trash"
+    trash.mkdir(mode=0o700)
+    index = preview().index(vm / "2.1.2") + 1
+
+    def switch_sdk():
+        marker.write_text("2.1.2\n")
+        return b"yes\n"
+
+    interact(home, env, ["clean"], [(b"by number", f"{index}\n".encode()),
+                                    (b"Move old agent version", switch_sdk)], expected=1)
+    assert (vm / "2.1.2/tool").exists() and not list(trash.iterdir())
 
 
 def check_clean(home):
@@ -358,13 +428,13 @@ def check_device_support(home):
     cache = Path("Symbols/System/Library/Caches")
     for timestamp, name in enumerate(("protected", "model", "old", "second", "latest"), 100000):
         put(ios / name / cache / "cache", b"x")
-        put(ios / name / "symbols", b"data")
+        put(ios / name / "payload", b"data")
         if name == "model":
             put(ios / name / "com.apple.e5rt.e5bundlecache/model", b"weights")
         os.utime(ios / name, (timestamp, timestamp))
     put(ios / "build.log", b"log")
     put(ios / "private.plist", b"private")
-    put(xcode / "watchOS DeviceSupport/only/symbols", b"watch")
+    put(xcode / "watchOS DeviceSupport/only/payload", b"watch")
     put(xcode / "Products/build", b"build")
     put(xcode / "Archives/private", b"archive")
     (ios / "alias").symlink_to(xcode / "Archives")
@@ -399,13 +469,13 @@ def check_device_support(home):
         return b"yes\n"
 
     interact(home, env, ["clean"], [(b"by number", f"{index}\n".encode()), (b"Type yes", change_rank)], expected=1)
-    assert (ios / "old/symbols").exists()
+    assert (ios / "old/payload").exists()
     os.utime(ios / "second", (100003, 100003))
     interact(home, env, ["clean"], [(b"by number", f"{index}\n".encode()), (b"Type yes", b"yes\n")])
-    assert not (ios / "old").exists() and (ios / "latest/symbols").exists()
+    assert not (ios / "old").exists() and (ios / "latest/payload").exists()
     [receipt] = json.loads(subprocess.check_output([BIN, "history", "--receipts", "--json"], env=env))
     subprocess.run([BIN, "restore", receipt["receipt"], "--apply"], env=env, check=True, capture_output=True)
-    assert (ios / "old/symbols").read_bytes() == b"data"
+    assert (ios / "old/payload").read_bytes() == b"data"
 
     # Mole #2199 narrows only the imported Playwright preset and extends
     # the old iOS symbol-cache preset to every DeviceSupport platform.
@@ -541,6 +611,8 @@ def check_project_hint(home):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check_agent_versions(Path(tmp).resolve())
+    with tempfile.TemporaryDirectory() as tmp:
+        check_desktop_versions(Path(tmp).resolve())
     with tempfile.TemporaryDirectory() as tmp:
         check_project_hint(Path(tmp).resolve())
     with tempfile.TemporaryDirectory() as tmp:

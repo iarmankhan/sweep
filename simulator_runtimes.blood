@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+@derive(std.Json)
+priv struct SimImage {
+    runtimeIdentifier: str, identifier: str, state: str, deletable: bool,
+    version: str, build: Option<str>, sizeBytes: Option<u64>,
+}
+
+@derive(std.Json)
+priv struct SimReference { udid: str }
+
+@derive(std.Json)
+priv struct SimReferences { devices: Map<str, Vec<SimReference>> }
+
+// A broken or missing device payload is never evidence of an unused image.
+priv fn runtime_references(text: str, mut used: Set<str>) -> bool {
+    let list = try { std.json.decode<SimReferences>(text)? } catch { std.json.Bad { .. } => { return false }, }
+    for key in list.devices.keys_view() {
+        let .Some(rows) = list.devices.lookup(key) else { return false }
+        if !rows.is_empty() { let _ = used.insert(key.clone()) }
+    }
+    true
+}
+
+priv fn runtime_label(value: str) -> bool {
+    for ch in value.chars() {
+        if !(ch >= 'A' && ch <= 'Z') && !(ch >= 'a' && ch <= 'z') &&
+           !(ch >= '0' && ch <= '9') && ch != '.' && ch != '-' { return false }
+    }
+    !value.is_empty()
+}
+
+// Match by runtime identifier. A point release can share its short name
+// with another image and Xcode Previews keeps a separate device set.
+priv fn runtime_hints(payload: str, used: Set<str>, prefix: str) -> str {
+    let images = try { std.json.decode<Map<str, SimImage>>(payload)? } catch { std.json.Bad { .. } => { return "" }, }
+    let served = Set.new<str>()
+    let shared = Set.new<str>()
+    for id in images.keys_view() {
+        let .Some(image) = images.lookup(id) else { return "" }
+        if !served.insert(image.runtimeIdentifier.clone()) { let _ = shared.insert(image.runtimeIdentifier.clone()) }
+    }
+    let out = ""
+    for id in images.keys_view() {
+        let .Some(image) = images.lookup(id) else { return "" }
+        let rid = image.runtimeIdentifier
+        if !uuid_leaf(id) || id != image.identifier || !image.deletable || image.state != "Ready" ||
+            used.contains(rid) || shared.contains(rid) || !rid.starts_with("com.apple.CoreSimulator.SimRuntime.") { continue }
+        let parts = rid.split(".")
+        let platform = parts[parts.len()-1].split("-")[0]
+        if !runtime_label(platform) || !runtime_label(image.version) { continue }
+        let build = image.build ?? ""
+        let detail = if runtime_label(build) { " (${build})" } else { "" }
+        let size = if image.sizeBytes is .Some(bytes) { ", ${log_size(.Some(bytes/1024))}" } else { "" }
+        out.push("Orphaned simulator runtime · ${platform} ${image.version}${detail}${size} · no devices in default set or Xcode Previews · review only · remove with ${prefix}xcrun simctl runtime delete ${id}\n")
+    }
+    out
+}
+
+priv fn simulator_runtime_review(base: str, devices: str, mut tools: SimTools)
+    needs { Directory, Quarantine, std.sys.Stdio } fails { std.sys.IoError } {
+    let used = Set.new<str>()
+    if !runtime_references(devices, mut used) { return }
+    let .Some(images) = simulator_query(base, 1, mut tools)? else { return }
+    let path = join(base, "Library/Developer/Xcode/UserData/Previews/Simulator Devices")
+    if Directory.probe(path) != 0 {
+        let dir = Directory.open(0, path)
+        if dir == 0 { return }
+        defer Directory.close(dir)
+        if Directory.local(dir) != 1 { return }
+        let .Some(original) = snapshot(dir, 0) else { return }
+        let .Some(previews) = simulator_query(base, 2, mut tools)? else { return }
+        if !pinned(path, original, 0) || !runtime_references(previews, mut used) { return }
+    }
+    let prefix = ""
+    if tools.stamp[8] != 0 {
+        let developer = sample_text(tools.path, 0, 4096)
+        if !physical(developer) { return }
+        for ch in developer.chars() { if ch < 32 || ch >= 127 || ch == 39 { return } }
+        prefix = "env DEVELOPER_DIR='${developer}' "
+    }
+    let hints = runtime_hints(images, used, prefix)
+    if !hints.is_empty() { std.sys.Stdio.write_out(hints)? }
+}
+
+// Mole #1505 and #2402. A Previews device can be the only reference to
+// a point-release image. Its identifier remains the short runtime version.
+test "review requires a unique ready runtime unused by both device sets" {
+    let a = "70DF9A83-C8CF-458E-B463-356D557B8D2D"
+    let b = "78F2282D-7AC8-4DA3-B482-9E21FFBD5841"
+    let rid = "com.apple.CoreSimulator.SimRuntime.iOS-18-4"
+    let image = "\"${a}\":{\"identifier\":\"${a}\",\"runtimeIdentifier\":\"${rid}\",\"version\":\"18.4.1\",\"state\":\"Ready\",\"deletable\":true}"
+    let used = Set.new<str>()
+    assert runtime_references("{\"devices\":{\"${rid}\":[]}}", mut used)
+    assert runtime_hints("{${image}}", used, "").contains("remove with xcrun simctl runtime delete ${a}")
+    let twin = image.replace(a, b)
+    assert runtime_hints("{${image},${twin}}", used, "").is_empty()
+    assert runtime_references("{\"devices\":{\"${rid}\":[{\"udid\":\"${b}\"}]}}", mut used)
+    assert runtime_hints("{${image}}", used, "").is_empty()
+    assert !runtime_references("{}", mut used)
+}

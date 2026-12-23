@@ -14,6 +14,7 @@ pub extern service Directory {
     fn brew_run(home: [u8], launcher: [u8], mode: i32, mut output: [u8]) -> i64 = "sweep_audit_brew_run"
     fn brew_stamp(home: u64, save: i32) -> i32 = "sweep_audit_brew_stamp"
     fn snapshot_probe(mode: i32, mut output: [u8]) -> i64 = "sweep_audit_snapshot_probe"
+    fn simulator(base: [u8], mode: i32, ids: [u8], mut developer: [u8], mut stamp: [u64], mut output: [u8]) -> i64 = "sweep_audit_simulator"
     fn docker(base: [u8], step: i32, mut id: [u64], mut output: [u8]) -> i32 = "sweep_audit_docker"
     fn dns_probe(mode: i32, mut output: [u8]) -> i64 = "sweep_audit_dns_probe"
     fn audit_lookup() -> i32 = "sweep_audit_lookup"
@@ -105,6 +106,7 @@ pub extern service Directory {
     fn inactive(dir: u64) -> i32 = "sweep_inactive"
     fn identity(dir: u64, mut out: [u64]) -> i32 = "sweep_directory_identity"
     fn modified(dir: u64) -> u64 = "sweep_modified"
+    fn write_refusal(dir: u64) -> i32 = "sweep_audit_write_refusal"
     fn probe(path: [u8]) -> i32 = "sweep_probe"
     fn save(home: u64, key: i32, previous: [u8], data: [u8]) -> i32 = "sweep_settings_save"
     fn path_editor(home: u64, overlay: i32, base: [u8], editor: [u8]) -> i32 = "sweep_path_editor"
@@ -129,6 +131,7 @@ priv struct Report {
     purge_ages: Map<str, str> = Map.new<str, str>(),
     recent_files: u64 = 0,
     app_dates: Vec<AppDate> = [],
+    agent_files: Map<str, AgentReview> = Map.new<str, AgentReview>(),
     system_files: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>(),
     identities: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>(),
     review_only: Vec<str> = [],

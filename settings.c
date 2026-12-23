@@ -5,6 +5,11 @@
 #else
 #define _GNU_SOURCE 1
 #endif
+#ifdef __APPLE__
+#include <copyfile.h>
+#else
+#include <sys/xattr.h>
+#endif
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -184,9 +189,20 @@ static int private_report(int fd, const struct report_path *path) {
         pread(fd, header, n, 0) == (ssize_t)n && !memcmp(header, path->header, n);
 }
 
-// Never replace an unseen file. On refresh the previous file remains at
-// the temporary name until its identity and report marker are verified.
-static int publish_report(int folder, const char *tmp, const char *name, int refresh) {
+static int staged_file(int parent, char tmp[64]) {
+    uint64_t nonce;
+#ifdef __APPLE__
+    arc4random_buf(&nonce, sizeof nonce);
+#else
+    if (getentropy(&nonce, sizeof nonce)) return -1;
+#endif
+    snprintf(tmp, 64, ".sweep-stage-%016llx", (unsigned long long)nonce);
+    return openat(parent, tmp, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+}
+
+// Never replace an unseen file. On refresh the old file stays at the
+// temporary name until the caller verifies its identity and contents.
+static int publish_staged(int folder, const char *tmp, const char *name, int refresh) {
 #ifdef __APPLE__
     return !renameatx_np(folder, tmp, folder, name, refresh ? RENAME_SWAP : RENAME_EXCL);
 #else
@@ -213,14 +229,7 @@ static int save_report(uint64_t home, const uint8_t *data, size_t size, const st
         if (previous < 0 || flock(previous, LOCK_EX | LOCK_NB) || !private_report(previous, path)) goto done;
     } else if (errno != ENOENT) goto done;
 
-    uint64_t nonce;
-#ifdef __APPLE__
-    arc4random_buf(&nonce, sizeof nonce);
-#else
-    if (getentropy(&nonce, sizeof nonce)) goto done;
-#endif
-    snprintf(tmp, sizeof tmp, ".sweep-preview-%016llx", (unsigned long long)nonce);
-    fd = openat(folder, tmp, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+    fd = staged_file(folder, tmp);
     if (fd < 0 || !private_report_mode(fd)) goto done;
     size_t used = 0;
     while (used < size) {
@@ -232,12 +241,12 @@ static int save_report(uint64_t home, const uint8_t *data, size_t size, const st
     if (fsync(fd) || !private_report(fd, path) || !still_named(root, path->parent, config) ||
         !still_named(config, path->dir, folder) || !still_named(folder, tmp, fd)) goto done;
     if (previous >= 0 && (!private_report(previous, path) || !still_named(folder, path->name, previous))) goto done;
-    if (!publish_report(folder, tmp, path->name, previous >= 0)) goto done;
+    if (!publish_staged(folder, tmp, path->name, previous >= 0)) goto done;
     if (previous >= 0) {
         if (!private_report(previous, path) || !still_named(folder, tmp, previous)) {
             // A concurrent replacement won the race. Swap back only while
             // our new report is still visible. Never unlink the unknown file.
-            if (!still_named(folder, path->name, fd) || !publish_report(folder, tmp, path->name, 1))
+            if (!still_named(folder, path->name, fd) || !publish_staged(folder, tmp, path->name, 1))
                 fprintf(stderr, "sweep: report changed during publication, inspect ~/%s/%s/%s\n", path->parent, path->dir, tmp);
             goto done;
         }
@@ -439,9 +448,60 @@ static int resident_profile(const struct stat *st, dev_t device) {
     return st->st_dev == device;
 }
 
-// The installer appends exactly one generated block. Undo only that append
-// on the same file, preserving the prefix, inode, ACLs and mode. Never
-// rewrite a mixed profile or unlink a file that might have started empty.
+// A later setting must never be lost to a partial in-place rewrite. Stage
+// the two untouched ranges beside the profile, then exchange the files.
+// A concurrent replacement stays recoverable until we verify the old file.
+static int splice_profile(int parent, const char *name, int fd, const struct stat *original,
+                          const char *text, size_t prefix, size_t end) {
+    char tmp[64];
+    int out = staged_file(parent, tmp);
+    if (out < 0) return 0;
+    int ok = 0, published = 0;
+    char *prior = NULL;
+    struct stat now;
+    size_t tail = original->st_size - end;
+    // The leading newline belongs to the block unless it separates two
+    // commands in a profile that had no final newline before installation.
+    if (prefix && text[prefix-1] != '\n' && text[end] != '\n') prefix++;
+    if (!private_report_mode(out) || flock(out, LOCK_EX | LOCK_NB) ||
+        write(out, text, prefix) != (ssize_t)prefix || write(out, text+end, tail) != (ssize_t)tail) goto done;
+#ifdef __APPLE__
+    if (fcopyfile(fd, out, NULL, COPYFILE_METADATA)) goto done;
+#else
+    // Never strip extended attributes or ACLs on an unsupported profile.
+    if (flistxattr(out, NULL, 0) != 0 || fchmod(out, original->st_mode & 0777)) goto done;
+#endif
+    uint64_t before[8] = {0}, after[8] = {0};
+    profile_identity(before, original);
+    if (fsync(out) || fstat(out, &now) || now.st_nlink != 1 || now.st_uid != original->st_uid ||
+        now.st_gid != original->st_gid || now.st_mode != original->st_mode ||
+        now.st_size != (off_t)(prefix + tail) || !still_named(parent, tmp, out) ||
+        !still_named(parent, name, fd) || fstat(fd, &now)) goto done;
+    profile_identity(after, &now);
+    prior = malloc(original->st_size);
+    if (!prior || memcmp(before, after, sizeof before) || !publish_staged(parent, tmp, name, 1)) goto done;
+
+    published = 1;
+    int unchanged = still_named(parent, tmp, fd) && !fstat(fd, &now) &&
+        now.st_nlink == 1 && now.st_size == original->st_size &&
+        pread(fd, prior, original->st_size, 0) == original->st_size && !memcmp(prior, text, original->st_size);
+    if (!unchanged) {
+        // Either file may have acquired new edits after publication. Keep
+        // both copies rather than swapping back over an intervening edit.
+        fprintf(stderr, "sweep: profile changed during cleanup, compare ~/%s and ~/%s\n", name, tmp);
+        goto done;
+    }
+    ok = still_named(parent, name, out) && still_named(parent, tmp, fd) && !unlinkat(parent, tmp, 0);
+    if (!ok) fprintf(stderr, "sweep: could not finish cleanup, inspect ~/%s and ~/%s\n", name, tmp);
+done:
+    free(prior);
+    if (!published && still_named(parent, tmp, out)) unlinkat(parent, tmp, 0);
+    close(out);
+    return ok;
+}
+
+// Require one byte-exact generated block. Never infer ownership from a
+// marker alone. Fish's dedicated file must still contain only that block.
 int32_t sweep_completion_remove(uint64_t home, int32_t target, const uint8_t *script, size_t size,
                                uint64_t *reviewed, size_t count, int32_t apply) {
     const char *names[] = {".bashrc", ".bash_profile", ".zshrc", "sweep.fish"};
@@ -476,21 +536,32 @@ int32_t sweep_completion_remove(uint64_t home, int32_t target, const uint8_t *sc
         !S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1 ||
         (st.st_mode & 07022) || !(st.st_mode & S_IWUSR) ||
         st.st_size < (off_t)size || st.st_size > 1048576 + (off_t)size) goto done;
-    off_t prefix = st.st_size - (off_t)size;
-    if (target == 3 && prefix) goto done;
+    if (target == 3 && st.st_size != (off_t)size) goto done;
     uint64_t stamp[8] = {target, folder.st_dev, folder.st_ino, st.st_size};
     profile_identity(stamp, &st);
     if (apply && memcmp(stamp, reviewed, sizeof stamp)) goto done;
-    text = malloc(st.st_size);
-    if (!text || pread(fd, text, st.st_size, 0) != st.st_size || memchr(text, 0, st.st_size) ||
-        memcmp(text + prefix, script, size)) goto done;
-    text[prefix] = 0;
-    if (strstr(text, "# Sweep shell completion") || strstr(text, "# End Sweep shell completion")) goto done;
+    text = malloc(st.st_size + 1);
+    if (!text || pread(fd, text, st.st_size, 0) != st.st_size || memchr(text, 0, st.st_size)) goto done;
+    text[st.st_size] = 0;
+    const char *start = strstr(text, "# Sweep shell completion");
+    const char *finish = "# End Sweep shell completion\n";
+    if (!start || start == text || strstr(start+1, "# Sweep shell completion") || size < strlen(finish)) goto done;
+    size_t prefix = start - text - 1;
+    size_t end = prefix + size;
+    if (end > (size_t)st.st_size || memcmp(text + prefix, script, size) ||
+        strstr(text, "# End Sweep shell completion") != text + end - strlen(finish) ||
+        strstr(text + end, "# End Sweep shell completion")) goto done;
+#ifndef __APPLE__
+    if (end < (size_t)st.st_size && flistxattr(fd, NULL, 0) != 0) goto done;
+#endif
     if (!still_named(parent, name, fd) || fstat(fd, &after) || after.st_nlink != 1 ||
         !resident_profile(&after, device) || after.st_size != st.st_size) goto done;
     profile_identity(stamp, &after);
     if (!apply) { memcpy(reviewed, stamp, sizeof stamp); ok = 1; }
-    else if (!memcmp(stamp, reviewed, sizeof stamp)) ok = !ftruncate(fd, prefix) && !fsync(fd);
+    else if (!memcmp(stamp, reviewed, sizeof stamp)) {
+        ok = end == (size_t)st.st_size ? !ftruncate(fd, prefix) && !fsync(fd) :
+             splice_profile(parent, name, fd, &after, text, prefix, end);
+    }
 done:
     free(text);
     if (fd >= 0) close(fd);
@@ -621,7 +692,7 @@ int32_t sweep_q_event(uint64_t home, int32_t event) {
         case 8: command = "quarantine"; action = "QUARANTINED"; break;
         case 9: command = "analyze"; action = "TRASHED"; break;
         case 10: command = "clean"; action = "TRASHED"; break;
-        case 11: case 12: command = "clean"; action = "REMOVED"; break;
+        case 11: case 12: case 13: command = "clean"; action = "REMOVED"; break;
         default: return 0;
     }
     struct timespec now;

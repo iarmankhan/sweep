@@ -51,7 +51,9 @@ fi
 history_filter='^(operation log writers keep control characters|audit logs keep backslash names|ending a session with logging disabled|dry-run sessions are named|operation history keeps overlapping|new child invocations own|condensed operation runs|uninstall help and rejected flags|mo history (text|summarizes|--json|preserves|keeps|reads each|retains|attributes|orders|still|closes|adds rows|JSON repairs|--limit|handles empty|tolerates|marks|load time|early dispatch keeps|does not create logs|rejects)|rotated legacy session times)'
 bats --formatter tap --filter "$history_filter" "$work/tests/history.bats"
 
-bats --formatter tap --filter '^(MOLE_DRY_RUN enables the complete clean preview|mo clean --dry-run (reports stale login item|reports user cache|writes no probe|keeps the terminal|does not export duplicate|keeps container totals|never previews a live)|mo clean protects mediaanalysisd|mo clean rejects removed cleanup selection flags|mo clean honors whitelist entries)' "$work/tests/clean_core.bats"
+# The Maven fixture also asserts against Mole's own JVM helper after
+# checking that the compatibility executable preserves the fixture JAR.
+bats --formatter tap --filter '^(mo clean refuses a shell that may not write|mo clean carries on when only one checked folder refuses|mo clean protects Maven repository by default|MOLE_DRY_RUN enables the complete clean preview|mo clean --dry-run (reports stale login item|reports user cache|writes no probe|keeps the terminal|does not export duplicate|keeps container totals|never previews a live)|mo clean protects mediaanalysisd|mo clean rejects removed cleanup selection flags|mo clean honors whitelist entries)' "$work/tests/clean_core.bats"
 
 bats --formatter tap --filter '^(slim\.sh rejects unknown options|mo slim is routed and listed in help)' "$work/tests/slim.bats"
 bats --formatter tap --filter '^(clean, purge and optimize refuse|whitelist entrypoints refuse)' "$work/tests/manage_whitelist.bats"

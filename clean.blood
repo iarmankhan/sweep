@@ -150,6 +150,24 @@ priv fn preview_home_trash(base: str, keep: Vec<str>, mut report: Report) needs 
     for item in move trash.items { report.items.push(move item) }
 }
 
+// Mole refuses a default cleanup only when every existing target checked
+// denies writes. Report the first refusal and leave read-only previews alone.
+priv fn clean_write_refusal(base: str) -> Option<str> needs { Directory } {
+    let first: Option<str> = .None
+    for name in ["Caches", "Logs"] {
+        let path = "Library/${name}"
+        let dir = Directory.open(0, join(base, path))
+        if dir == 0 { continue }
+        defer Directory.close(dir)
+        let reason = match Directory.write_refusal(dir) {
+            1 => "Permission denied", 2 => "Operation not permitted", 3 => "Read-only file system",
+            _ => { return .None },
+        }
+        if first.is_none() { first = .Some("writing to ~/${path} was refused (${reason}). Nothing was removed.") }
+    }
+    first
+}
+
 priv fn clean_inventory(base: str, protected_paths: Vec<str>, debug: bool, preview: bool) -> Report needs { Directory, std.sys.Stdio, std.sys.Env } {
     let report = Report { mode: "clean" }
     let .Some(keep) = tool_protections(protected_paths) else {
@@ -234,8 +252,8 @@ priv fn clean_inventory(base: str, protected_paths: Vec<str>, debug: bool, previ
     system_preview(base, keep, mut report)
     if preview {
         preview_home_trash(base, keep, mut report)
-        agent_versions_preview(base, keep, mut report)
     }
+    if preview || (std.os.macos() && Directory.terminal() == 1) { agent_versions_preview(base, keep, mut report) }
     report.review_only = orphan_review(base, keep)
     rank(mut report)
     report

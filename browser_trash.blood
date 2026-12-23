@@ -8,6 +8,8 @@ priv fn download_candidate(name: str) -> bool {
     for ch in name.chars() { if ch < 32 || ch == 127 { return false } }
     for suffix in [".dmg", ".pkg", ".mpkg", ".xip", ".iso", ".zip", ".tar.gz", ".tgz",
                    ".tar.xz", ".tar", ".tar.bz2", ".tar.zst", ".7z", ".rar",
+                   ".pdf", ".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".avif",
+                   ".gif", ".tif", ".tiff", ".bmp",
                    ".mp4", ".mov", ".mkv", ".webm", ".m4v", ".avi", ".mpeg", ".mpg",
                    ".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg"] {
         if suffix_matches(name, suffix) { return true }
@@ -31,7 +33,7 @@ priv fn browse_trash(path: str, report: Report, paths: Vec<str>) -> u8
     for target in paths {
         if picker_parent(target) != path { return refuse("Open the file's parent folder to review it") }
         let .Some(identity) = report.identities.lookup(target) else {
-            return refuse("Select only eligible installers, archives or media files in this folder")
+            return refuse("Select only eligible installers, archives, PDFs or media files in this folder")
         }
         let item = for entry in report.items {
             if entry.path == target { break entry.clone() }

@@ -23,11 +23,13 @@ int32_t sweep_editor_idle(const uint8_t *owner, size_t len) {
         geteuid() != getuid() || memchr(owner, 0, len)) return 0;
     char bundle[max_names][max_length + sizeof "/.app/"];
     size_t lengths[max_names], count = 0;
+    int xctest = 0;
     for (size_t start = 0, i = 0; i <= len; ++i) {
         if (i < len && owner[i] != '\n') continue;
         size_t n = i - start;
         if (!n || n > max_length || count == max_names || memchr(owner + start, '/', n)) return 0;
         snprintf(bundle[count], sizeof bundle[count], "/%.*s.app/", (int)n, (const char *)owner + start);
+        if (n == 6 && !memcmp(owner + start, "xctest", 6)) xctest = 1;
         lengths[count++] = n;
         start = i + 1;
     }
@@ -47,12 +49,21 @@ int32_t sweep_editor_idle(const uint8_t *owner, size_t len) {
             if (errno == ESRCH) continue;
             goto blocked;
         }
+        // XCTest hosts may have arbitrary executable names. Match the
+        // existing path only, without collecting other processes' arguments.
+        if (xctest && strstr(exe, "XCTest")) goto blocked;
         const char *name = strrchr(exe, '/');
         if (!name) goto blocked;
         size_t n = strlen(++name);
+        // Mole #1319. These launchd services can outlive every simulator.
+        // Exempt only the Xcode bundle match, never a named owner or test.
+        int persistent = xctest && strstr(exe, "/CoreSimulator.framework/") &&
+            (!strcmp(name, "CoreSimulatorService") || !strcmp(name, "simdiskimaged") ||
+             !strcmp(name, "com.apple.CoreSimulator.CoreSimulatorService"));
         for (size_t j = 0; j < count; ++j) {
-            if (strcasestr(exe, bundle[j]) ||
-                (n == lengths[j] && !strncasecmp(name, bundle[j] + 1, n))) goto blocked;
+            if (n == lengths[j] && !strncasecmp(name, bundle[j] + 1, n)) goto blocked;
+            if (persistent && !strcmp(bundle[j], "/Xcode.app/")) continue;
+            if (strcasestr(exe, bundle[j])) goto blocked;
         }
     }
     free(pids);

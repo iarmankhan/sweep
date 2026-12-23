@@ -39,8 +39,23 @@ priv fn manage_standalone(command: str, preview: bool, force: bool) -> u8 needs 
     let .Some(id) = snapshot(root, 0) else { return refuse("unsafe standalone directory") }
     let .Some(aliases) = snapshot(compat, 0) else { return refuse("unsafe standalone aliases") }
     let files: Vec<u64> = [0,0,0,0,0,0, 0,0,0,0,0,0, 0,0,0,0,0,0]
-    if Directory.local(root) != 1 || Quarantine.launchers(root, compat, mut files.items.slice_mut(0, 18)) != 1 {
+    let missing = Quarantine.alias_plan(root, compat, mut files.items.slice_mut(0, 18))
+    if Directory.local(root) != 1 || missing < 0 || (missing > 0 && command != "update") {
         return refuse("cannot verify the standalone executable and both aliases. No files removed")
+    }
+    if missing > 0 {
+        let names = match missing { 1 => "mo", 2 => "mole", _ => "mo and mole", }
+        std.sys.Stdio.write_out("Repair missing ${names} in ${terminal_path(join(path, "compat"))} before updating.\n")?
+        if preview { return 0 }
+        if Directory.terminal() != 1 || Directory.browse_prepare() != 1 { return refuse("interactive confirmation required") }
+        if answer("Type repair to recreate missing aliases, or Enter to cancel > ")? != "repair" { return 0 }
+        if !pinned(path, id, 0) || !pinned(join(path, "compat"), aliases, 0) ||
+           Quarantine.alias_repair(root, compat, files) != 1 ||
+           !pinned(path, id, 0) || !pinned(join(path, "compat"), aliases, 0) {
+            return refuse("could not verify repair. Some links may have been restored. Inspect the compatibility directory")
+        }
+        std.sys.Stdio.write_out("Restored ${names}. Run update again to check for releases.\n")?
+        return 0
     }
     if command == "update" { return standalone_update(path, root, compat, id, aliases, files, preview, force)? }
     std.sys.Stdio.write_out("Standalone Sweep. Keep documentation, history and quarantine receipts.\n")?

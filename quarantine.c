@@ -552,16 +552,44 @@ static int launcher_stamp(int fd, int index, uint64_t *out) {
     return 1;
 }
 
-int32_t sweep_q_launchers(uint64_t root, uint64_t compat, uint64_t *out, size_t count) {
+// A repair may fill absent names only. A dangling symlink or unrelated
+// entry is never permission to replace it, even inside a verified package.
+static int launcher_inventory(uint64_t root, uint64_t compat, uint64_t *out, size_t count) {
     struct stat dir, sub, entry;
     if (count != 18 || fstat(fdof(root), &dir) || !owner(&dir) ||
         fstat(fdof(compat), &sub) || !owner(&sub) || dir.st_dev != sub.st_dev ||
         fstatat(fdof(root), "compat", &entry, AT_SYMLINK_NOFOLLOW) ||
-        sub.st_ino != entry.st_ino || sub.st_dev != entry.st_dev) return 0;
-    for (int i = 0; i < 3; i++)
-        if (!launcher_stamp(fdof(i == 2 ? root : compat), i, out + 6*i) ||
-            out[6*i] != (uint64_t)dir.st_dev) return 0;
-    return 1;
+        sub.st_ino != entry.st_ino || sub.st_dev != entry.st_dev) return -1;
+    int missing = 0;
+    for (int i = 0; i < 3; i++) {
+        int fd = fdof(i == 2 ? root : compat);
+        if (i < 2 && fstatat(fd, launchers[i], &entry, AT_SYMLINK_NOFOLLOW) && errno == ENOENT) {
+            missing |= 1 << i;
+            memset(out + 6*i, 0, 6*sizeof *out);
+            continue;
+        }
+        if (!launcher_stamp(fd, i, out + 6*i) || out[6*i] != (uint64_t)dir.st_dev) return -1;
+    }
+    return missing;
+}
+
+int32_t sweep_q_launchers(uint64_t root, uint64_t compat, uint64_t *out, size_t count) {
+    return launcher_inventory(root, compat, out, count) == 0;
+}
+
+int32_t sweep_q_alias_plan(uint64_t root, uint64_t compat, uint64_t *out, size_t count) {
+    return launcher_inventory(root, compat, out, count);
+}
+
+int32_t sweep_q_alias_repair(uint64_t root, uint64_t compat, const uint64_t *expected, size_t count) {
+    uint64_t current[18];
+    int missing = launcher_inventory(root, compat, current, count);
+    if (!geteuid() || missing <= 0 || memcmp(current, expected, sizeof current)) return 0;
+    for (int i = 0; i < 2; i++) {
+        if ((missing & (1 << i)) && symlinkat("../sweep", fdof(compat), launchers[i])) return 0;
+    }
+    return sweep_q_launchers(root, compat, current, count) &&
+        !memcmp(current + 12, expected + 12, 6*sizeof *expected);
 }
 
 // Stage exactly three reviewed launchers under a fresh private directory.

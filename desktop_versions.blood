@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+// Claude Desktop's VM marker pins the active SDK in both bundles. Never
+// execute the application or follow a marker or active-entry symlink.
+priv fn desktop_pin(root: str, marker: str, require_cli: bool) -> Option<str> needs { Directory } {
+    let vm = picker_parent(marker)
+    let cli = join(picker_parent(vm), "claude-code")
+    if root != cli && root != vm { return .None }
+    let dir = Directory.open(0, vm)
+    if dir == 0 { return .None }
+    defer Directory.close(dir)
+    if Directory.local(dir) != 1 { return .None }
+    let fd = Directory.slim_open(dir, ".sdk-version")
+    if fd < 0 { return .None }
+    defer Directory.slim_close(fd)
+    let buf = std.bytes.Bytes.zeroed(1024)
+    let n = Directory.slim_read(fd, 0, mut buf.slice_mut(0, 1024))
+    if n <= 0 || n >= 1024 { return .None }
+    let raw = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+        std.Malformed { .. } => { return .None },
+    }
+    let sdk = raw.split("\n")[0].trim()
+    if sdk.is_empty() || sdk.len() > 255 || sdk.byte(0) < 48 || sdk.byte(0) > 57 ||
+       sdk.contains("..") || sdk.contains("/") { return .None }
+    for ch in sdk.chars() { if ch <= 32 || ch == 127 { return .None } }
+    let meta: Vec<u64> = [0,0,0]
+    if Directory.app_entry(dir, sdk, mut meta.items.slice_mut(0, 3)) == 0 { return .None }
+    if require_cli || root == cli || Directory.probe(cli) != 0 {
+        let other = Directory.open(0, cli)
+        if other == 0 { return .None }
+        defer Directory.close(other)
+        if Directory.local(other) != 1 || Directory.app_entry(other, sdk, mut meta.items.slice_mut(0, 3)) == 0 { return .None }
+    }
+    .Some(join(root, sdk))
+}
+
+priv fn desktop_versions(base: str, retain: u64, keep: Vec<str>, deadline: u64, mut report: Report)
+    needs { Directory, std.sys.Stdio } {
+    let support = join(base, "Library/Application Support/Claude")
+    let vm = join(support, "claude-code-vm")
+    if Directory.probe(vm) != 1 || Directory.clock_ms() >= deadline { return }
+    // A synthetic preview must not depend on unrelated login-session apps.
+    if std.os.macos() && Directory.login_home(base) == 1 && Directory.editor_idle("Claude") != 1 { return }
+    let cli = join(support, "claude-code")
+    let marker = join(vm, ".sdk-version")
+    let paired = Directory.probe(cli) != 0
+    if paired { agent_versions(cli, marker, retain, keep, deadline, mut report, true) }
+    agent_versions(vm, marker, retain, keep, deadline, mut report, paired)
+}

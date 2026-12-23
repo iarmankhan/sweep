@@ -10,13 +10,22 @@ The aliases accept Mole command names. Before switching an existing job, check w
 
 | Workflow | What to check before switching |
 | --- | --- |
-| Developer cleanup | Sweep previews old agent versions but leaves them in place. Homebrew autoremove is preview-only. Docker pruning requires a supported local Desktop socket. Simulator removal is unavailable. |
+| Developer cleanup | Agent versions require a separate Trash confirmation. Homebrew autoremove is preview-only. Docker pruning requires a supported local Desktop socket. Simulator removal requires individually verified device IDs. |
 | App removal | Only single-app Homebrew receipts without additional artifacts qualify for confirmed cask removal. It does not automatically unload background jobs or remove login items. Permanent removal cannot include associated data. |
 | Analyze and status | Local volumes are sized on entry. Large recursive scans can delay input. Trash actions cover selected file types and locations. APFS purgeable space is an estimate on the startup disk. |
 | System maintenance | Sweep requires separate confirmations. Gatekeeper history is read-only. Touch ID changes support standard local sudo policies only. Legacy rules in the main policy need manual review. |
-| Installation and updates | Standalone nightly updates and automatic repair of damaged installations are unavailable. Existing Mole completion hooks, Sweep configuration and rollback copies can survive removal. |
+| Installation and updates | Standalone nightly updates remain unavailable. Repair covers missing aliases in an intact compatibility directory. Existing Mole completion hooks, Sweep configuration and rollback copies can survive removal. |
 
 The [command map](#command-map) covers accepted arguments and defaults. The [test coverage table](#evidence) separates upstream cases from local integration checks.
+
+## Latest development changes
+
+- The analyzer can move individual PDFs and common raster images to Trash from supported folders after review. Executable files remain protected.
+- The compatibility aliases diagnose a write refusal when both existing user cache and log folders deny access. The upstream runner now also checks one writable folder and Maven repository preservation.
+- Interactive macOS cleanup can move old Claude Code, Claude Desktop, Cursor Agent and Copilot CLI versions to Trash. The active launcher or SDK and the newest inactive version are retained by default. Change the inactive count with `MOLE_AI_AGENTS_KEEP`. Review the destination and confirm each move. Redirected and JSON output cannot approve it.
+- Sweep can move eligible Xcode DeviceSupport logs to Trash. Simulator cleanup requires a separate typed confirmation for up to 128 unavailable, shut-down devices. It permanently removes their app data. Sweep checks device identity and availability again before invoking the selected Xcode tools. State can change between that check and removal. Runtime suggestions are read-only.
+- Standalone `update` can restore missing `compat/mo` and `compat/mole` links before a release check. Run it again after repair. Sweep never overwrites an existing entry.
+- After removal, Sweep can remove a single exact completion block between other shell settings. It leaves edited or duplicated blocks alone. Avoid concurrent profile edits. If two versions conflict after replacement, inspect both paths in the diagnostic.
 
 ## RC 27 development changes
 
@@ -233,6 +242,8 @@ Cleanup and quarantine read protection paths from `~/.config/mole/whitelist`. Te
 Use `sweep history --receipts` and then `sweep restore RECEIPT --apply` to restore quarantined items. For an external move, keep the printed receipt path. If the mount name changes, use the new path, for example `sweep restore "/Volumes/New Name/.sweep-quarantine/TICKET" --apply`. Sweep checks the volume UUID and file identities before restoring. App and installer moves go straight to Finder Trash, where they can be recovered manually.
 
 ## Evidence
+
+[RC 27 development revision ac9009a](https://github.com/iarmankhan/sweep/commit/ac9009a5e297e17be796295575df802e8a7b9cc8) passed 33 Blood tests, 136 selected unchanged Mole cases, ten integration suites and four C harnesses on Linux x86-64. The three benchmark runs produced 242 timing samples. Both Linux CI architectures passed. On Apple silicon running macOS 27.2.1 the same revision passed all 33 Blood tests, six native harnesses, eight isolated suites, 128 unchanged upstream cases and the pinned Go analyzer comparison. The Mac produced 308 benchmark samples. An additional DeviceSupport test outside those suites was inconclusive. Separate disposable simulations exercised Homebrew, Docker and volume changes. These checks do not establish live macOS service behavior.
 
 [RC 26 development revision ed23dee](https://github.com/iarmankhan/sweep/commit/ed23dee1389aac15c282775932d44e06423719dc) passed 29 Blood tests on both Apple silicon and Linux. macOS 27.2.1 passed five native harnesses, eight isolated Python suites, 128 unchanged upstream cases and the Go analyzer comparison. All 308 Mac timing samples validated. The fixtures covered nested XML and binary code seals, purge ages and analyzer navigation. Live PAM, hardware, status collection, signed app replacement and privileged operations were excluded. The SQLite safeguard skipped compaction. Local Linux passed 136 upstream cases, ten integration suites and 242 timing samples. [Both Linux jobs](https://github.com/iarmankhan/sweep/actions/runs/51414815578) passed.
 

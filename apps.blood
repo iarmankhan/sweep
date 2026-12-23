@@ -682,14 +682,14 @@ priv fn live_leftover(base: str, app: AppListing, path: str) -> bool {
 
 priv struct TrashEntry { path: str, destination: str, kind: i32, stamp: Vec<u64> }
 
-priv fn trash_entry(path: str, bundle: bool, trash: u64, device: u64, rules: Vec<str>) -> Option<TrashEntry> needs { Directory, Quarantine, std.sys.Stdio } {
+priv fn trash_entry(path: str, bundle: bool, trash: u64, device: u64, rules: Vec<str>, destination: str = "") -> Option<TrashEntry> needs { Directory, Quarantine, std.sys.Stdio } {
     if !physical(path) || excluded(path, rules) { return .None }
     let name = basename(path)
     let parent = path[..path.len()-name.len()-1].clone()
     let source = Directory.open(0, parent)
     if source == 0 { return .None }
     defer Directory.close(source)
-    let dest = if bundle { name.clone() } else { "Sweep - ${basename(parent)} - ${name}" }
+    let dest = if !destination.is_empty() { destination.clone() } else if bundle { name.clone() } else { "Sweep - ${basename(parent)} - ${name}" }
     if Quarantine.present(trash, dest) != 0 || Quarantine.untracked(parent, name) != 1 { return .None }
     let meta: Vec<u64> = [0,0,0]
     let kind = Directory.app_entry(source, name, mut meta.items.slice_mut(0, 3))
