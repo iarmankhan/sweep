@@ -211,7 +211,15 @@ fi
         assert b"brew upgrade iarmankhan/tap/sweep" in preview
     nightly = subprocess.run([binary, "update", "--nightly", "--force"], env=env, capture_output=True)
     assert nightly.returncode == 1 and b"Homebrew installs follow stable releases" in nightly.stderr
+    assert b"brew install --HEAD iarmankhan/tap/sweep" in nightly.stderr
     assert not changes.exists()
+    dev = keg.with_name("HEAD-1a2b3c4")
+    keg.rename(dev)
+    try:
+        version = subprocess.check_output([dev / "bin/sweep", "--version"], env=dict(HOME=str(home)))
+        assert b"Install: Homebrew (HEAD 1a2b3c4)" in version
+    finally:
+        dev.rename(keg)
     if os.geteuid() == 0:
         return
     for name, profile, hook in [

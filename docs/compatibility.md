@@ -18,6 +18,12 @@ After building from source, run these commands from the checkout. The parenthese
 )
 ```
 
+## Changes after RC 11
+
+- Interactive `clean` and `purge` use the installer selection controls. Press Space to mark a row, A for all eligible rows, I to invert, Enter to review and Q to exit. You can still enter comma-separated numbers. Each move requires separate confirmation. For `purge`, use / to search, N for the next match, [ and ] to jump between project directories, and X to deselect outputs in the current directory. Configured protections mark affected outputs as review-only.
+- `--version` includes the architecture, kernel, free disk space, shell and install source. On macOS it also reports the OS version and System Integrity Protection status when available. A development keg shows its Homebrew HEAD commit.
+- Homebrew can build the main branch with `brew install --HEAD iarmankhan/tap/sweep`. The two compatibility links live in `libexec/compat`. As in Mole, `update --nightly` on a Homebrew installation prints guidance and exits without switching channels.
+
 ## Changes after RC 10
 
 Text previews through `mo clean -n` or `mole clean -n` save a private report to `~/.config/mole/clean-list.txt` and append a path-free `clean-dry-run` count to Mole’s operations log. This also applies when `MOLE_DRY_RUN=1` enables preview mode. The report contains absolute filenames. Review-only paths are comments. The summary counts eligible directories and their logical bytes. Quarantine retains the space.
@@ -36,7 +42,7 @@ On Linux x86-64, 12 Blood tests and 112 selected upstream CLI tests passed along
 
 - In the macOS analyzer, mark up to 20 files directly inside Downloads and press Delete to review a Trash move. Only eligible regular non-executable installers, archives and media qualify. Sweep checks for activity, links, protections and identity changes. The move requires typed confirmation. Preview mode disables browser actions.
 - Clean and external drive inventories now count files within candidates. Cache discovery includes Sonar and selected browser caches used by coding tools. Browser profiles, cookies and login state stay outside those selections.
-- Homebrew installs accept `update -f` and `update --force`. Sweep has no nightly channel.
+- Homebrew installs accept `update -f` and `update --force`. Standalone nightly installers are unavailable.
 - The Linux verification run covers 112 selected unchanged Mole tests, including unreadable settings and broken symlinks. The macOS benchmark now compares analyzer output with the native Mole analyzer before timing both programs.
 
 ## Changes after RC 7
@@ -87,7 +93,7 @@ On Linux x86-64, 12 Blood tests and 112 selected upstream CLI tests passed along
 | `mo touchid status` | Looks for a pam_tid rule. Enable and disable accept `-n` for preview. | Interactive administrator execution can enable or disable the standard local rule. Custom and legacy policies require manual review. No hardware enrollment check. Verification uses isolated policies only. |
 | `mo history --json --limit 10` | Reads current and rotated Mole session and deletion logs. | Reads the newest complete records within the last 16 MiB of each deletion log. Skips unsafe files and operation logs over 16 MiB. Empty logs yield empty sessions and deletions. Use `--receipts` for the array explicitly. |
 | `mo completion bash` | Prints completion definitions for bash, zsh or fish. | Omit the shell to request installation after confirmation. Use `completion -n` to preview. Existing Mole hooks are detected and left unchanged. Linked startup files and shared settings are refused. |
-| `mo update -n`, `mo remove -n` | Previews Homebrew management. Omit -n to confirm an upgrade or uninstall from a verified Sweep keg. Failed commands show up to 4 KiB of each output stream. | Standalone archives and nightly builds are unmanaged. |
+| `mo update -n`, `mo remove -n` | Previews Homebrew management. Omit -n to confirm an upgrade or uninstall from a verified Sweep keg. Failed commands show up to 4 KiB of each output stream. | Standalone archives are unmanaged. Use Homebrew HEAD to build main. |
 
 ## Permanent project removal
 

@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+priv fn brew_label(keg: str) -> str {
+    if !keg.starts_with("HEAD-") || keg.len() <= 5 || keg.len() > 69 { return "Homebrew" }
+    for ch in keg[5..].chars() {
+        if !(ch >= '0' && ch <= '9') && !(ch >= 'a' && ch <= 'f') && !(ch >= 'A' && ch <= 'F') { return "Homebrew" }
+    }
+    "Homebrew (HEAD ${keg[5..]})"
+}
+
+priv fn version_info(version: str) needs { Directory, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let install = match brew_install() {
+        .Some(info) => brew_label(info.keg),
+        .None => "Manual",
+    }
+    let text = std.bytes.Bytes.zeroed(384)
+    let _ = Directory.platform(mut text.slice_mut(0, 384))
+    let arch = sample_text(text, 0, 128)
+    let kernel = sample_text(text, 128, 128)
+    let os = sample_text(text, 256, 128)
+    let sip = "Unknown"
+    if std.os.macos() {
+        let reply = invoke(["/usr/bin/csrutil", "status"]) ?? ""
+        if reply == "System Integrity Protection status: enabled." { sip = "Enabled" }
+        if reply == "System Integrity Protection status: disabled." { sip = "Disabled" }
+    }
+    let free = "Unknown"
+    let root = Directory.open(0, "/")
+    if root != 0 {
+        defer Directory.close(root)
+        let sizes: Vec<u64> = [0,0]
+        if Directory.space(root, mut sizes.items.slice_mut(0, 2)) == 0 { free = display_size(sizes[1]) }
+    }
+    let shell = std.sys.Env.var("SHELL") ?? "Unknown"
+    std.sys.Stdio.write_out("sweep ${version}\nMole version target: 1.78.0 (partial compatibility)\n")?
+    if std.os.macos() { std.sys.Stdio.write_out("macOS: ${log_text(os, 0)}\n")? }
+    std.sys.Stdio.write_out("Architecture: ${log_text(arch, 0)}\nKernel: ${log_text(kernel, 0)}\nSIP: ${sip}\nDisk Free: ${free}\nInstall: ${install}\nShell: ${log_text(shell, 0)}\n")?
+}

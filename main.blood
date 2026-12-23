@@ -55,6 +55,7 @@ pub extern service Directory {
     fn proxy(mut text: [u8]) -> i32 = "sweep_proxy"
     fn interfaces(mut counters: [u64], mut text: [u8]) -> i32 = "sweep_interfaces"
     fn processes(mut rows: [u64], mut names: [u8]) -> i32 = "sweep_processes"
+    fn platform(mut data: [u8]) -> i32 = "sweep_platform"
     fn metrics(mut counters: [u64], mut text: [u8]) -> i32 = "sweep_metrics"
     fn pause_ms(ms: u64) -> i32 = "sweep_pause_ms"
     fn slim_stage(app: [u8], base: [u8], id: [u8], mut out: [u8]) -> i64 = "sweep_slim_stage"

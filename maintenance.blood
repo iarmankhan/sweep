@@ -18,21 +18,21 @@ priv fn invoke(args: Vec<str>) -> Option<str> needs { std.sys.Process } {
     .Some(result.stdout.trim())
 }
 
-priv fn brew_prefix() -> Option<str> needs { Directory, std.sys.Env, std.sys.Process } {
+priv struct BrewInstall { prefix: str, keg: str }
+
+priv fn brew_install() -> Option<BrewInstall> needs { Directory, std.sys.Process } {
     let binary = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => { return .None }, }
     let parts = binary.split("/Cellar/sweep/")
     if parts.len() != 2 || !physical(parts[0]) { return .None }
     let prefix = parts[0]
     let keg = parts[1].split("/")
-    if keg.len() != 3 || keg[1] != "bin" || keg[2] != "sweep" ||
-       (prefix != "/opt/homebrew" && prefix != "/usr/local" && prefix != "/home/linuxbrew/.linuxbrew" &&
-        prefix != (std.sys.Env.var("HOMEBREW_PREFIX") ?? "")) { return .None }
+    if keg.len() != 3 || keg[1] != "bin" || keg[2] != "sweep" { return .None }
     let cellar = join(prefix, "Cellar/sweep")
     let dir = Directory.open(0, join(cellar, keg[0]))
     if dir == 0 { return .None }
     defer Directory.close(dir)
     if Directory.file(dir, "INSTALL_RECEIPT.json") != 1 { return .None }
-    .Some(prefix.clone())
+    .Some(BrewInstall { prefix: prefix.clone(), keg: keg[0].clone() })
 }
 
 // The running executable must belong to this formula's keg. Never search
@@ -44,7 +44,13 @@ priv fn manage_package(command: str, preview: bool) -> u8 needs { std.sys.Proces
     if preview { return 0 }
     if Directory.terminal() == 0 { return refuse("interactive confirmation required. Use --dry-run to preview") }
     if (std.os.current_euid() ?? 0u32) == 0 { return refuse("Homebrew management requires a non-root account") }
-    let .Some(prefix) = brew_prefix() else { return refuse("expected a verified Sweep Homebrew installation receipt") }
+    let .Some(install) = brew_install() else { return refuse("expected a verified Sweep Homebrew installation receipt") }
+    // Reporting a custom keg does not authorize running its brew executable.
+    let prefix = install.prefix
+    if prefix != "/opt/homebrew" && prefix != "/usr/local" && prefix != "/home/linuxbrew/.linuxbrew" &&
+       prefix != (std.sys.Env.var("HOMEBREW_PREFIX") ?? "") {
+        return refuse("set HOMEBREW_PREFIX to manage a nonstandard Homebrew installation")
+    }
     let cellar = join(prefix, "Cellar/sweep")
     let brew = join(prefix, "bin/brew")
     if answer("Run ${terminal_path(brew)} ${action} ${formula}? Type yes to continue > ")? != "yes" { return 0 }
@@ -361,7 +367,7 @@ priv fn maintenance(command: str, opts: Options) -> u8 needs { std.sys.Env, std.
     if (opts.json && !opts.whitelist) || !opts.words.is_empty() { return usage_error("unexpected maintenance argument") }
     if command == "update" {
         if opts.nightly {
-            if brew_prefix().is_some() { return refuse("Homebrew installs follow stable releases. Nightly update is only available for script installations.") }
+            if brew_install().is_some() { return refuse("Homebrew installs follow stable releases. For the main branch use brew install --HEAD iarmankhan/tap/sweep. No changes made.") }
             return refuse("Sweep does not publish nightly installers. No update was installed.")
         }
         // Like Mole, the Homebrew path delegates version selection to brew.

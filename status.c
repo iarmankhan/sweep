@@ -20,9 +20,9 @@
 #define _DEFAULT_SOURCE 1
 #include <inttypes.h>
 #include <sys/sysmacros.h>
-#include <sys/utsname.h>
 #include <sys/sysinfo.h>
 #endif
+#include <sys/utsname.h>
 #include <dirent.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -742,4 +742,16 @@ int32_t sweep_processes(uint64_t *rows, size_t count, uint8_t *names, size_t siz
     closedir(proc);
 #endif
     return n ? (int32_t)n : -1;
+}
+
+// Keep --version independent of the dashboard, process list and sensor probes.
+int32_t sweep_platform(uint8_t *buf, size_t cap) {
+    struct utsname host;
+    if (cap < 384 || uname(&host)) return 0;
+    snprintf((char *)buf, 128, "%.127s", host.machine);
+    snprintf((char *)buf + 128, 128, "%.127s", host.release);
+#ifdef __APPLE__
+    sysstring("kern.osproductversion", (char *)buf + 256);
+#endif
+    return 1;
 }

@@ -52,6 +52,13 @@ brew install iarmankhan/tap/sweep
 sweep scan "$PWD"
 ```
 
+For a fresh installation of the development build, Homebrew can compile the current main branch. This downloads a checksum-pinned Blood compiler during the build. The optional aliases live outside the normal bin directory, so an existing Mole install keeps its command names.
+
+```sh
+brew install --HEAD iarmankhan/tap/sweep
+"$(brew --prefix iarmankhan/tap/sweep)/libexec/compat/mo" purge -n
+```
+
 Download a matching archive from [Releases](https://github.com/iarmankhan/sweep/releases) and verify its SHA-256 before extracting. Linux builds target Ubuntu 24.04 or compatible glibc. Apple silicon requires macOS 15+. Only platforms with a verified release artifact are listed in the release assets.
 
 To build from source, install [Blood](https://blood-lang.org/) 0.0.19 and a C compiler, then run `scripts/build-release.sh`. Install `git` and `lsof` for the cleanup checks. Run cleanup as your own user. Changing Touch ID policy requires administrator access. Some optional maintenance actions require existing sudo authorization.
@@ -62,7 +69,7 @@ To build from source, install [Blood](https://blood-lang.org/) 0.0.19 and a C co
 
 ## Development builds
 
-[Changes since RC 7](docs/compatibility.md#changes-after-rc-10) include installer selection, analyzer Trash moves, multi-volume status, additional cleanup and uninstall previews, and dashboard diagnostics. The [Linux development samples](benchmarks/rc11-linux-x86_64.csv) measure project discovery and analysis. The Apple silicon numbers above are from RC 7. On Linux x86-64, RC 11 passed 117 selected unchanged Mole CLI tests, 12 Blood tests and 10 Python integration suites.
+[Changes since RC 7](docs/compatibility.md#changes-after-rc-11) include installer selection, analyzer Trash moves, multi-volume status, additional cleanup and uninstall previews, and dashboard diagnostics. The [Linux development samples](benchmarks/rc11-linux-x86_64.csv) measure project discovery and analysis. The Apple silicon numbers above are from RC 7. On Linux x86-64, RC 11 passed 117 selected unchanged Mole CLI tests, 12 Blood tests and 10 Python integration suites.
 
 In development builds, `mo clean -n` and `mole clean -n` save an absolute-path preview report under `~/.config/mole` and a summary in Mole’s operations log. Use `sweep clean -n` for terminal output alone or see [how to disable the reports](docs/compatibility.md#changes-after-rc-10).
 

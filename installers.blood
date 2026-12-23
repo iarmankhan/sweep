@@ -83,80 +83,11 @@ priv fn installer_folder(base: str, parent: str) -> bool {
     false
 }
 
-priv fn installer_choices(report: Report, base: str, preview: bool) -> Option<Set<u64>> needs { Directory, std.sys.Stdio } fails { std.sys.IoError } {
-    let choices = Set.new<u64>()
-    let cursor = 0u64
-    let count = report.items.len()
-    let numbers = ""
-    let title = if preview { "Preview Installers" } else { "Select Installers" }
-    let bytes = 0u64
-    loop {
-        let screen = Directory.browse_size().to_u64()
-        let width = screen & 65535
-        let rows = screen >> 16
-        let page = if rows <= 6 { 1u64 } else if rows > 56 { 50u64 } else { rows-6 }
-        let start = cursor/page*page
-        let end = if start + page > count { count } else { start+page }
-        let out = "\x1b[H\x1b[2J${title}  [${cursor+1}/${count}]  ${choices.len()} selected, ${display_size(bytes)}\n\n"
-        for i in start..end {
-            let item = report.items[i]
-            let flag = if item.review_only { "-" } else if choices.contains(i+1) { "x" } else { " " }
-            let arrow = if cursor == i { ">" } else { " " }
-            let label = if item.path.starts_with(join(base, "")) { item.path[base.len()+1..].clone() } else { item.path.clone() }
-            let prefix = "${arrow} [${flag}] ${i+1}. ${display_size(item.bytes)}  "
-            let room = if width > prefix.len()+1 { width-prefix.len()-1 } else { 8u64 }
-            out.push("${prefix}${browse_label(label, room)}\n")
-        }
-        out.push("\n[-] Review only    Space mark    A all    I invert    Q quit\n")
-        out.push("Enter review or select by number (comma-separated) > ${numbers}")
-        std.sys.Stdio.write_out(out)?
-        let key = Directory.browse_key()
-        if key < 0 || key == 3 || key == 4 || key == 27 || key == 'q' || key == 'Q' { return .Some(Set.new<u64>()) }
-        if key == 10 || key == 13 {
-            if !numbers.is_empty() {
-                choices = Set.new<u64>()
-                for value in numbers.split(",") {
-                    let n = positive(value.trim())
-                    if n == 0 || n > count || report.items[n-1].review_only { return .None }
-                    let _ = choices.insert(n)
-                }
-            }
-            return .Some(move choices)
-        }
-        if key >= '0' && key <= '9' || key == ',' {
-            if numbers.len() >= 512 { return .None }
-            let offset = if key == ',' { 10u64 } else { (key-'0').to_u64() }
-            numbers.push("0123456789,"[offset..offset+1])
-            continue
-        }
-        if !numbers.is_empty() {
-            if key == 127 || key == 8 { numbers = numbers[..numbers.len()-1].clone() }
-            else if key == ' ' && numbers.len() < 512 { numbers.push(" ") }
-            else { return .None }
-            continue
-        }
-        if (key == 256 || key == 'k') && cursor > 0 { cursor -= 1 }
-        if (key == 257 || key == 'j') && cursor+1 < count { cursor += 1 }
-        if key == ' ' || key == 'i' || key == 'I' || key == 'a' || key == 'A' {
-            let first = if key == ' ' { cursor } else { 0u64 }
-            let last = if key == ' ' { cursor+1 } else { count }
-            for i in first..last {
-                let item = report.items[i]
-                if item.review_only { continue }
-                if choices.insert(i+1) { bytes += item.bytes }
-                else if key != 'a' && key != 'A' {
-                    let _ = choices.remove(i+1)
-                    bytes -= item.bytes
-                }
-            }
-        }
-    }
-}
-
 priv fn select_installers(report: Report, base: str, preview: bool) -> u8 needs { Directory, Quarantine, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     if report.errors > 0 { return refuse("Installer scan incomplete, no files selected") }
     if report.items.is_empty() { return 0 }
-    let .Some(choices) = installer_choices(report, base, preview)? else { return usage_error("invalid or review-only selection") }
+    let title = if preview { "Preview Installers" } else { "Select Installers" }
+    let .Some(choices) = pick_items(report, base, title)? else { return usage_error("invalid or review-only selection") }
     std.sys.Stdio.write_out("\n")?
     if choices.len() == 0 { return 0 }
     if preview {
@@ -172,6 +103,6 @@ priv fn select_installers(report: Report, base: str, preview: bool) -> u8 needs 
         std.sys.Stdio.write_out("Preview only. ${choices.len()} selected, ${display_size(bytes)} allocated. Nothing moved.\n")?
         return 0
     }
-    if !std.os.macos() || Directory.browse_prepare() != 1 { return refuse("cannot safely confirm selection") }
+    if !std.os.macos() { return refuse("cannot safely confirm selection") }
     trash_selection(report, base, choices)?
 }

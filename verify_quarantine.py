@@ -40,6 +40,28 @@ def interact(home, env, args, prompts, expected=0):
         os.close(master)
 
 
+def verify_project_picker(home):
+    env = dict(HOME=str(home), TERM="xterm", NO_COLOR="1", PATH="/usr/bin:/bin")
+    for project in ("frontend", "other", "protected"):
+        folder = home / "dev" / project
+        folder.mkdir(parents=True)
+        (folder / "Cargo.toml").touch()
+        (folder / "target").mkdir()
+        (folder / "target/data").write_bytes(b"fixture")
+    rules = home / ".config/mole/whitelist"
+    rules.parent.mkdir(parents=True)
+    rules.write_text("~/dev/protected/target/data\n")
+    items = json.loads(subprocess.check_output([BINARY, "purge", "-n", "--json"], env=env))["items"]
+    assert [Path(row["path"]).parent.name for row in items if row["review_only"]] == ["protected"]
+    interact(home, env, ["purge"], [
+        (b"X skip project", b"a"), (b"2 selected", b"/"),
+        (b"Find project/artifact", b"missing-target-42\n"), (b"No match", b"x/"),
+        (b"Find project/artifact", b"frontend\n"), (b"X skip project", b"x"),
+        (b"1 selected", b"\n"), (b"other/target", b"no\n"),
+    ])
+    assert len(list(home.glob("dev/*/target/data"))) == 3 and not (home / ".sweep-quarantine").exists()
+
+
 def verify_analyzer_trash(home):
     downloads = home / "Downloads"
     downloads.mkdir(mode=0o700)
@@ -527,6 +549,8 @@ if __name__ == "__main__":
         verify_permanent_purge(Path(tmp).resolve())
     with tempfile.TemporaryDirectory() as tmp:
         verify_analyzer_trash(Path(tmp).resolve())
+    with tempfile.TemporaryDirectory() as tmp:
+        verify_project_picker(Path(tmp).resolve())
     with tempfile.TemporaryDirectory() as tmp:
         verify_installer_index(Path(tmp).resolve())
     with tempfile.TemporaryDirectory() as tmp:

@@ -23,7 +23,14 @@ priv fn select_cleanup(report: Report, base: str, yes: bool, permanent: bool, pr
         std.sys.Stdio.write_out("Only verified developer cache directories can be quarantined. Other entries are informational.\n")?
     }
     let choices = Set.new<u64>()
-    if !yes {
+    if !yes && Directory.menu_screen() != 0 {
+        let title = if report.mode == "purge" { "Select project artifacts" } else { "Select caches" }
+        let .Some(picked) = pick_items(report, base, title)? else { return usage_error("invalid selection or terminal too small") }
+        std.sys.Stdio.write_out("\n")?
+        show_orphan_review(report.review_only)?
+        if picked.len() == 0 { return 0 }
+        choices = move picked
+    } else if !yes {
         let response = answer("\nQuarantine by number (comma-separated), or Enter to leave everything in place > ")?
         if response.is_empty() || response == "q" { return 0 }
         for value in response.split(",") {
@@ -72,6 +79,7 @@ priv fn select_cleanup(report: Report, base: str, yes: bool, permanent: bool, pr
             continue
         }
         if !yes {
+            if Directory.browse_prepare() != 1 { return refuse("cannot safely confirm selection") }
             if answer("Move ${terminal_path(item.path)} to private quarantine? Type yes > ")? != "yes" { return code }
         }
         let .Some(rules) = configured_paths(base, true) else { return refuse("cannot verify protection rules") }
@@ -156,7 +164,7 @@ priv fn trash_selection(report: Report, base: str, choices: Set<u64>) -> u8 need
         for k in 0..6 {
             if identity[k] != plan.stamp[k] { return refuse("file changed since scan. Nothing moved") }
         }
-        if analyzer && Directory.browse_prepare() != 1 { return refuse("confirmation unavailable") }
+        if Directory.browse_prepare() != 1 { return refuse("confirmation unavailable") }
         let reply = answer("\nMove ${terminal_path(item.path)} to Trash? Type yes to confirm, no to skip, or Enter to cancel all > ")?
         if reply == "no" { continue }
         if reply != "yes" { return code }
