@@ -87,22 +87,36 @@ priv fn completion(shell: str, install: bool, preview: bool) -> u8 needs { std.s
     if install {
         let .Some(base) = home_path() else { return refuse("invalid HOME") }
         let target = if shell == "fish" { ".config/fish/conf.d/sweep.fish" } else { ".${shell}rc" }
-        if preview {
-            std.sys.Stdio.write_out("DRY RUN MODE  Would install completion in ~/${target}\n")?
-            return 0
-        }
-        if Directory.terminal() == 0 { return refuse("Cancelled. Use sweep completion SHELL to print a script") }
-        let reply = folded(answer("Install Sweep completion for sweep, mo and mole in ~/${target}? [y/N] ")?)
-        if reply != "y" && reply != "yes" { return refuse("Cancelled") }
         let home = Directory.open(0, base)
         if home == 0 { return refuse("cannot open HOME") }
         defer Directory.close(home)
-        let code = std.text.join(lines, "\n")
-        let script = "\n# Sweep shell completion\n# Equivalent to mole completion ${shell}\n${code}\n# End Sweep shell completion\n"
         let kind: i32 = if shell == "bash" { 0 } else if shell == "zsh" { 1 } else { 2 }
-        let result = Directory.install_completion(home, kind, script)
+        let result = Directory.install_completion(home, kind, "")
+        if preview {
+            std.sys.Stdio.write_out("DRY RUN MODE  ")?
+            if result == 0 {
+                std.sys.Stdio.write_out("Would skip unsafe configuration. Use sweep completion ${shell} for manual setup.\n")?
+                return 0
+            }
+        }
+        if result == 1 {
+            if preview {
+                std.sys.Stdio.write_out("Would install completion in ~/${target}\n")?
+                return 0
+            }
+            if Directory.terminal() == 0 { return refuse("Cancelled. Use sweep completion SHELL to print a script") }
+            let reply = folded(answer("Install Sweep completion for sweep, mo and mole in ~/${target}? [y/N] ")?)
+            if reply != "y" && reply != "yes" { return refuse("Cancelled") }
+            let code = std.text.join(lines, "\n")
+            let script = "\n# Sweep shell completion\n${code}\n# End Sweep shell completion\n"
+            result = Directory.install_completion(home, kind, script)
+        }
         if result == 0 { return refuse("cannot safely install. Use sweep completion SHELL for manual setup") }
         if result == 2 { std.sys.Stdio.write_out("Already configured\n")?; return 0 }
+        if result == 3 {
+            std.sys.Stdio.write_out("Existing Mole completion detected. No files changed. Use sweep completion ${shell} for manual setup.\n")?
+            return 0
+        }
         std.sys.Stdio.write_out("Installed completion in ~/${target}\n")?
         return 0
     }

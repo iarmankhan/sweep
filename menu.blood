@@ -9,9 +9,10 @@ priv fn menu() -> str needs { Directory, std.sys.Stdio } fails { std.sys.IoError
         Choice { title: "Clean     ", hint: "Review caches and logs", command: "clean" },
         Choice { title: "Uninstall ", hint: "Review apps and associated data", command: "uninstall" },
         Choice { title: "Optimize  ", hint: "Review system maintenance", command: "optimize" },
-        Choice { title: "Analyze   ", hint: "Explore this directory", command: "analyze" },
+        Choice { title: "Analyze   ", hint: "Explore local storage", command: "analyze" },
         Choice { title: "Status    ", hint: "Check system health", command: "status" },
     ]
+    Directory.menu_state(1)
     let selected: u64 = 0
     let redraw = ""
     loop {

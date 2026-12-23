@@ -22,7 +22,7 @@ After building from source, run these commands from the checkout. The parenthese
 
 | Invocation | What Sweep does | Differences to check |
 | --- | --- | --- |
-| `mo` | Opens a red interactive menu with arrows, Enter, number shortcuts and Vim keys. Prints help on pipes. | The five main actions match Mole’s order. T opens Touch ID, M shows commands and V prints the version. Each action exits after it finishes. |
+| `mo` | Opens a red interactive menu with arrows, Enter, number shortcuts and Vim keys. Prints help on pipes. | The five main actions match Mole’s order. T opens Touch ID, M shows commands and V prints the version. Interactive terminals receive OSC 7501 state changes. Each action exits after it finishes. |
 | `mo clean -n` | Lists user caches, browser data caches and developer caches. An interactive run without `-n` can quarantine multiple eligible directories by comma-separated number. Each move requires confirmation. | On main, saved state at least 30 days old with no known owner appears separately under `review_only`. It can contain unsaved work. No full system cleanup, Trash emptying or automatic deletion. |
 | `mo clean --external PATH` | On main, previews temporary files on a mounted local volume directly under /Volumes. Mole format 2 settings control Finder metadata. | Read-only. Cannot distinguish a locally mounted internal disk from an external disk. |
 | `mo purge -n` | Searches standard project and agent worktree locations, or custom paths. Supports `--debug`, `--include-empty` and `--json`. | Project markers are required. Some artifact rules and automatic project discovery differ. An explicit root uses Sweep's original scan behavior including empty candidates. |
@@ -36,7 +36,7 @@ After building from source, run these commands from the checkout. The parenthese
 | `mo optimize -n`, `mo optimise -n` | Reviews cache resets, Finder settings, legacy preferences, overdue maintenance, Spotlight and LaunchAgents. Set MOLE_ENABLE_DISK_VERIFY=1 for disk verification. Each action needs confirmation. | Limited catalog. Reads whitelist_optimize and whitelist_checks. DNS refresh requires existing privileges and no active point-to-point interfaces. |
 | `mo touchid status` | Looks for a pam_tid rule. Enable and disable accept `-n` for preview. | Interactive administrator execution can enable or disable the standard local rule. Custom and legacy policies require manual review. No hardware enrollment check. Verification uses isolated policies only. |
 | `mo history --json --limit 10` | Reads current and rotated Mole session and deletion logs. | Skips unsafe files and logs over 16 MiB. Falls back to a receipt array when no logs are available. Use `--receipts` for the array explicitly. |
-| `mo completion bash` | Prints completion definitions for bash, zsh or fish. | Omit the shell to request installation after confirmation. Use `completion -n` to preview. Linked startup files and shared settings are refused. |
+| `mo completion bash` | Prints completion definitions for bash, zsh or fish. | Omit the shell to request installation after confirmation. Use `completion -n` to preview. Existing Mole hooks are detected and left unchanged. Linked startup files and shared settings are refused. |
 | `mo update -n`, `mo remove -n` | Previews Homebrew management. Omit -n to confirm an upgrade or uninstall from a verified Sweep keg. | Standalone archives and nightly builds are unmanaged. |
 
 ## Permanent uninstall
@@ -57,7 +57,7 @@ Use `sweep history --receipts` and then `sweep restore RECEIPT --apply` to resto
 
 ## Evidence
 
-[The upstream test runner](../scripts/verify-mole.sh) extracts unchanged CLI tests from the pinned Git commit, replaces the launcher with Sweep and gives its analyzer and status entry points the command names they need. The selected 29 of 80 CLI cases cover dispatch, diagnostics, JSONL analysis, Touch ID status and dry-run behavior, and live metrics. Another 28 of 47 history cases check imported logs, rotation, rendering and option handling. Two cleanup tests check dry-run behavior and retired options. Shell generation and parsing add 21 cases plus an interactive Zsh test when /bin/zsh is available. These 81 cases cover only part of the upstream suite. The separate reference workflow tests Mole itself.
+[The upstream test runner](../scripts/verify-mole.sh) extracts unchanged CLI tests from the pinned Git commit, replaces the launcher with Sweep and gives its analyzer and status entry points the command names they need. The selected 29 of 80 CLI cases cover dispatch, diagnostics, JSONL analysis, Touch ID status and dry-run behavior, and live metrics. Another 28 of 47 history cases check imported logs, rotation, rendering and option handling. Two cleanup tests check dry-run behavior and retired options. Three purge help checks and 22 shell completion checks run alongside these cases plus an interactive Zsh test when /bin/zsh is available. These 85 cases cover only part of the upstream suite. The separate reference workflow tests Mole itself.
 
 [Raw Linux x86-64 measurements](../benchmarks/cli-linux.csv) include CLI startup and output collection. Every sample checks candidate paths on generated fixtures. Medians in milliseconds for 11 measured rounds after warmup are shown below.
 

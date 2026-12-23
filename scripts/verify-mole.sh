@@ -7,7 +7,7 @@ revision=e1180cc9e61de3461f4179e51d8da640848784bc
 test "$(git -C "$reference" rev-parse HEAD)" = "$revision"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-git -C "$reference" archive "$revision" tests/cli.bats tests/clean_core.bats tests/completion.bats tests/zsh_completion_pty.py tests/history.bats tests/helpers | tar -xf - -C "$work"
+git -C "$reference" archive "$revision" tests/cli.bats tests/purge.bats tests/clean_core.bats tests/completion.bats tests/zsh_completion_pty.py tests/history.bats tests/helpers | tar -xf - -C "$work"
 mkdir "$work/bin"
 cp ./sweep "$work/mole"
 ln -s mole "$work/mo"
@@ -29,13 +29,18 @@ bats --formatter tap --filter "$history_filter" "$work/tests/history.bats"
 
 bats --formatter tap --filter '^(MOLE_DRY_RUN enables the complete clean preview|mo clean rejects removed cleanup selection flags)' "$work/tests/clean_core.bats"
 
-shell_filter='^(completion (bash |zsh |fish (generates|includes|completes|confirmation)|accepts its shell operand|confirmation cancels|--dry-run previews|script handles invalid|subcommand supports|auto-install does not mistake)|bash analyze completion)'
+bats --formatter tap --filter '^mo purge(: shows in help text| --help includes| -h shows)' "$work/tests/purge.bats"
+
+shell_filter='^(completion (--help shows usage|bash |zsh |fish (generates|includes|completes|confirmation)|accepts its shell operand|confirmation cancels|--dry-run previews|script handles invalid|subcommand supports|auto-install does not mistake)|bash analyze completion)'
 if [[ -x /bin/zsh ]]; then
     # Hosted Linux runners have shared site functions. Use only the bundled
     # system functions so the unchanged PTY test can run with compaudit on.
     if [[ $(uname -s) == Linux ]]; then
-        FPATH=$(/bin/zsh -f -c 'print -r -- ${(j.:.)${(M)fpath:#/usr/share/zsh/*}}')
+        cp -RL /usr/share/zsh/functions "$work/functions"
+        chmod -R go-w "$work/functions"
+        FPATH=$(find "$work/functions" -type d | paste -sd: -)
         export FPATH
+        /bin/zsh -f -c 'autoload -Uz compaudit; compaudit'
     fi
     shell_filter="$shell_filter|^zsh analyze completion"
 fi

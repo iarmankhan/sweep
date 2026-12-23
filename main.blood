@@ -21,6 +21,7 @@ pub extern service Directory {
     fn debug_log(home: u64, items: u64, bytes: u64, errors: u64, preview: i32) -> i32 = "sweep_debug_log"
     fn cwd_valid() -> i32 = "sweep_cwd_valid"
     fn clock_ms() -> u64 = "sweep_clock_ms"
+    fn menu_state(state: i32) = "sweep_menu_state"
     fn menu_key() -> i32 = "sweep_menu_key"
     fn menu_screen() -> i32 = "sweep_menu_screen"
     fn metrics(mut counters: [u64], mut text: [u8]) -> i32 = "sweep_metrics"

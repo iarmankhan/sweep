@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
-#define _POSIX_C_SOURCE 200809L
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE 1
+#else
+#define _GNU_SOURCE
+#endif
+#include <stdio.h>
 #include <errno.h>
 #include <poll.h>
 #include <signal.h>
@@ -9,6 +14,22 @@
 #include <sys/ioctl.h>
 #include <termios.h>
 #include <unistd.h>
+
+// OSC 7501 is only for interactive terminals. No user text enters the
+// escape sequence, including when invoked through an arbitrary symlink.
+void sweep_menu_state(int32_t state) {
+    if (!isatty(STDERR_FILENO) || !isatty(STDOUT_FILENO) || !isatty(STDIN_FILENO)) return;
+    const char *term = getenv("TERM");
+    if (term && !strcmp(term, "dumb")) return;
+#ifdef __APPLE__
+    const char *name = getprogname();
+#else
+    const char *name = program_invocation_short_name;
+#endif
+    const char *app = name && (!strcmp(name, "mo") || !strcmp(name, "mole")) ? "mole" : "sweep";
+    const char *value = state == 1 ? "idle" : state == 2 ? "working" : "clear";
+    fprintf(stderr, "\033]7501;state=%s:app=%s\033\\", value, app);
+}
 
 // 0 is a dumb terminal, 1/2 compact and 3/4 full (plain/color).
 int32_t sweep_menu_screen(void) {

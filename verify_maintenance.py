@@ -52,15 +52,32 @@ fi
     assert not changes.exists()
     if os.geteuid() == 0:
         return
+    for name, profile, hook in [
+        ("zsh", ".zshrc", 'eval "$(mole completion zsh)"'),
+        ("bash", ".bash_profile", 'if output="$(mo completion bash 2>/dev/null)"; then eval "$output"; fi'),
+        ("bash", ".bashrc", 'source <(mole completion bash)'),
+        ("fish", ".config/fish/config.fish", "mo completion fish | source"),
+        ("fish", ".config/fish/completions/mole.fish", "complete -c mole -a clean"),
+    ]:
+        shell = dict(env, SHELL=f"/bin/{name}")
+        rc = home / profile
+        put(rc, f"  {hook}  ".encode())
+        before = {item: item.lstat().st_mtime_ns for item in home.rglob("*")}
+        for args in [("-n",), ()]:
+            assert b"Existing Mole completion" in subprocess.check_output(
+                [BIN, "completion", *args], env=shell, stdin=subprocess.DEVNULL)
+        assert before == {item: item.lstat().st_mtime_ns for item in home.rglob("*")}
+        rc.unlink()
     if Path("/bin/zsh").exists():
         shell = dict(env, SHELL="/bin/zsh", ZDOTDIR=str(home))
         rc = home / ".zshrc"
-        rc.write_text("export PRESERVED=yes\n")
-        for _ in range(2):
-            verify_quarantine.interact(home, shell, ("completion",), [(b"[y/N]", b"y\n")])
+        rc.write_text('export PRESERVED="mo completion zsh"\n')
+        verify_quarantine.interact(home, shell, ("completion",), [(b"[y/N]", b"y\n")])
+        assert b"Already configured" in subprocess.check_output(
+            [BIN, "completion"], env=shell, stdin=subprocess.DEVNULL)
         assert rc.read_text().count("# Sweep shell completion") == 1
         subprocess.run(["/bin/zsh", "-f", "-c",
-                        'source "$HOME/.zshrc" && [[ $PRESERVED == yes && ${_comps[mo]} == _mole ]]'],
+                        'source "$HOME/.zshrc" && [[ $PRESERVED == "mo completion zsh" && ${_comps[mo]} == _mole ]]'],
                        cwd=home, env=shell, timeout=15, check=True)
     original = verify_quarantine.BINARY
     try:

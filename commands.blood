@@ -76,7 +76,13 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, Direc
     }
     if value_for == "--limit" { return refuse("Missing value for --limit") }
     if !value_for.is_empty() { return usage_error("missing ${value_for} value") }
-    if command.is_empty() { command = menu()? }
+    if command.is_empty() {
+        command = menu()?
+        if command.is_empty() || command == "help" || command == "version" { Directory.menu_state(0) }
+    }
+    if !opts.json && !opts.watch && command != "version" && command != "help" && !command.is_empty() && command != "completion" {
+        Directory.menu_state(2)
+    }
     if command.is_empty() { return 0 }
     if command == "help" { return help("")? }
     if opts.permanent && opts.with_data { return usage_error("permanent removal is bundle-only. Omit --with-data") }
