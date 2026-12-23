@@ -8,7 +8,7 @@ revision=e1180cc9e61de3461f4179e51d8da640848784bc
 test "$(git -C "$reference" rev-parse HEAD)" = "$revision"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-git -C "$reference" archive "$revision" tests/cli.bats tests/installer.bats tests/purge.bats tests/clean_core.bats tests/completion.bats tests/zsh_completion_pty.py tests/history.bats tests/helpers tests/purge_guards.bats tests/purge_config_paths.bats tests/manage_whitelist.bats tests/slim.bats tests/optimize_summary.bats lib | tar -xf - -C "$work"
+git -C "$reference" archive "$revision" tests/cli.bats tests/installer.bats tests/purge.bats tests/clean_core.bats tests/completion.bats tests/zsh_completion_pty.py tests/history.bats tests/helpers tests/purge_guards.bats tests/purge_config_paths.bats tests/purge_editor.bats tests/manage_whitelist.bats tests/slim.bats tests/optimize_summary.bats lib | tar -xf - -C "$work"
 mkdir "$work/bin"
 cp ./sweep "$work/mole"
 ln -s mole "$work/mo"
@@ -17,7 +17,7 @@ for command in status analyze optimize touchid completion installer clean; do
     chmod +x "$work/bin/$command.sh"
 done
 export MOLE_TEST_ANALYZE_BIN="$work/bin/analyze.sh" MOLE_TEST_STATUS_BIN="$work/bin/status.sh"
-unset OPERATIONS_LOG_FILE MOLE_DELETE_LOG
+unset OPERATIONS_LOG_FILE MOLE_DELETE_LOG EDITOR VISUAL
 # Only run contract tests with temporary fixture paths. In particular do not
 # scan the host's /tmp, modify system services or invoke admin commands.
 filter='^(mole invoked through a (cross-directory|Homebrew-style)|mo clean --debug |mo clean without debug |touchid status reflects|touchid enable --dry-run|touchid menu cancels|mo clean --help includes external|mo uninstall --help directs|mo clean --external accepts|mole --help |mole still answers version and help probes|mole --version does not hang|mole refuses a deleted cwd|mole unknown command |every subcommand sends|every command answers |mole (check|doctor) is not |mole optimize --check |optimize accepts -n |mole uninstall --whitelist |mo analyze --json with multiple paths|mo status --(json|watch) )'
@@ -54,7 +54,8 @@ bats --formatter tap --filter '^(MOLE_DRY_RUN enables the complete clean preview
 
 bats --formatter tap --filter '^mo slim is routed and listed in help' "$work/tests/slim.bats"
 bats --formatter tap --filter '^(clean, purge and optimize refuse|whitelist entrypoints refuse)' "$work/tests/manage_whitelist.bats"
-bats --formatter tap --filter '^(purge paths preserves a single custom path|purge refuses unreadable custom paths|purge refuses a config path)' "$work/tests/purge_config_paths.bats"
+bats --formatter tap --filter '^(purge paths preserves a single custom path|purge paths preserves custom paths when|purge refuses unreadable custom paths|purge refuses a config path)' "$work/tests/purge_config_paths.bats"
+bats --formatter tap "$work/tests/purge_editor.bats"
 bats --formatter tap --filter '^mo purge run from inside a project' "$work/tests/purge_guards.bats"
 
 purge_filter='^mo purge(: shows in help text| --help includes| -h shows)'

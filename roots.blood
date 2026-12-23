@@ -46,6 +46,12 @@ priv fn parse_paths(base: str, protected_list: bool, contents: str) -> Option<Ve
     read_paths(base, protected_list, contents, false)
 }
 
+priv fn trim_root(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path[..end].ends_with("/") { end -= 1 }
+    path[..end].clone()
+}
+
 priv fn read_paths(base: str, protected_list: bool, contents: str, preview: bool) -> Option<Vec<str>> {
     let roots: Vec<str> = []
     for line in contents.lines() {
@@ -71,11 +77,7 @@ priv fn read_paths(base: str, protected_list: bool, contents: str, preview: bool
             roots.push(expanded)
             continue
         }
-        if preview {
-            let end = expanded.len()
-            while end > 1 && expanded[..end].ends_with("/") { end -= 1 }
-            if end < expanded.len() { expanded = expanded[..end].clone() }
-        }
+        if preview { expanded = trim_root(expanded) }
         if !physical(expanded) || !expanded.starts_with(join(base, "")) || roots.len() >= 256 { return .None }
         let relative = folded(expanded[base.len() + 1..])
         if relative == "library" || relative.starts_with("library/cloudstorage") ||
@@ -191,6 +193,15 @@ priv fn discover_roots(base: str, defaults: Vec<str>) -> Option<Vec<str>> needs 
     .Some(found)
 }
 
+priv fn default_project_roots(base: str) -> Vec<str> {
+    let paths: Vec<str> = []
+    for name in ["www", "dev", "Projects", "GitHub", "Code", "Workspace", "Repos", "Development",
+                 "Developer", ".codex/worktrees", ".claude/worktrees", ".t3/worktrees"] {
+        paths.push(join(base, name))
+    }
+    paths
+}
+
 priv fn locations(mode: str, base: str, unattended: bool) -> Option<Vec<str>> needs { Directory } {
     inventory_locations(mode, base, unattended, false)
 }
@@ -207,10 +218,7 @@ priv fn inventory_locations(mode: str, base: str, unattended: bool, preview: boo
             let .Some(custom) = configured_paths(base, false) else { return .None }
             if !custom.is_empty() { return .Some(custom) }
         }
-        for name in ["www", "dev", "Projects", "GitHub", "Code", "Workspace", "Repos", "Development",
-                     "Developer", ".codex/worktrees", ".claude/worktrees", ".t3/worktrees"] {
-            paths.push(join(base, name))
-        }
+        paths = default_project_roots(base)
         // Never expand unattended cleanup onto an automatically inferred root.
         if discover { return discover_roots(base, paths) }
     } else if mode == "installer" {

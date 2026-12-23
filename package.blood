@@ -1,10 +1,10 @@
 Package {
     name: "sweep"
-    version: "0.3.0-rc.12"
+    version: "0.3.0-rc.13"
     entry: "sweep.main"
     ffi: Ffi {
-        symbols: ["sweep_installer_*", "sweep_audit_*", "sweep_database", "sweep_login_home", "sweep_editor_idle", "sweep_volume_*", "sweep_spotlight_probe", "sweep_permission_issue", "sweep_agent_xml", "sweep_lint_plist", "sweep_completion_install", "sweep_optimize_log", "sweep_debug_log", "sweep_clean_preview", "sweep_clean_summary", "sweep_pam_*", "sweep_external_*", "sweep_app_*", "sweep_open", "sweep_open_readable", "sweep_close", "sweep_next", "sweep_file", "sweep_space", "sweep_cwd_valid", "sweep_flush_allowed", "sweep_clock_ms", "sweep_terminal", "sweep_inactive", "sweep_directory_identity", "sweep_modified", "sweep_probe", "sweep_paths", "sweep_settings_save", "sweep_q_*", "sweep_slim_*", "sweep_menu_*", "sweep_ipv6", "sweep_proxy", "sweep_interfaces", "sweep_processes", "sweep_platform", "sweep_metrics", "sweep_pause_ms"]
+        symbols: ["sweep_installer_*", "sweep_audit_*", "sweep_database", "sweep_login_home", "sweep_editor_idle", "sweep_volume_*", "sweep_spotlight_probe", "sweep_permission_issue", "sweep_agent_xml", "sweep_lint_plist", "sweep_completion_install", "sweep_optimize_log", "sweep_debug_log", "sweep_clean_preview", "sweep_clean_summary", "sweep_pam_*", "sweep_external_*", "sweep_app_*", "sweep_open", "sweep_open_readable", "sweep_close", "sweep_next", "sweep_file", "sweep_space", "sweep_cwd_valid", "sweep_flush_allowed", "sweep_clock_ms", "sweep_terminal", "sweep_inactive", "sweep_directory_identity", "sweep_modified", "sweep_probe", "sweep_path_editor", "sweep_paths", "sweep_settings_save", "sweep_q_*", "sweep_slim_*", "sweep_menu_*", "sweep_ipv6", "sweep_proxy", "sweep_interfaces", "sweep_processes", "sweep_platform", "sweep_metrics", "sweep_pause_ms"]
         macos: Link { libs: ["sqlite3"], frameworks: ["SystemConfiguration", "DiskArbitration", "IOKit", "CoreFoundation", "CoreServices"] }
-        common: Link { c_sources: ["history_db.c", "audits.c", "database.c", "editor.c", "maintenance.c", "touchid.c", "external.c", "apps.c", "directory.c", "settings.c", "quarantine.c", "menu.c", "status.c", "volumes.c", "slim.c"] }
+        common: Link { c_sources: ["history_db.c", "audits.c", "database.c", "editor.c", "maintenance.c", "touchid.c", "external.c", "apps.c", "directory.c", "settings.c", "path_editor.c", "quarantine.c", "menu.c", "status.c", "volumes.c", "slim.c"] }
     }
 }

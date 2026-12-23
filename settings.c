@@ -68,6 +68,28 @@ static int owned_child(int parent, const char *name) {
     return open_owned_child(parent, name);
 }
 
+// Only first use of an explicitly configured editor creates a Mole file.
+// Exclusive creation leaves a racing settings file untouched.
+int sweep_create_paths_template(uint64_t home) {
+    static const char text[] =
+        "# Mole purge paths. Add one local project directory per line.\n"
+        "# Example: ~/Projects\n"
+        "# An empty list previews default roots. Sweep requires explicit roots for moves.\n";
+    int root = dirfd((DIR *)(uintptr_t)home);
+    struct stat st;
+    if (fstat(root, &st) || st.st_uid != geteuid() || (st.st_mode & 0022)) return 0;
+    int config = owned_child(root, ".config");
+    if (config < 0) return 0;
+    int folder = owned_child(config, "mole");
+    close(config);
+    if (folder < 0) return 0;
+    int fd = openat(folder, "purge_paths", O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
+    close(folder);
+    if (fd < 0) return 0;
+    int ok = write(fd, text, sizeof text - 1) == (ssize_t)(sizeof text - 1) && !fsync(fd);
+    return !close(fd) && ok;
+}
+
 int32_t sweep_settings_save(uint64_t home, int32_t key, const uint8_t *old, size_t len,
                              const uint8_t *data, size_t size) {
     uint8_t previous[65536];

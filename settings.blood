@@ -108,3 +108,68 @@ priv fn edit_settings(base: str, key: i32) -> u8 needs { Directory, std.sys.Stdi
     std.sys.Stdio.write_out("Saved ~/.config/sweep/${filename}\n")?
     0
 }
+
+// A path shown by the compatibility editor is never a scan authorization.
+// Display outside-HOME entries literally so the user can correct them.
+priv fn alias_paths(base: str, preview: bool) -> Option<u8> needs { Directory, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(local) = setting(base, "sweep", 0) else { return .None }
+    let overlay = !local.text.is_empty()
+    let source: Option<Setting> = if overlay { .Some(local) } else { setting(base, "mole", 0) }
+    let .Some(config) = source else { return .None }
+    let roots: Vec<str> = []
+    for line in config.text.lines() {
+        let name = line.trim()
+        if name.is_empty() || name.starts_with("#") { continue }
+        let path = if name.starts_with("~/") { join(base, name[2..]) } else { name.clone() }
+        let normalized = trim_root(path)
+        if !roots.contains(normalized) { roots.push(normalized) }
+    }
+    let custom = !roots.is_empty()
+    if custom {
+        std.sys.Stdio.write_out("Using custom config with ${roots.len()} paths\n")?
+    } else {
+        let .Some(defaults) = inventory_locations("purge", base, false, true) else { return .None }
+        roots = move defaults
+    }
+    for path in roots {
+        let label = if path.starts_with(join(base, "")) { "~${path[base.len()..]}" } else { path.clone() }
+        std.sys.Stdio.write_out("  - ${log_text(label, 0)}\n")?
+    }
+    if custom {
+        for path in default_project_roots(base) {
+            let covered = for root in roots {
+                if path == root || path.starts_with(join(root, "")) { break true }
+            } else { false }
+            if covered { continue }
+            let dir = Directory.open(0, path)
+            if dir == 0 { continue }
+            Directory.close(dir)
+            std.sys.Stdio.write_out("  - ~${path[base.len()..]}, not in your config\n")?
+        }
+    }
+    if preview { return .Some(0) }
+    let editor = std.sys.Env.var("EDITOR") ?? ""
+    if editor.trim().is_empty() { editor = std.sys.Env.var("VISUAL") ?? "" }
+    if editor.trim().is_empty() {
+        if Directory.terminal() == 1 { return .Some(edit_settings(base, 0)?) }
+        return .Some(0)
+    }
+    let home = Directory.open(0, base)
+    if home == 0 { return .None }
+    defer Directory.close(home)
+    let code = Directory.path_editor(home, if !config.present { 2 } else if overlay { 1 } else { 0 }, base, editor)
+    if code < 0 || code > 255 { return .Some(refuse("cannot safely launch the editor")) }
+    if code != 0 { return .Some(code.to_u8()) }
+    let .Some(after) = setting(base, if overlay { "sweep" } else { "mole" }, 0) else { return .None }
+    if !after.present { return .Some(refuse("purge paths removed by editor")) }
+    if read_paths(base, false, after.text, true).is_none() {
+        if after.text != config.text { return .Some(refuse("edited paths cannot be used. Choose non-overlapping local folders under HOME")) }
+        std.sys.Stdio.eprintln("sweep: existing paths need correction before scanning")
+        return .Some(0)
+    }
+    if parse_paths(base, false, after.text).is_none() {
+        std.sys.Stdio.eprintln("sweep: review is available. To enable moves, specify roots without trailing slashes")
+    }
+    std.sys.Stdio.write_out("Configuration updated\n")?
+    .Some(0)
+}

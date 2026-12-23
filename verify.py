@@ -226,6 +226,23 @@ def purge_discovery(home):
     config.write_text("~/Client Work//\n~/Client Work\n")
     paths = subprocess.check_output([BIN, "purge", "--paths", "--json"], env=env)
     assert json.loads(paths) == [str(home / "Client Work")]
+    # Text editing through an alias can launch the user's editor. Neither
+    # previews nor machine-readable path queries may start that process.
+    alias = BIN.parent / ".blood/compat/mo"
+    for flags in (["-n"], ["--json"]):
+        subprocess.check_output([alias, "purge", "--paths", *flags], env=dict(env, EDITOR="/usr/bin/false"))
+    draft_home = home / "editor-test"
+    draft_home.mkdir(mode=0o700)
+    draft = draft_home / ".config/mole/purge_paths"
+    editor = draft_home / "fake editor"
+    put(editor, b'#!/bin/sh\ntest -f "$1" || exit 12\nprintf "relative/root\\n" > "$1"\n')
+    editor.chmod(0o700)
+    isolated = dict(HOME=str(draft_home), PATH="/usr/bin:/bin", EDITOR=str(editor))
+    subprocess.check_output([alias, "purge", "--paths", "-n"], env=isolated)
+    assert not draft.exists()
+    invalid = subprocess.run([alias, "purge", "--paths"], env=isolated, capture_output=True)
+    assert invalid.returncode and b"edited paths cannot be used" in invalid.stderr, invalid
+    assert draft.read_text() == "relative/root\n" and draft.stat().st_mode & 0o777 == 0o600
     config.write_text("~/dev/../Solo/\n")
     bad = subprocess.run([BIN, "purge", "-n", "--json"], env=env, capture_output=True)
     assert bad.returncode != 0 and not bad.stdout
