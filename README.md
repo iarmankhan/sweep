@@ -6,6 +6,13 @@ Find build artifacts, explore large directories, and move individual caches asid
 
 ## Install
 
+On Apple silicon with macOS 15+, or Linux x86-64/ARM64, use Homebrew.
+
+```sh
+brew install iarmankhan/tap/sweep
+sweep scan "$PWD"
+```
+
 Download a matching archive from [Releases](https://github.com/iarmankhan/sweep/releases) and verify its SHA-256 before extracting. Linux builds target Ubuntu 24.04 or compatible glibc. Apple silicon requires macOS 15+. Only platforms with a verified release artifact are listed in the release assets.
 
 To build from source, install [Blood](https://blood-lang.org/) 0.0.19 and a C compiler, then run `scripts/build-release.sh`. Install `git` and `lsof` for the cleanup checks. Do not run Sweep with sudo.
@@ -103,13 +110,13 @@ The [reference workflow](.github/workflows/reference.yml) runs the five upstream
 | 60 | 10 | 2.206 | 2.129 | 474.651 |
 | 3 | 2,000 | 8.429 | 7.996 | 117.703 |
 
-Earlier scanner build (0.1.0) [macOS 15 raw samples](benchmarks/macos.csv) from [the same checks on GitHub Actions](https://github.com/iarmankhan/sweep/actions/runs/51299803361), also in milliseconds.
+[macOS 15 raw samples](benchmarks/macos.csv) from [the same checks on GitHub Actions](https://github.com/iarmankhan/sweep/actions/runs/51302990324), also in milliseconds.
 
 | Projects | Files per artifact | Sweep scan | Sweep analyze | Mole discovery via find |
 | ---: | ---: | ---: | ---: | ---: |
-| 3 | 10 | 4.262 | 3.876 | 582.795 |
-| 60 | 10 | 8.465 | 7.888 | 5115.510 |
-| 3 | 2,000 | 13.559 | 13.657 | 480.168 |
+| 3 | 10 | 3.119 | 3.105 | 460.888 |
+| 60 | 10 | 6.297 | 5.752 | 4016.037 |
+| 3 | 2,000 | 11.958 | 11.308 | 431.621 |
 
 Mole timings include starting Bash, sourcing the module and running `scan_purge_targets` with `MO_USE_FIND=1`. Sweep includes startup and JSON output. These fixtures exercise shared discovery rules only. Mole supports many more rules. The measurements do not establish general performance on real developer trees, full purge parity or any comparison to Mole’s interactive analyzer.
 
