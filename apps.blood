@@ -1,0 +1,334 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+@derive(std.Json)
+priv struct AppListing { name: str, path: str, uninstall_name: str, size: str, source: str, bundle_id: str }
+
+priv struct AppInfo { name: str = "", id: str = "" }
+
+priv fn app_field(mut info: AppInfo, key: str, value: str) {
+    if value.is_empty() || value.len() > 255 || value.contains("/") || value == "." || value == ".." { return }
+    for ch in value.chars() { if ch < 32 || ch == 127 { return } }
+    if key == "CFBundleIdentifier" {
+        if !value.contains(".") || value.starts_with(".") || value.ends_with(".") || value.contains("..") { return }
+        for ch in value.chars() {
+            if !(ch >= 'A' && ch <= 'Z') && !(ch >= 'a' && ch <= 'z') &&
+                !(ch >= '0' && ch <= '9') && ch != '-' && ch != '.' && ch != '_' { return }
+        }
+        info.id = value.clone()
+    } else if key == "CFBundleDisplayName" || (key == "CFBundleName" && info.name.is_empty()) {
+        info.name = value.clone()
+    }
+}
+
+// Read only direct key/string pairs of the root dictionary. Never resolve
+// external entities or use nested helper identifiers as app identities.
+priv fn xml_app(text: str) -> AppInfo {
+    let info = AppInfo {}
+    let depth: u64 = 0
+    let key = ""
+    for tag in text.split("<") {
+        if tag.starts_with("dict>") || tag.starts_with("array>") { depth += 1; key = "" }
+        else if tag.starts_with("/dict>") || tag.starts_with("/array>") {
+            if depth <= 1 { break }
+            depth -= 1
+        } else if depth == 1 && tag.starts_with("key>") { key = tag[4..].clone() }
+        else if depth == 1 && tag.starts_with("string>") && !key.is_empty() {
+            let value = tag[7..].clone().replace("&lt;", "<").replace("&gt;", ">").replace("&apos;", "'").replace("&quot;", "\"").replace("&amp;", "&")
+            app_field(mut info, key, value)
+            key = ""
+        }
+    }
+    info
+}
+
+// Binary property list offset tables refer only to objects before the table.
+// Invalid references point past the file and cannot trigger recursive reads.
+priv fn plist_uint(data: [u8], pos: u64, width: u64) -> u64 {
+    if width == 0 || width > 8 || pos > data.len() || width > data.len() - pos { return data.len() }
+    let value: u64 = 0
+    for i in 0..width { value = (value << 8) | data[pos + i].to_u64() }
+    value
+}
+
+@derive(Copy)
+priv struct PlistTable { end: u64, count: u64, width: u64, refs: u64 }
+
+priv fn plist_object(data: [u8], table: PlistTable, index: u64) -> u64 {
+    if index >= table.count { return table.end }
+    let start = plist_uint(data, table.end + index * table.width, table.width)
+    if start < 8 || start >= table.end { table.end } else { start }
+}
+
+@derive(Copy)
+priv struct Span { start: u64, count: u64 }
+
+priv fn plist_span(data: [u8], at: u64, end: u64) -> Span {
+    let count = (data[at] & 15).to_u64()
+    if count < 15 { return Span { start: at + 1, count: count } }
+    if at + 1 >= end || data[at + 1] < 16 || data[at + 1] > 19 { return Span { start: end, count: 0 } }
+    let width = 1u64 << (data[at + 1] - 16).to_u64()
+    if at + 2 + width > end { return Span { start: end, count: 0 } }
+    Span { start: at + 2 + width, count: plist_uint(data, at + 2, width) }
+}
+
+priv fn plist_string(data: [u8], table: PlistTable, slot: u64) -> str {
+    let at = plist_object(data, table, plist_uint(data, slot, table.refs))
+    if at >= table.end { return "" }
+    let kind = data[at] >> 4
+    if kind != 5 && kind != 6 { return "" }
+    let part = plist_span(data, at, table.end)
+    if part.count > 255 || part.start + part.count > table.end { return "" }
+    if kind == 5 {
+        let buf = std.bytes.Bytes.new()
+        for i in 0..part.count { buf.push_byte(data[part.start + i]) }
+        return try { buf.to_str()? } catch { std.Malformed { .. } => "<invalid>", }
+    }
+    if part.start + 2 * part.count > table.end { return "" }
+    // JSON's Unicode escape decoder handles UTF-16 surrogate pairs.
+    let encoded = "\""
+    let hex = "0123456789abcdef"
+    for i in 0..part.count {
+        encoded.push("\\u")
+        for j in 0..2 {
+            let byte = data[part.start + 2*i + j].to_u64()
+            let hi = byte >> 4
+            let lo = byte & 15
+            encoded.push(hex[hi..hi + 1])
+            encoded.push(hex[lo..lo + 1])
+        }
+    }
+    encoded.push("\"")
+    try { std.json.decode<str>(encoded)? } catch { std.json.Bad { .. } => "<invalid>", }
+}
+
+priv fn binary_app(data: [u8]) -> AppInfo {
+    let info = AppInfo {}
+    let end = data.len() - 32
+    let table = PlistTable { end: plist_uint(data, end + 24, 8), width: data[end + 6].to_u64(),
+        refs: data[end + 7].to_u64(), count: plist_uint(data, end + 8, 8) }
+    if table.width == 0 || table.width > 8 || table.refs == 0 || table.refs > 8 ||
+        table.end < 8 || table.end > end || table.count > (end - table.end) / table.width { return info }
+    let root = plist_object(data, table, plist_uint(data, end + 16, 8))
+    if root >= table.end || data[root] >> 4 != 13 { return info }
+    let dict = plist_span(data, root, table.end)
+    if dict.count > 4096 || dict.start + 2 * dict.count * table.refs > table.end { return info }
+    for i in 0..dict.count {
+        let slot = dict.start + i * table.refs
+        let key = plist_string(data, table, slot)
+        if key == "CFBundleIdentifier" || key == "CFBundleDisplayName" || key == "CFBundleName" {
+            app_field(mut info, key, plist_string(data, table, slot + dict.count * table.refs))
+        }
+    }
+    info
+}
+
+priv fn app_info(path: str, mut buf: std.bytes.Bytes) -> AppInfo needs { Directory } {
+    let dir = Directory.open(0, join(path, "Contents"))
+    if dir == 0 { return AppInfo {} }
+    defer Directory.close(dir)
+    let n = Directory.app_info(dir, mut buf.slice_mut(0, 262144))
+    if n <= 0 { return AppInfo {} }
+    if n >= 40 && std.bytes.load_u64_be(buf, 0) == 0x62706c6973743030 {
+        return binary_app(buf.view_range(0, n.to_u64()))
+    }
+    let text = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+        std.Malformed { .. } => { return AppInfo {} },
+    }
+    xml_app(text)
+}
+
+// Resolve only unambiguous absolute symlink receipts. A matching filename
+// in another version's directory is insufficient evidence of cask ownership.
+priv fn remember_link(mut links: Map<str, str>, target: str, token: str) {
+    let old = links.lookup(target) ?? token.clone()
+    links.insert(target.clone(), if token == old { token.clone() } else { "" })
+}
+
+priv fn cask_links(dir: u64, depth: u64, token: str, mut links: Map<str, str>) needs { Directory } {
+    let buf = std.bytes.Bytes.zeroed(4096)
+    let meta: Vec<u64> = [0,0]
+    loop {
+        let n = Directory.next(dir, mut buf.slice_mut(0, 4096), mut meta.items.slice_mut(0, 2))
+        if n == 0 || n == -2 { break }
+        if n < 0 { continue }
+        let name = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+            std.Malformed { .. } => { continue },
+        }
+        if name.starts_with(".") { continue }
+        if depth < 2 && meta[0] == 2 {
+            let child = Directory.open(dir, name)
+            if child == 0 { continue }
+            defer Directory.close(child)
+            if depth == 0 { cask_links(child, 1, name, mut links) }
+            else { cask_links(child, 2, token, mut links) }
+        } else if depth == 2 && meta[0] == 0 && suffix_matches(name, ".app") {
+            let len = Directory.app_link(dir, name, mut buf.slice_mut(0, 4096))
+            if len <= 0 { continue }
+            let target = try { std.text.from_utf8_slice(buf.view_range(0, len.to_u64()))? } catch {
+                std.Malformed { .. } => { continue },
+            }
+            if !target.starts_with("/") || basename(target) != name { continue }
+            remember_link(mut links, target, token)
+        }
+    }
+}
+
+priv fn app_filename(path: str) -> str {
+    let file = basename(path)
+    if suffix_matches(file, ".app") { file[..file.len() - 4].clone() } else { file }
+}
+
+priv fn app_inventory(report: Report) -> Vec<AppListing> needs { Directory, std.sys.Env } {
+    let links = Map.new<str, str>()
+    let prefix = try { std.os.env("HOMEBREW_PREFIX")? } catch { std.NotFound { .. } => "/opt/homebrew", }
+    if physical(prefix) {
+        let room = Directory.open(0, join(prefix, "Caskroom"))
+        if room != 0 { cask_links(room, 0, "", mut links); Directory.close(room) }
+    }
+    let apps: Vec<AppListing> = []
+    let buf = std.bytes.Bytes.zeroed(262144)
+    for item in report.items {
+        let info = app_info(item.path, mut buf)
+        let file = app_filename(item.path)
+        let name = if info.name.is_empty() || info.name == "<invalid>" { file.clone() } else { info.name.clone() }
+        let cask = links.lookup(item.path) ?? ""
+        apps.push(AppListing { name: name.clone(), path: item.path.clone(),
+            uninstall_name: if cask.is_empty() { name.clone() } else { cask.clone() },
+            source: if cask.is_empty() { "App" } else { "Homebrew" }, bundle_id: info.id.clone(),
+            size: if item.bytes == 0 { "N/A" } else { display_size(item.bytes) } })
+    }
+    apps
+}
+
+priv fn app_matches(apps: Vec<AppListing>, query: str, partial: bool) -> Vec<u64> {
+    let exact: Vec<u64> = []
+    let fuzzy: Vec<u64> = []
+    let term = folded(query)
+    for i in 0..apps.len() {
+        let app = apps[i]
+        if query.contains("/") {
+            if query == app.path { exact.push(i) }
+            continue
+        }
+        let name = folded(app.name)
+        let file = folded(app_filename(app.path))
+        if term == name || term == file || term == folded(app.uninstall_name) || term == folded(basename(app.path)) {
+            exact.push(i)
+        } else if partial && (name.contains(term) || file.contains(term)) { fuzzy.push(i) }
+    }
+    if exact.is_empty() { fuzzy } else if exact.len() == 1 { exact } else { [] }
+}
+
+priv fn app_selection(apps: Vec<AppListing>, words: Vec<str>) -> Vec<u64> needs { std.sys.Stdio } {
+    let all: Vec<u64> = []
+    if words.is_empty() {
+        for i in 0..apps.len() { all.push(i) }
+        return all
+    }
+    if words.len() > 1 {
+        let separate = for term in words { if app_matches(apps, term, false).is_empty() { break false } } else { true }
+        if !separate {
+            let joined = std.text.join(words, " ")
+            let matches = app_matches(apps, joined, true)
+            if !matches.is_empty() || joined.contains("/") { return matches }
+        }
+    }
+    for word in words {
+        let matches = app_matches(apps, word, true)
+        if matches.is_empty() { std.sys.Stdio.eprintln("sweep: missing or ambiguous application ${terminal_path(word)}. Try its exact path") }
+        for index in matches { if !all.contains(index) { all.push(index) } }
+    }
+    all
+}
+
+priv fn app_keys(app: AppListing) -> Vec<str> {
+    let keys: Vec<str> = []
+    if !app.bundle_id.is_empty() { keys.push(app.bundle_id.clone()) }
+    for value in [app.name.clone(), app_filename(app.path)] {
+        if value.len() < 2 || value.starts_with(".") || value.contains("/") { continue }
+        for variant in [value.clone(), folded(value), value.replace(" ", ""), folded(value).replace(" ", "-")] {
+            if !variant.is_empty() && !keys.contains(variant) { keys.push(variant.clone()) }
+        }
+    }
+    keys
+}
+
+@derive(std.Json)
+priv struct AppPreview { app: AppListing, disposable: Vec<str>, personal: Vec<str> }
+
+// Match complete leaves only, never shell globs or arbitrary identifier prefixes.
+// Look up metadata without opening, sizing or descending into any personal data.
+priv fn related_paths(base: str, app: AppListing, owners: Map<str, str>, with_data: bool) -> AppPreview needs { Directory } {
+    let result = AppPreview { app: app.clone(), disposable: [], personal: [] }
+    let keys = app_keys(app)
+    let seen = Set.new<str>()
+    let folders: Vec<str> = ["Library/Caches", "Library/Logs"]
+    if with_data {
+        for folder in ["Library/Application Support", "Library/Preferences", "Library/Containers",
+             "Library/Saved Application State", "Library/Application Scripts", "Library/WebKit",
+             "Library/HTTPStorages", "Library/Cookies", "Library/SyncedPreferences",
+             "Library/LaunchAgents", ".config", ".cache", ".local/share"] {
+            folders.push(folder.clone())
+        }
+    }
+    for folder in folders {
+        let path = join(base, folder)
+        let dir = Directory.open(0, path)
+        if dir == 0 { continue }
+        defer Directory.close(dir)
+        for key in keys {
+            if (owners.lookup(folded(key)) ?? "") != app.path { continue }
+            let name = match folder {
+                "Library/Preferences" | "Library/SyncedPreferences" | "Library/LaunchAgents" => "${key}.plist",
+                "Library/Saved Application State" => "${key}.savedState",
+                "Library/Cookies" => "${key}.binarycookies",
+                _ => key.clone(),
+            }
+            let meta: Vec<u64> = [0,0,0]
+            if Directory.app_entry(dir, name, mut meta.items.slice_mut(0, 3)) == 0 { continue }
+            if !seen.insert("${meta[0]}:${meta[1]}") { continue }
+            let personal_cache = folder == "Library/Caches" && match folded(key) {
+                "com.spotify.client" | "com.raycast.macos" | "mullvadbrowser" | "buzz" => true,
+                _ => false,
+            }
+            if folder == "Library/Logs" || (folder == "Library/Caches" && !personal_cache) {
+                result.disposable.push(join(path, name))
+            } else if with_data { result.personal.push(join(path, name)) }
+        }
+    }
+    result
+}
+
+priv fn app_preview(report: Report, apps: Vec<AppListing>, chosen: Vec<u64>, list: bool, json: bool, with_data: bool) -> u8 needs { Directory, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(base) = home_path() else { return usage_error("invalid HOME") }
+    if list {
+        let rows: Vec<AppListing> = []
+        for i in chosen { rows.push(apps[i].clone()) }
+        if json || Directory.terminal() == 0 { std.sys.Stdio.write_out("${std.json.encode(rows)}\n")? }
+        else {
+            for app in rows {
+                std.sys.Stdio.write_out("${terminal_path(app.name)}  ${app.size}  ${app.source}  ${terminal_path(app.path)}\n")?
+            }
+        }
+    } else {
+        // If a second installed app uses a name or ID, skip that key even if
+        // only one app was selected. Shared data is never uniquely attributable.
+        let owners = Map.new<str, str>()
+        for app in apps {
+            for key in app_keys(app) { remember_link(mut owners, folded(key), app.path) }
+        }
+        let rows: Vec<AppPreview> = []
+        for i in chosen { rows.push(related_paths(base, apps[i], owners, with_data)) }
+        if json { std.sys.Stdio.write_out("${std.json.encode(rows)}\n")? }
+        else {
+            std.sys.Stdio.write_out("Preview only. No app or related data will be moved.\n")?
+            for row in rows {
+                std.sys.Stdio.write_out("\n${terminal_path(row.app.name)}  ${row.app.size}  ${terminal_path(row.app.path)}\n")?
+                for path in row.disposable { std.sys.Stdio.write_out("  Cache or log  ${terminal_path(path)}\n")? }
+                for path in row.personal { std.sys.Stdio.write_out("  Personal data  ${terminal_path(path)}\n")? }
+            }
+        }
+    }
+    if report.errors == 0 { 0 } else { 1 }
+}

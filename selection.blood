@@ -4,7 +4,10 @@ namespace sweep
 priv fn excluded(path: str, protected_paths: Vec<str>) -> bool {
     let candidate = folded(join(path, ""))
     for entry in protected_paths {
-        let other = folded(join(entry, ""))
+        // A terminal glob matches a prefix. For dir/* this also shields
+        // dir itself, since moving it would take every protected child.
+        let other = if entry.ends_with("*") { folded(entry[..entry.len()-1]) }
+            else { folded(join(entry, "")) }
         if other.starts_with(candidate) || candidate.starts_with(other) { return true }
     }
     false
@@ -13,6 +16,9 @@ priv fn excluded(path: str, protected_paths: Vec<str>) -> bool {
 priv fn select_cleanup(report: Report, base: str, yes: bool, protected_paths: Vec<str>) -> u8 needs { Directory, Quarantine, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     if report.errors > 0 { return refuse("incomplete scan. No items moved") }
     if report.items.is_empty() { return 0 }
+    if report.mode == "clean" {
+        std.sys.Stdio.write_out("Only verified developer cache directories can be quarantined. Other entries are informational.\n")?
+    }
     let choice: u64 = 0
     if !yes {
         let response = answer("\nQuarantine one item by number, or Enter to leave everything in place > ")?
@@ -26,7 +32,7 @@ priv fn select_cleanup(report: Report, base: str, yes: bool, protected_paths: Ve
         index += 1
         if !yes && index != choice { continue }
         if !item.path.starts_with(join(base, "")) || excluded(item.path, protected_paths) ||
-            artifact(base, item.path).is_none() {
+            (report.mode == "clean" && !cache_path(base, item.path)) || artifact(base, item.path).is_none() {
             std.sys.Stdio.eprintln("sweep: protected or unsupported ${terminal_path(item.path)}")
             code = 1
             continue
@@ -53,23 +59,6 @@ priv fn select_cleanup(report: Report, base: str, yes: bool, protected_paths: Ve
     code
 }
 
-@derive(std.Json)
-priv struct AppListing { name: str, path: str, uninstall_name: str, size: str, source: str, bundle_id: str }
-
-priv fn list_apps(report: Report) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let apps: Vec<AppListing> = []
-    for item in report.items {
-        let file = basename(item.path)
-        let name = file[..file.len() - 4].clone()
-        apps.push(AppListing { name: name.clone(), path: item.path.clone(), uninstall_name: name.clone(),
-            size: display_size(item.bytes), source: "App", bundle_id: "" })
-    }
-    std.sys.Stdio.write_out("${std.json.encode(apps)}\n")?
-    if report.errors == 0 { 0 } else { 1 }
-}
-
-// Only present an action for a direct, user-owned application or installer.
-// No arbitrary input paths, permanent deletion, data directories or elevation.
 priv fn trash_selection(report: Report, base: str) -> u8 needs { Directory, Quarantine, std.sys.Stdio } fails { std.sys.IoError } {
     if report.errors > 0 { return refuse("incomplete inventory. Nothing moved") }
     if report.items.is_empty() { return 0 }

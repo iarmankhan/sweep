@@ -1,0 +1,247 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+// Import the operation and deletion formats from Mole (Tw93 and contributors).
+// This is read-only. Sweep's own recovery receipts remain a separate format.
+@derive(Copy, std.Json)
+priv struct Actions {
+    removed: u64 = 0, trashed: u64 = 0, skipped: u64 = 0,
+    failed: u64 = 0, rebuilt: u64 = 0, other: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct Session {
+    command: str, run_id: str, attribution: str, started_at: str, ended_at: str = "",
+    items: u64 = 0, size: str = "0B", operation_count: u64 = 0, failed_tasks: u64 = 0,
+    actions: Actions = Actions {},
+}
+
+@derive(std.Json)
+priv struct Deletion { timestamp: str, mode: str, status: str, size_kb: Option<u64>, path: str }
+
+@derive(std.Json)
+priv struct LogPaths { operations: str, deletions: str }
+
+@derive(std.Json)
+priv struct Audit { logs: LogPaths, limit: u64, sessions: Vec<Session>, deletions: Vec<Deletion> }
+
+priv struct Run { row: Session, seq: u64, marked: bool, generation: u64 }
+priv struct Runs { rows: Vec<Run> = [], latest: Map<str,u64>, generation: u64 = 0 }
+
+priv fn decimal_field(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    for c in s.chars() { if c < '0' || c > '9' { return .None } }
+    try { .Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None, }
+}
+
+priv fn count_operation(mut row: Session, action: str) {
+    row.operation_count += 1
+    match action {
+        "REMOVED" => { row.actions.removed += 1 },
+        "TRASHED" => { row.actions.trashed += 1 },
+        "SKIPPED" => { row.actions.skipped += 1 },
+        "FAILED" => { row.actions.failed += 1 },
+        "REBUILT" => { row.actions.rebuilt += 1 },
+        "TASK_FAILED" => { row.failed_tasks += 1 },
+        _ => { row.actions.other += 1 },
+    }
+}
+
+@derive(Copy)
+priv enum LogRecord { Start, End, Action }
+
+priv fn record(mut runs: Runs, field: str, at: str, kind: LogRecord, tail: str) {
+    let identity = field.split(" run=")
+    if field.is_empty() || identity.len() > 2 || identity[0].is_empty() { return }
+    let id = if identity.len() == 2 { identity[1].clone() } else { "" }
+    if identity.len() == 2 && id.is_empty() { return }
+    for c in id.chars() {
+        if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') &&
+            c != '.' && c != '_' && c != '-' { return }
+    }
+
+    // Only unmarked legacy sessions expire at the next marker. Identified
+    // sessions stay addressable for late rows from background tasks.
+    let index = runs.latest.lookup(field) ?? runs.rows.len()
+    let fresh = index == runs.rows.len()
+    let attribution = if id.is_empty() { "command" } else { "run" }
+    if !fresh {
+        let ended = !runs.rows[index].row.ended_at.is_empty()
+        if kind is .Start {
+            if id.is_empty() && !ended && runs.rows[index].marked {
+                runs.rows[index].row.attribution = "ambiguous"
+                attribution = "ambiguous"
+            }
+            fresh = true
+        } else {
+            if runs.rows[index].row.attribution == "ambiguous" { attribution = "ambiguous" }
+            fresh = (ended && (id.is_empty() || kind is .End)) ||
+                (id.is_empty() && !runs.rows[index].marked && runs.rows[index].generation != runs.generation)
+        }
+    }
+    if kind is .Start | .End { runs.generation += 1 }
+    if fresh {
+        index = runs.rows.len()
+        runs.latest.insert(field.clone(), index)
+        let row = Session { command: identity[0].clone(), run_id: move id, attribution: move attribution, started_at: at.clone() }
+        runs.rows.push(Run { row: move row, seq: index, marked: kind is .Start, generation: runs.generation })
+    }
+    if kind is .Action { count_operation(mut runs.rows[index].row, tail) }
+    if kind is .End {
+        runs.rows[index].row.ended_at = at.clone()
+        let summary = tail.split(" items, ")
+        if summary.len() == 2 {
+            runs.rows[index].row.items = decimal_field(summary[0]) ?? 0
+            if !summary[1].is_empty() { runs.rows[index].row.size = summary[1].clone() }
+        }
+    }
+}
+
+priv fn log_line(mut runs: Runs, line: str) {
+    let prefix = "# ========== "
+    let suffix = " =========="
+    if line.starts_with(prefix) && line.ends_with(suffix) && line.len() > prefix.len() + suffix.len() {
+        let inner = line[prefix.len()..line.len() - suffix.len()].clone()
+        let start = inner.split(" session started at ")
+        if start.len() == 2 { record(mut runs, start[0], start[1], .Start, ""); return }
+        let end = inner.split(" session ended at ")
+        if end.len() != 2 { return }
+        let split = try { end[1].find(", ")? } catch { std.NotFound { .. } => end[1].len(), }
+        let tail = if split < end[1].len() { end[1][split+2..].clone() } else { "" }
+        record(mut runs, end[0], end[1][..split].clone(), .End, tail)
+    } else if line.starts_with("[") {
+        let cut = try { line.find("] [")? } catch { std.NotFound { .. } => { return }, }
+        if cut <= 1 { return }
+        let right = line[cut+3..]
+        let end = try { right.find("] ")? } catch { std.NotFound { .. } => { return }, }
+        let text = right[end+2..]
+        let stop = try { text.find(" ")? } catch { std.NotFound { .. } => text.len(), }
+        if stop > 0 { record(mut runs, right[..end].clone(), line[1..cut].clone(), .Action, text[..stop].clone()) }
+    }
+}
+
+priv fn read_log(path: str) -> Option<str> needs { Directory } {
+    let name = basename(path)
+    if name.is_empty() { return .None }
+    let dir = Directory.open(0, if name == path { "." } else { path[..path.len()-name.len()].clone() })
+    if dir == 0 { return .None }
+    defer Directory.close(dir)
+    let fd = Directory.slim_open(dir, name)
+    if fd < 0 { return .None }
+    defer Directory.slim_close(fd)
+    let size = Directory.slim_size(fd)
+    if size < 0 || size > 16777216 { return .None }
+    let bytes = std.bytes.Bytes.zeroed(size.to_u64())
+    if Directory.slim_read(fd, 0, mut bytes.slice_mut(0, size.to_u64())) != size { return .None }
+    .Some(std.text.from_utf8_lossy(bytes))
+}
+
+priv fn log_history(json: bool, limit: u64) -> Option<u8> needs { std.sys.Env, Directory, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(base) = home_path() else { return .None }
+    let root = join(base, "Library/Logs/mole")
+    let ops = std.sys.Env.var("OPERATIONS_LOG_FILE") ?? ""
+    let del = std.sys.Env.var("MOLE_DELETE_LOG") ?? ""
+    let logs = LogPaths {
+        operations: if ops.is_empty() { join(root, "operations.log") } else { move ops },
+        deletions: if del.is_empty() { join(root, "deletions.log") } else { move del },
+    }
+    let audit = Audit { logs: logs.clone(), limit: if limit == 0 { 20u64 } else { limit }, sessions: [], deletions: [] }
+    let runs = Runs { latest: Map.new<str,u64>() }
+    let present = false
+    for path in ["${logs.operations}.old", logs.operations.clone()] {
+        let .Some(contents) = read_log(path) else { continue }
+        present = true
+        for line in contents.split("\n") { log_line(mut runs, line) }
+    }
+    for path in [logs.deletions.clone(), "${logs.deletions}.old"] {
+        if audit.deletions.len() == audit.limit { break }
+        let .Some(contents) = read_log(path) else { continue }
+        present = true
+        let lines = contents.split("\n")
+        let i = lines.len()
+        while i > 0 && audit.deletions.len() < audit.limit {
+            i -= 1
+            let parts = lines[i].split("\t")
+            if parts.len() < 4 || parts[0].is_empty() || parts[1].is_empty() || parts[3].is_empty() { continue }
+            let name = std.text.join(parts.slice(4, parts.len()), "\t")
+            audit.deletions.push(Deletion { timestamp: parts[0].clone(), mode: parts[1].clone(),
+                size_kb: decimal_field(parts[2]), status: parts[3].clone(), path: move name })
+        }
+    }
+    if !present { return .None }
+    runs.rows.sort_by { (a: Run, b: Run) -> Ordering =>
+        if a.row.started_at != b.row.started_at { b.row.started_at.cmp(a.row.started_at) }
+        else if a.seq > b.seq { .Less } else if a.seq < b.seq { .Greater } else { .Equal }
+    }
+    for run in move runs.rows {
+        if audit.sessions.len() >= audit.limit { break }
+        audit.sessions.push(move run.row)
+    }
+    if json { std.sys.Stdio.write_out("${std.json.encode(audit)}\n")? } else { render_audit(audit)? }
+    .Some(0)
+}
+
+priv fn log_text(value: str, width: u64) -> str {
+    let buf = std.bytes.Bytes.new()
+    let hex = "0123456789abcdef"
+    for b in std.bytes.of_str(value).view_of() {
+        if b == 13 { buf.push_str("\\r") }
+        else if b == 10 { buf.push_str("\\n") }
+        else if b == 9 { buf.push_str("\\t") }
+        else if b < 32 || b == 127 {
+            buf.push_str("\\x")
+            buf.push_byte(hex.byte(b.to_u64() / 16))
+            buf.push_byte(hex.byte(b.to_u64() % 16))
+        } else { buf.push_byte(b) }
+    }
+    while buf.len() < width { buf.push_byte(32) }
+    std.text.from_utf8_lossy(buf)
+}
+
+priv fn log_size(kb: Option<u64>) -> str {
+    let .Some(n) = kb else { return "unknown" }
+    if n > 18014398509481983 { return "unknown" }
+    let bytes = n * 1024
+    if bytes == 0 { return "0B" }
+    if bytes < 999500 { return "${(bytes + 500) / 1000}KB" }
+    if bytes < 999950000 {
+        let tenths = (bytes + 50000) / 100000
+        return "${tenths / 10}.${tenths % 10}MB"
+    }
+    let scaled = (bytes / 1000000 + 5) / 10
+    let zero = if scaled % 100 < 10 { "0" } else { "" }
+    "${scaled / 100}.${zero}${scaled % 100}GB"
+}
+
+priv fn log_counts(row: Session) -> str {
+    let a = row.actions
+    let counts: Vec<str> = []
+    if a.removed > 0 { counts.push("removed ${a.removed}") }
+    if a.trashed > 0 { counts.push("trashed ${a.trashed}") }
+    if a.skipped > 0 { counts.push("skipped ${a.skipped}") }
+    if a.failed > 0 { counts.push("failed ${a.failed}") }
+    if a.rebuilt > 0 { counts.push("rebuilt ${a.rebuilt}") }
+    if a.other > 0 { counts.push("other ${a.other}") }
+    if counts.is_empty() { counts.push("no file actions") }
+    if row.failed_tasks > 0 { counts.push("${row.failed_tasks} optimize tasks failed") }
+    if row.attribution == "ambiguous" { counts.push("legacy run attribution uncertain") }
+    std.text.join(counts, ", ")
+}
+
+priv fn render_audit(audit: Audit) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("\nMole History\n\nRecent sessions\n")?
+    if audit.sessions.is_empty() { std.sys.Stdio.write_out("  No operation history yet.\n")? }
+    for row in audit.sessions {
+        let ended = if row.ended_at.is_empty() { "not ended" } else { log_text(row.ended_at, 0) }
+        std.sys.Stdio.write_out("  ${log_text(row.command, 10)} ${log_text(row.started_at, 0)}, ${row.items} items, ${log_text(row.size, 0)}\n")?
+        std.sys.Stdio.write_out("             ${log_counts(row)}, ended ${ended}\n")?
+    }
+    std.sys.Stdio.write_out("\nDeletion audit\n")?
+    if audit.deletions.is_empty() { std.sys.Stdio.write_out("  No deletion audit entries yet.\n")? }
+    for row in audit.deletions {
+        let size = log_size(row.size_kb)
+        while size.len() < 8 { size = " ${size}" }
+        std.sys.Stdio.write_out("  ${log_text(row.timestamp, 24)} ${log_text(row.mode, 9)} ${log_text(row.status, 16)} ${size}  ${log_text(row.path, 0)}\n")?
+    }
+    std.sys.Stdio.write_out("\nLogs\n  operations: ${log_text(audit.logs.operations, 0)}\n  deletions:  ${log_text(audit.logs.deletions, 0)}\n\n")?
+}

@@ -1,27 +1,54 @@
 // SPDX-License-Identifier: GPL-3.0-only
 namespace sweep
 
-// Do not source shell configuration or traverse cloud mounts on discovery.
-priv fn configured_paths(base: str, protected_list: bool) -> Option<Vec<str>> needs { Directory } {
-    let roots: Vec<str> = []
-    let config = join(base, ".config/mole")
-    if Directory.probe(config) == 0 { return .Some(roots) }
+priv struct Setting { present: bool = false, text: str = "" }
+
+priv fn setting(base: str, app: str, key: i32) -> Option<Setting> needs { Directory } {
+    let config = join(base, ".config/${app}")
+    if Directory.probe(config) == 0 { return .Some(Setting {}) }
     let dir = Directory.open(0, config)
     if dir == 0 { return .None }
     defer Directory.close(dir)
     let buf = std.bytes.Bytes.zeroed(65536)
-    let n = Directory.paths(dir, if protected_list { 1 } else { 0 }, mut buf.slice_mut(0, 65536))
-    if n == -1 { return .Some(roots) }
+    let n = Directory.paths(dir, key, mut buf.slice_mut(0, 65536))
+    if n == -1 { return .Some(Setting {}) }
     if n < 0 { return .None }
     let contents = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
         std.Malformed { .. } => { return .None },
     }
+    .Some(Setting { present: true, text: contents })
+}
+
+priv fn configured_paths(base: str, protected_list: bool) -> Option<Vec<str>> needs { Directory } {
+    let key: i32 = if protected_list { 1 } else { 0 }
+    let .Some(local) = setting(base, "sweep", key) else { return .None }
+    if !protected_list && !local.text.is_empty() { return parse_paths(base, false, local.text) }
+    let .Some(imported) = setting(base, "mole", key) else { return .None }
+    if !protected_list && !imported.present { return .Some([]) }
+    if protected_list { return parse_paths(base, true, "${imported.text}\n${local.text}") }
+    parse_paths(base, false, imported.text)
+}
+
+priv fn parse_paths(base: str, protected_list: bool, contents: str) -> Option<Vec<str>> {
+    let roots: Vec<str> = []
     for line in contents.lines() {
         let path = line.trim()
         if path.is_empty() || path.starts_with("#") { continue }
-        let expanded = if path.starts_with("~/") { join(base, path[2..]) } else { path.clone() }
+        let expanded = if path.starts_with("~/") { join(base, path[2..]) }
+            else if protected_list && path.starts_with("$$HOME/") { join(base, path[6..]) }
+            else if protected_list && path.starts_with("$${HOME}/") { join(base, path[8..]) }
+            else if protected_list && (path == "~" || path == "$$HOME" || path == "$${HOME}") { base.clone() }
+            else { path.clone() }
         if protected_list {
-            if !expanded.starts_with("/") || expanded.contains("*") || expanded.contains("?") ||
+            // Mole's metadata switches are retained for display. Sweep never
+            // targets .DS_Store or AppleDouble files for standalone cleanup.
+            if path == "DS_STORE" || path == "FINDER_METADATA" {
+                roots.push(path.clone())
+                continue
+            }
+            let end = if expanded.ends_with("*") { expanded.len() - 1 } else { expanded.len() }
+            if !expanded.starts_with("/") || expanded[..end].contains("*") || expanded.contains("?") ||
+                expanded.contains("$$") || expanded.contains("\\") ||
                 expanded.contains("[") || expanded.contains("..") || expanded.contains("//") ||
                 expanded.contains("/./") || expanded.ends_with("/.") || expanded.contains("\x00") { return .None }
             roots.push(expanded)
@@ -69,7 +96,7 @@ priv fn rank(mut report: Report) {
     }
 }
 
-priv fn combined(roots: Vec<str>, mode: str, optional: bool, debug: bool, include_empty: bool, filter: str) -> Report needs { Directory, std.sys.Stdio } {
+priv fn combined(roots: Vec<str>, mode: str, optional: bool, debug: bool, include_empty: bool) -> Report needs { Directory, std.sys.Stdio } {
     let report = Report { mode: mode.clone() }
     let seen = Set.new<str>()
     for root in roots {
@@ -86,11 +113,6 @@ priv fn combined(roots: Vec<str>, mode: str, optional: bool, debug: bool, includ
         report.errors += part.errors
         for item in move part.items {
             if mode == "purge" && !include_empty && item.bytes == 0 { continue }
-            if !filter.is_empty() {
-                if filter.contains("/") {
-                    if filter != item.path { continue }
-                } else if !folded(basename(item.path)).contains(folded(filter)) { continue }
-            }
             if !seen.insert(item.path.clone()) { continue }
             if item.bytes > 18446744073709551615u64 - report.bytes {
                 problem(item.path, mut report)

@@ -33,7 +33,14 @@ uint64_t sweep_open(uint64_t parent, const uint8_t *path, size_t len) {
     int fd = parent ? dirfd((DIR *)(uintptr_t)parent) : AT_FDCWD;
     int owned = 0;
     if (path[0] == '/') {
-        fd = open("/", flags);
+        const char *root = "/";
+#ifdef __APPLE__
+        // Resolve only the fixed macOS system aliases. Pin every component below.
+        if (len >= 4 && (len == 4 || path[4] == '/') &&
+            (!memcmp(path, "/var", 4) || !memcmp(path, "/tmp", 4) || !memcmp(path, "/etc", 4)))
+            root = "/private";
+#endif
+        fd = open(root, flags);
         if (fd < 0) return 0;
         owned = 1;
     }
@@ -139,28 +146,6 @@ uint64_t sweep_modified(uint64_t dir) {
     return (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
 }
 
-// Only the user's regular configuration files are accepted. No shell expansion,
-// links, FIFOs or unbounded reads. -1 denotes absence and -2 a bad file.
-int64_t sweep_paths(uint64_t dir, int32_t protected_list, uint8_t *buf, size_t cap) {
-    int fd = openat(dirfd((DIR *)(uintptr_t)dir), protected_list ? "whitelist" : "purge_paths",
-                    O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    if (fd < 0) return errno == ENOENT ? -1 : -2;
-    struct stat st;
-    size_t used = 0;
-    int valid = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid()
-                && !(st.st_mode & 0022);
-    while (valid && used < cap) {
-        ssize_t n = read(fd, buf + used, cap - used);
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0) valid = 0;
-        if (n <= 0) break;
-        used += n;
-    }
-    close(fd);
-    return valid && used < cap ? (int64_t)used : -2;
-}
-
-
 uint64_t sweep_clock_ms(void) {
     struct timespec t;
     if (clock_gettime(CLOCK_MONOTONIC, &t)) return 0;
@@ -170,4 +155,28 @@ uint64_t sweep_clock_ms(void) {
 int32_t sweep_cwd_valid(void) {
     char cwd[PATH_MAX];
     return getcwd(cwd, sizeof cwd) != NULL || errno == ERANGE;
+}
+
+#ifdef __APPLE__
+#include <ifaddrs.h>
+#include <net/if.h>
+#endif
+
+// Avoid a global cache flush when a tunnel may manage DNS. Never elevate.
+int32_t sweep_flush_allowed(void) {
+#ifdef __APPLE__
+    struct ifaddrs *interfaces;
+    if (geteuid() != 0 || getifaddrs(&interfaces)) return 0;
+    int allowed = 1;
+    for (struct ifaddrs *it = interfaces; it; it = it->ifa_next) {
+        if ((it->ifa_flags & IFF_UP) && (it->ifa_flags & IFF_POINTOPOINT)) {
+            allowed = 0;
+            break;
+        }
+    }
+    freeifaddrs(interfaces);
+    return allowed;
+#else
+    return 0;
+#endif
 }

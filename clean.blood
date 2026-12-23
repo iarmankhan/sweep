@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+// Mole's user cache sweep has protected subtrees which are live environments,
+// credentials or models. Review only the rebuildable leaves under those owners.
+priv fn clean_cache_protected(name: str) -> bool {
+    let lower = folded(name)
+    for prefix in ["com.apple.fontregistry", "com.apple.spotlight", "com.apple.finder",
+                   "cloudkit", "ms-playwright", "camoufox", "cypress", "jetbrains",
+                   "com.jetbrains.toolbox", "com.nssurge.surge-mac", "com.dropbox",
+                   "com.getdropbox", "com.google.googledrive", "com.microsoft.onedrive"] {
+        if lower.starts_with(prefix) { return true }
+    }
+    match lower {
+        "google" | "firefox" | "bravesoftware" | "chromium" | "com.apple.safari" |
+        "com.ardia.browser" | "dew" | "com.dewbrowser.macos" | "mbx" | "mise" |
+        "homebrew" | "typescript" | "deno" | "kitty" | "llama.cpp" | "buzz" |
+        "pypoetry" | "org.r-project.r" | "pnpm" | "pdm" | "tealdeer" | "tlrc" |
+        "huggingface" | "ollama" | "mole" | "sweep" => true,
+        _ => false,
+    }
+}
+
+priv fn clean_add(path: str, bytes: u64, directory: bool, mut report: Report) needs { std.sys.Stdio } {
+    if bytes == 0 { return }
+    if bytes > 18446744073709551615u64 - report.bytes {
+        problem(path, mut report)
+        return
+    }
+    report.items.push(Item { path: path.clone(), bytes: bytes, is_dir: directory })
+    report.bytes += bytes
+}
+
+// The discovery policy is deliberately separate from cache_path, the allowlist
+// used by manual quarantine. Reject entire candidates containing Git or keys.
+priv fn clean_folder(path: str, protected_paths: Vec<str>, mut report: Report) needs { Directory, std.sys.Stdio } {
+    if excluded(path, protected_paths) { return }
+    let dir = Directory.open(0, path)
+    if dir == 0 {
+        if Directory.probe(path) < 0 { problem(path, mut report) }
+        return
+    }
+    defer Directory.close(dir)
+    let before = report.errors
+    let .Some(size) = walk(dir, path, Task.Candidate, 0, mut report) else { return }
+    if before == report.errors { clean_add(path, size, true, mut report) }
+}
+
+priv fn clean_children(base: str, relative: str, protected_paths: Vec<str>, mut report: Report) needs { Directory, std.sys.Stdio } {
+    let root = join(base, relative)
+    let dir = Directory.open(0, root)
+    if dir == 0 {
+        if Directory.probe(root) < 0 { problem(root, mut report) }
+        return
+    }
+    defer Directory.close(dir)
+    let buf = std.bytes.Bytes.zeroed(1024)
+    let meta: Vec<u64> = [0, 0]
+    loop {
+        let n = Directory.next(dir, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, 2))
+        if n == 0 { break }
+        if n < 0 {
+            problem(root, mut report)
+            if n == -2 { break }
+            continue
+        }
+        if meta[0] == 0 { continue }
+        let name = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+            std.Malformed { .. } => { problem(root, mut report); continue },
+        }
+        if name.starts_with(".") || protected(name, true) { continue }
+        if relative == "Library/Caches" && clean_cache_protected(name) { continue }
+        if relative == "Library/Logs" {
+            let lower = folded(name)
+            if lower == "mole" || lower == "sweep" || lower == "diagnosticreports" { continue }
+        }
+        let path = join(root, name)
+        if meta[0] == 2 { clean_folder(path, protected_paths, mut report) }
+        else if !excluded(path, protected_paths) { clean_add(path, meta[1], false, mut report) }
+    }
+}
+
+priv fn clean_inventory(base: str, protected_paths: Vec<str>, debug: bool) -> Report needs { Directory, std.sys.Stdio, std.sys.Env } {
+    let report = Report { mode: "clean" }
+    let keep = protected_paths.clone()
+    for variable in ["DENO_DIR", "CARGO_HOME", "RUSTUP_HOME"] {
+        let .Some(raw) = std.os.env_bytes(variable) else { continue }
+        if raw.len() == 0 { continue }
+        let value = try { raw.to_str()? } catch {
+            std.Malformed { .. } => { problem(variable, mut report); return report },
+        }
+        if !value.starts_with("/") || value.contains("/../") || value.ends_with("/..") || value.contains("/./") || value.ends_with("/.") || value.contains("//") {
+            problem(variable, mut report)
+            return report
+        }
+        keep.push(value)
+    }
+    for relative in ["Library/Caches", "Library/Logs", "Library/Logs/DiagnosticReports"] {
+        if debug { std.sys.Stdio.eprintln("sweep: checking ${terminal_path(join(base, relative))}") }
+        clean_children(base, relative, keep, mut report)
+    }
+    // Disjoint targets only. Do not descend into arbitrary home, container,
+    // support, .cache or browser profile trees to find files by name.
+    for relative in [
+        "Library/Caches/Homebrew/downloads", "Library/Caches/pypoetry/artifacts",
+        "Library/Caches/pypoetry/cache", "Library/Caches/pdm/http",
+        "Library/Developer/CoreSimulator/Caches", "Library/Developer/Xcode/DerivedData",
+        "Library/Developer/Xcode/ModuleCache.noindex", ".npm/_logs", ".npm/_cacache",
+        ".cache/pip", ".cache/uv", ".cache/yarn", ".cache/go-build", ".cache/ruff",
+        ".cache/mypy", ".cache/node-gyp", ".cache/electron", ".cache/webpack",
+        ".cache/vite", ".cache/eslint", ".cache/prettier", ".cache/swift-package-manager",
+        ".bun/install/cache", ".cargo/registry/cache", ".bundle/cache",
+        ".local/share/pnpm/store", ".local/share/NuGet/http-cache",
+        ".local/share/containers/storage/tmp", ".config/gcloud/logs", ".vagrant.d/tmp",
+    ] {
+        clean_folder(join(base, relative), keep, mut report)
+    }
+    for app in ["Code", "Code - Insiders", "Cursor", "Windsurf", "Qoder", "Claude", "Codex", "Figma"] {
+        let support = join(base, "Library/Application Support/${app}")
+        for leaf in ["Cache", "Code Cache", "GPUCache", "CachedData", "DawnWebGPUCache", "DawnGraphiteCache", "logs"] {
+            clean_folder(join(support, leaf), keep, mut report)
+        }
+    }
+    rank(mut report)
+    report
+}

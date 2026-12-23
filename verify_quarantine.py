@@ -13,12 +13,16 @@ BINARY = Path(sys.argv[1] if len(sys.argv) > 1 else Path(__file__).with_name("sw
 
 
 def select_in_trash(home, env, *args, confirm=True):
+    interact(home, env, args, [(b"by number", b"1\n"), (b"Type yes", b"yes\n" if confirm else b"no\n")])
+
+
+def interact(home, env, args, prompts):
     # Isolated terminal and fixture HOME. Never send input to a user's TTY.
     master, slave = pty.openpty()
     try:
         proc = subprocess.Popen([BINARY, *args], env=env, cwd=home, stdin=slave, stdout=slave, stderr=slave)
         try:
-            for marker, response in [(b"by number", b"1\n"), (b"Type yes", b"yes\n" if confirm else b"no\n")]:
+            for marker, response in prompts:
                 output = b""
                 while marker not in output:
                     assert select.select([master], [], [], 20)[0], output
@@ -48,6 +52,16 @@ def verify(home):
         return json.loads(cli("history", "--json"))
 
     store = home / ".sweep-quarantine"
+    nested_target = home / "bin/app/target"
+    nested_target.mkdir(parents=True)
+    (nested_target.parent / "Cargo.toml").touch()
+    (nested_target / "binary").write_bytes(b"test")
+    assert json.loads(cli("scan", home, "--json"))["bytes"] == 4
+    cli("quarantine", nested_target, "--apply")
+    [active] = json.loads(cli("history", "--receipts", "--json"))
+    cli("restore", active["receipt"], "--apply")
+    assert (nested_target / "binary").read_bytes() == b"test"
+    store.rename(home / "previous-receipts")
     project = home / 'Rust "one"'
     target = project / "target"
     target.mkdir(parents=True)
@@ -162,6 +176,7 @@ def verify(home):
     whitelist.write_text(f"{data}\n")
     cli("purge", "--yes", ok=False)
     assert target.exists() and not history()
+    blocked(target)
     whitelist.unlink()
     paths.rename(config / "saved")
     paths.symlink_to(config / "saved")
@@ -169,6 +184,14 @@ def verify(home):
     assert target.exists() and not history()
     paths.unlink()
     (config / "saved").rename(paths)
+    imported = paths.read_bytes()
+    prompt = b"q to cancel"
+    interact(home, env, ("purge", "--paths"), [(prompt, b"~/bin\n"), (prompt, b"s\n")])
+    assert json.loads(cli("purge", "--paths", "--json")) == [str(home / "bin")]
+    interact(home, env, ("purge", "--paths"), [(prompt, b"-1\n"), (prompt, b"q\n")])
+    assert json.loads(cli("purge", "--paths", "--json")) == [str(home / "bin")]
+    assert paths.read_bytes() == imported
+    (home / ".config/sweep/purge_paths").unlink()
     with data.open("rb"):
         cli("purge", "--yes", ok=False)
         assert target.exists() and not history()

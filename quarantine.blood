@@ -92,6 +92,8 @@ priv struct Origin {
 }
 
 priv fn place(home: u64, base: str, path: str, apply: bool, unattended: bool, selected: Vec<u64>) -> u8 needs { Directory, Quarantine, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(rules) = configured_paths(base, true) else { return refuse("cannot verify protection rules") }
+    if excluded(path, rules) { return refuse("protected by whitelist") }
     let .Some(a) = artifact(base, path) else { return refuse("expected an absolute path to a supported artifact") }
     if base == path || base.starts_with("${path}/") { return refuse("artifact contains the home directory") }
     let parent = Directory.open(0, a.parent)
@@ -286,7 +288,7 @@ pub fn history(json: bool, limit: u64) -> u8 needs { Directory, Quarantine, std.
         for entry in entries {
             std.sys.Stdio.write_out("${terminal_path(entry.path)}\n  Receipt: ${terminal_path(entry.receipt)}\n")?
         }
-        if entries.is_empty() && !errors { std.sys.Stdio.write_out("No active receipts.\n")? }
+        if entries.is_empty() && !errors { std.sys.Stdio.write_out("Mole History\n\nRecent sessions\n  No operation history yet.\nNo active receipts.\n")? }
     }
     if errors { return refuse("some receipts could not be verified") }
     0

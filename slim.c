@@ -46,3 +46,8 @@ int64_t sweep_slim_read(int32_t fd, uint64_t offset, uint8_t *buf, size_t cap) {
 void sweep_slim_close(int32_t fd) {
     close(fd);
 }
+
+int64_t sweep_slim_size(int32_t fd) {
+    struct stat st;
+    return fstat(fd, &st) ? -1 : st.st_size;
+}

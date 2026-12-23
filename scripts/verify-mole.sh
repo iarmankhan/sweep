@@ -7,7 +7,7 @@ revision=e1180cc9e61de3461f4179e51d8da640848784bc
 test "$(git -C "$reference" rev-parse HEAD)" = "$revision"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-git -C "$reference" archive "$revision" tests/cli.bats tests/helpers | tar -xf - -C "$work"
+git -C "$reference" archive "$revision" tests/cli.bats tests/history.bats tests/helpers | tar -xf - -C "$work"
 mkdir "$work/bin"
 cp ./sweep "$work/mole"
 ln -s mole "$work/mo"
@@ -16,7 +16,13 @@ for command in status analyze optimize; do
     chmod +x "$work/bin/$command.sh"
 done
 export MOLE_TEST_ANALYZE_BIN="$work/bin/analyze.sh" MOLE_TEST_STATUS_BIN="$work/bin/status.sh"
+unset OPERATIONS_LOG_FILE MOLE_DELETE_LOG
 # Only run contract tests with temporary fixture paths. In particular do not
 # scan the host's /tmp, modify system services or invoke admin commands.
 filter='^(mole --help |mole refuses a deleted cwd|mole unknown command |every subcommand sends|every command answers |mole (check|doctor) is not |mole optimize --check |optimize accepts -n |mole uninstall --whitelist |mo analyze --json with multiple paths|mo status --(json|watch) )'
 bats --formatter tap --filter "$filter" "$work/tests/cli.bats"
+
+# Select only history tests that invoke the CLI on isolated fixture logs.
+# Other tests source Mole's Bash internals or invoke its log writers.
+history_filter='^(mo history (text|summarizes|--json|preserves|keeps|reads each|retains|attributes|orders|still|closes|adds rows|JSON repairs|--limit|handles empty|tolerates|marks|load time|early dispatch keeps|does not create logs|rejects)|rotated legacy session times)'
+bats --formatter tap --filter "$history_filter" "$work/tests/history.bats"

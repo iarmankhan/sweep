@@ -47,6 +47,14 @@ def check(root):
     put(dev / "web/node_modules/.package-lock.json", b"{}")
     put(dev / "web/node_modules/lib/index.js", b"123")
     expected[dev / "web/node_modules"] = 5
+    put(dev / "service/App.csproj")
+    for folder, marker in [("service/bin", "Release/app.dll"), ("service/obj", "project.assets.json"),
+                           ("ui/coverage", "lcov.info"), ("ios/DerivedData", "Build/cache")]:
+        put(dev / folder / marker, b"output")
+        expected[dev / folder] = 6
+    put(dev / "tools/bin/Release/tool")
+    put(dev / "manual/coverage/research")
+    put(dev / "Library/Developer/Xcode/DerivedData/Build/cache")
     put(dev / "unknown/target/custom", b"important")
     put(dev / "manual/package.json")
     put(dev / "manual/node_modules/tool/script.js", b"keep")
@@ -155,7 +163,14 @@ def slim(root):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
-        check(Path(tmp).resolve())
+        physical = Path(tmp).resolve()
+        if str(physical).startswith(("/private/var/", "/private/tmp/")):
+            alias = Path(str(physical)[len("/private"):])
+            assert report(alias) == {}
+            (physical / "link").symlink_to(physical)
+            assert subprocess.run([BIN, "scan", alias / "link", "--json"], capture_output=True).returncode
+            (physical / "link").unlink()
+        check(physical)
         inventory(Path(tmp).resolve())
         slim(Path(tmp).resolve())
     print("Artifact selection, sizes, symlink boundaries and unchanged files passed")

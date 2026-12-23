@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+priv fn optimization_rules(base: str) -> Option<Vec<str>> needs { Directory } {
+    let .Some(local) = setting(base, "sweep", 2) else { return .None }
+    let .Some(upstream) = setting(base, "mole", 2) else { return .None }
+    let .Some(legacy) = setting(base, "mole", 3) else { return .None }
+    let names: Vec<str> = []
+    for text in [local.text, upstream.text, legacy.text] {
+        for line in text.lines() {
+            let rule = line.trim()
+            if !rule.is_empty() && !rule.starts_with("#") { names.push(rule) }
+        }
+    }
+    .Some(names)
+}
+
+priv fn disabled(rules: Vec<str>, action: str) -> bool {
+    for name in rules { if name == action || name == "*" { return true } }
+    false
+}
+
+priv fn edit_settings(base: str, key: i32) -> u8 needs { Directory, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(previous) = setting(base, "sweep", key) else { return refuse("cannot safely read Sweep settings") }
+    let filename = if key == 0 { "purge_paths" } else if key == 1 { "whitelist" } else { "whitelist_optimize" }
+    std.sys.Stdio.write_out("\nEdit ~/.config/sweep/${filename}. Mole files stay unchanged.\n")?
+    if key == 0 {
+        std.sys.Stdio.write_out("Custom roots replace discovery defaults. Clear the list to use imported roots.\n")?
+    } else {
+        std.sys.Stdio.write_out("Additional protections are combined with imported rules.\n")?
+    }
+    if key == 2 { std.sys.Stdio.write_out("Actions: cache_refresh, network_optimization, prevent_network_dsstore, disk_verify\n")? }
+    let entries: Vec<str> = []
+    for line in previous.text.lines() { if !line.trim().is_empty() { entries.push(line.clone()) } }
+    loop {
+        for i in 0..entries.len() {
+            std.sys.Stdio.write_out("  ${i+1}  ${terminal_path(entries[i])}\n")?
+        }
+        let value = answer("Add a value, -N to remove, s to save, q to cancel > ")?
+        if value == "q" || value.is_empty() { return 0 }
+        if value == "s" { break }
+        if value.starts_with("-") {
+            let n = positive(value[1..])
+            if n == 0 || n > entries.len() { return usage_error("invalid entry number") }
+            let kept: Vec<str> = []
+            for i in 0..entries.len() { if i + 1 != n { kept.push(entries[i].clone()) } }
+            entries = move kept
+        } else {
+            if value.contains("\n") || value.contains("\r") || value.starts_with("#") { return usage_error("one entry at a time") }
+            if key == 2 && value != "cache_refresh" && value != "network_optimization" &&
+               value != "prevent_network_dsstore" && value != "disk_verify" { return usage_error("unknown optimization") }
+            entries.push(value)
+        }
+    }
+    let next = std.text.join(entries, "\n")
+    if !next.is_empty() && key != 2 && parse_paths(base, key == 1, next).is_none() {
+        return refuse("unsafe, invalid or overlapping paths. No settings changed")
+    }
+    let home = Directory.open(0, base)
+    if home == 0 { return refuse("cannot open HOME") }
+    defer Directory.close(home)
+    if Directory.save(home, key, previous.text, next) != 1 { return refuse("unsafe or changed configuration. Nothing saved") }
+    std.sys.Stdio.write_out("Saved ~/.config/sweep/${filename}\n")?
+    0
+}

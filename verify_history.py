@@ -1,0 +1,55 @@
+"""Read Mole audit logs from an isolated home, including rotated overrides."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+from verify import BIN, put, snapshot
+
+
+def check_history(home):
+    ops = home / "my operations"
+    audit = home / "my deletions"
+    env = dict(os.environ, HOME=str(home), OPERATIONS_LOG_FILE=str(ops), MOLE_DELETE_LOG=str(audit))
+
+    def history(*args):
+        return subprocess.check_output([BIN, "history", *args], env=env, timeout=5)
+
+    put(ops.with_suffix(".old"), b"# ========== clean run=a session started at 10:00 ==========\n"
+                                 b"# ========== clean run=b session started at 10:01 ==========\n")
+    put(ops, b"[10:02] [clean run=a] SKIPPED /a\n"
+             b"# ========== clean run=b session ended at 10:03, 1 items, 4KB ==========\n"
+             b"[10:04] [clean run=b] REMOVED /b\n")
+    put(audit.with_suffix(".old"), b"10:01\ttrash\tunknown\tok\t/a\n")
+    put(audit, b"10:02\ttrash\t4\tok\t/b\x1b[2J")
+    before = snapshot(home)
+    report = json.loads(history("--json", "--limit", "1"))
+    row, = report["sessions"]
+    assert row["run_id"] == "b" and row["actions"]["removed"] == row["operation_count"] == 1
+    assert [entry["path"] for entry in report["deletions"]] == ["/b\x1b[2J"]
+    report = json.loads(history("--json"))
+    assert report["sessions"][1]["actions"]["skipped"] == 1
+    assert report["deletions"][1]["size_kb"] is None
+    text = history()
+    assert b"/b\\x1b[2J" in text and b"/b\x1b" not in text
+    assert snapshot(home) == before
+    (home / "linked").symlink_to(home)
+    hidden = dict(env, OPERATIONS_LOG_FILE=str(home / "linked/my operations"),
+                  MOLE_DELETE_LOG=str(home / "linked/my deletions"))
+    assert json.loads(subprocess.check_output([BIN, "history", "--json"], env=hidden)) == []
+
+    # Ignore non-regular inputs without following a link or blocking on a pipe.
+    ops.rename(home / "target")
+    ops.symlink_to(home / "target")
+    audit.unlink()
+    os.mkfifo(audit)
+    report = json.loads(history("--json"))
+    assert all(row["operation_count"] == 0 for row in report["sessions"])
+    assert [entry["path"] for entry in report["deletions"]] == ["/a"]
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        check_history(Path(tmp).resolve())
+    print("Mole history import checks passed")

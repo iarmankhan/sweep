@@ -17,6 +17,7 @@ priv fn completion(shell: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoE
 priv struct Options {
     json: bool = false, debug: bool = false, preview: bool = false, apply: bool = false,
     yes: bool = false, whitelist: bool = false, paths: bool = false, include_empty: bool = false, list: bool = false,
+    receipts: bool = false, keep_data: bool = false, with_data: bool = false,
     watch: bool = false, interval: str = "", limit: u64 = 0,
     words: Vec<str> = [],
 }
@@ -44,7 +45,7 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, Direc
         if literal { opts.words.push(arg.clone()); continue }
         if value_for == "--limit" {
             opts.limit = positive(arg)
-            if opts.limit == 0 || opts.limit > 200 { return usage_error("expected --limit 1 to 200") }
+            if opts.limit == 0 || opts.limit > 200 { return diagnostic("Invalid value for --limit", arg) }
             value_for = ""
         } else if value_for == "--interval" {
             opts.interval = arg.clone()
@@ -63,14 +64,18 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, Direc
         else if command == "status" && (arg == "--watch" || arg == "--ndjson" || arg == "-watch") { opts.watch = true }
         else if command == "status" && arg == "--interval" && opts.interval.is_empty() { value_for = arg.clone() }
         else if command == "purge" && arg == "--yes" { opts.yes = true }
-        else if command == "clean" && arg == "--whitelist" { opts.whitelist = true }
+        else if (command == "clean" || command == "optimize") && arg == "--whitelist" { opts.whitelist = true }
         else if command == "purge" && arg == "--paths" { opts.paths = true }
         else if command == "purge" && arg == "--include-empty" { opts.include_empty = true }
-        else if command == "uninstall" && arg == "--keep-data" { continue }
+        else if command == "uninstall" && arg == "--keep-data" { opts.keep_data = true }
+        else if command == "uninstall" && arg == "--with-data" { opts.with_data = true }
+        else if command == "history" && arg == "--receipts" { opts.receipts = true }
         else if command == "uninstall" && arg == "--list" { opts.list = true }
+        else if command == "history" && arg.starts_with("-") { return diagnostic("Unknown option for mo history", arg) }
         else if arg.starts_with("-") { return diagnostic("Unknown ${command} option", arg) }
         else { opts.words.push(arg.clone()) }
     }
+    if value_for == "--limit" { return refuse("Missing value for --limit") }
     if !value_for.is_empty() { return usage_error("missing ${value_for} value") }
     if command.is_empty() {
         command = menu()?
@@ -81,6 +86,9 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, Direc
     }
     if command.is_empty() { return 0 }
     if command == "help" { return help("")? }
+    if opts.with_data && (opts.keep_data || !opts.preview || opts.list) {
+        return usage_error("--with-data requires --dry-run without --keep-data or --list")
+    }
     let dry_run = try { std.os.env("MOLE_DRY_RUN")? } catch { std.NotFound { .. } => "0", }
     if dry_run == "1" && command != "version" && command != "history" { opts.preview = true }
     let count = opts.words.len()
@@ -91,11 +99,16 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, Direc
     if opts.apply { return usage_error("--apply requires quarantine, restore or trash") }
     if command == "version" {
         if count > 0 || opts.preview || opts.json { return usage_error("unexpected version argument") }
-        std.sys.Stdio.write_out("sweep 0.3.0-dev\n")?
+        std.sys.Stdio.write_out("sweep 0.3.0-rc.1\n")?
         return 0
     }
     if Directory.cwd_valid() == 0 { return refuse("Cannot access the current directory. Run cd ~ and retry") }
-    if command == "history" && count == 0 && !opts.preview { return history(opts.json, opts.limit)? }
+    if command == "history" && count == 0 && !opts.preview {
+        if !opts.receipts {
+            if log_history(opts.json, opts.limit)? is .Some(code) { return code }
+        }
+        return history(opts.json, opts.limit)?
+    }
     if command == "completion" && count <= 1 && !opts.json {
         let shell = if count == 1 { opts.words[0].clone() } else {
             try { basename(std.os.env("SHELL")?) } catch { std.NotFound { .. } => "zsh", }

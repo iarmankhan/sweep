@@ -24,7 +24,7 @@ priv fn touchid_active(path: str) -> bool needs { std.sys.Fs } fails { std.sys.I
 }
 
 priv fn maintenance(command: str, opts: Options) -> u8 needs { std.sys.Env, std.sys.Stdio, Directory, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
-    if opts.json || (command != "touchid" && !opts.words.is_empty()) || opts.words.len() > 1 {
+    if (opts.json && !opts.whitelist) || (command != "touchid" && !opts.words.is_empty()) || opts.words.len() > 1 {
         return usage_error("unexpected maintenance argument")
     }
     if command == "update" || command == "remove" {
@@ -47,23 +47,45 @@ priv fn maintenance(command: str, opts: Options) -> u8 needs { std.sys.Env, std.
         std.sys.Stdio.write_out("Preview: ${op} the pam_tid.so rule for sudo. No changes made.\n")?
         return 0
     }
-    std.sys.Stdio.write_out("Maintenance plan for macOS\n  1  Flush directory service caches\n  2  Reset Quick Look's thumbnail cache\n")?
-    if opts.preview { std.sys.Stdio.write_out("Preview only. No changes made.\n")?; return 0 }
     let .Some(base) = home_path() else { return usage_error("invalid HOME") }
-    for file in ["whitelist_optimize", "whitelist_checks"] {
-        if std.sys.Fs.exists(join(base, ".config/mole/${file}"))? {
-            return refuse("Mole optimization rules detected. Only --dry-run is supported with those rules")
-        }
+    let .Some(rules) = optimization_rules(base) else { return refuse("cannot verify optimization rules") }
+    if opts.whitelist {
+        if opts.json { std.sys.Stdio.write_out("${std.json.encode(rules)}\n")?; return 0 }
+        for rule in rules { std.sys.Stdio.write_out("${terminal_path(rule)}\n")? }
+        if opts.preview || Directory.terminal() == 0 { return 0 }
+        return edit_settings(base, 2)?
     }
-    if !std.sys.Fs.exists("/usr/bin/dscacheutil")? || !std.sys.Fs.exists("/usr/bin/qlmanage")? {
-        return refuse("these maintenance tools require macOS")
+    let disk = try { std.os.env("MOLE_ENABLE_DISK_VERIFY")? } catch { std.NotFound { .. } => "0", }
+    let plan: Vec<Action> = [
+        Action { key: "network_optimization", title: "Flush directory service caches", command: ["/usr/bin/dscacheutil", "-flushcache"] },
+        Action { key: "cache_refresh", title: "Reset Quick Look thumbnail cache", command: ["/usr/bin/qlmanage", "-r", "cache"] },
+    ]
+    for device in ["Network", "USB"] {
+        plan.push(Action { key: "prevent_network_dsstore", title: "Disable .DS_Store creation on ${device} volumes",
+            command: ["/usr/bin/defaults", "write", "com.apple.desktopservices", "DSDontWrite${device}Stores", "-bool", "true"] })
     }
+    if disk == "1" {
+        plan.push(Action { key: "disk_verify", title: "Verify startup volume (can take several minutes)",
+            command: ["/usr/sbin/diskutil", "verifyVolume", "/"] })
+    }
+    std.sys.Stdio.write_out("Maintenance plan for macOS\n")?
+    for action in plan {
+        let marker = if disabled(rules, action.key) { "protected" } else if action.key == "network_optimization" && Directory.flush_allowed() == 0 { "skipped" } else { "ready" }
+        std.sys.Stdio.write_out("  [${marker}] ${action.title}\n")?
+    }
+    if opts.preview { std.sys.Stdio.write_out("Preview only. No changes made.\n")?; return 0 }
+    if !std.os.macos() { return refuse("these maintenance tools require macOS") }
     if Directory.terminal() == 0 { return refuse("interactive confirmation required. Use --dry-run to preview") }
-    if answer("Run both actions? Type yes to continue > ")? != "yes" { return 0 }
-    for program in ["/usr/bin/dscacheutil", "/usr/bin/qlmanage"] {
+    for action in plan {
+        if disabled(rules, action.key) { continue }
+        if action.key == "network_optimization" && Directory.flush_allowed() == 0 { continue }
+        if answer("${action.title}? Type yes to run, Enter to skip > ")? != "yes" { continue }
+        let .Some(current) = optimization_rules(base) else { return refuse("cannot verify optimization rules") }
+        if disabled(current, action.key) { continue }
+        if action.key == "network_optimization" && Directory.flush_allowed() == 0 { continue }
+        let program = action.command[0]
         let cmd = std.sys.command(program)
-        if program == "/usr/bin/dscacheutil" { std.sys.arg(mut cmd, "-flushcache") }
-        else { std.sys.arg(mut cmd, "-r"); std.sys.arg(mut cmd, "cache") }
+        for i in 1..action.command.len() { std.sys.arg(mut cmd, action.command[i]) }
         if opts.debug { std.sys.Stdio.eprintln("sweep: running ${program}") }
         let result = std.sys.Process.run_status(cmd)?
         if result.status != (std.sys.Exit.Code { code: 0 }) { return refuse("${program} failed") }
@@ -71,3 +93,5 @@ priv fn maintenance(command: str, opts: Options) -> u8 needs { std.sys.Env, std.
     }
     0
 }
+
+priv struct Action { key: str, title: str, command: Vec<str> }

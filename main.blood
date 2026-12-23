@@ -2,6 +2,10 @@
 namespace sweep
 
 pub extern service Directory {
+    fn app_info(dir: u64, mut buf: [u8]) -> i64 = "sweep_app_info"
+    fn app_entry(dir: u64, name: [u8], mut meta: [u64]) -> i32 = "sweep_app_entry"
+    fn app_link(dir: u64, name: [u8], mut buf: [u8]) -> i64 = "sweep_app_link"
+    fn flush_allowed() -> i32 = "sweep_flush_allowed"
     fn cwd_valid() -> i32 = "sweep_cwd_valid"
     fn clock_ms() -> u64 = "sweep_clock_ms"
     fn menu_key() -> i32 = "sweep_menu_key"
@@ -10,12 +14,14 @@ pub extern service Directory {
     fn pause_ms(ms: u64) -> i32 = "sweep_pause_ms"
     fn slim_open(dir: u64, name: [u8]) -> i32 = "sweep_slim_open"
     fn slim_read(fd: i32, offset: u64, mut buf: [u8]) -> i64 = "sweep_slim_read"
+    fn slim_size(fd: i32) -> i64 = "sweep_slim_size"
     fn slim_close(fd: i32) = "sweep_slim_close"
     fn terminal() -> i32 = "sweep_terminal"
     fn inactive(dir: u64) -> i32 = "sweep_inactive"
     fn modified(dir: u64) -> u64 = "sweep_modified"
     fn probe(path: [u8]) -> i32 = "sweep_probe"
-    fn paths(dir: u64, protected_list: i32, mut buf: [u8]) -> i64 = "sweep_paths"
+    fn save(home: u64, key: i32, previous: [u8], data: [u8]) -> i32 = "sweep_settings_save"
+    fn paths(dir: u64, key: i32, mut buf: [u8]) -> i64 = "sweep_paths"
     fn open(parent: u64, path: [u8]) -> u64 = "sweep_open"
     fn space(dir: u64, mut sizes: [u64]) -> i32 = "sweep_space"
     fn close(dir: u64) = "sweep_close"
@@ -42,7 +48,7 @@ priv fn file(dir: u64, name: str) -> bool needs { Directory } fails { std.os.Err
 }
 
 @derive(Copy)
-priv enum ArtifactKind { Node, Target, Venv, Web, Python, Gradle, Swift, Pods, Dart, Zig, Terraform, Composer, Other }
+priv enum ArtifactKind { Node, Target, Venv, Web, Python, Gradle, Swift, Pods, Dart, Zig, Terraform, Composer, Dotnet, Coverage, Xcode, Other }
 
 priv fn kind(name: str) -> ArtifactKind {
     match name {
@@ -59,6 +65,9 @@ priv fn kind(name: str) -> ArtifactKind {
         ".zig-cache" | "zig-out" => .Zig,
         ".terragrunt-cache" => .Terraform,
         "vendor" => .Composer,
+        "bin" | "obj" => .Dotnet,
+        "coverage" => .Coverage,
+        "DerivedData" => .Xcode,
         _ => .Other,
     }
 }
@@ -73,7 +82,40 @@ priv fn folded(name: str) -> str {
 
 pub fn artifact_name(name: str) -> bool {
     let lower = folded(name)
-    lower == "pods" || !(kind(lower) is .Other)
+    // Keep the original receipt ancestor policy stable as discovery grows.
+    match kind(lower) {
+        .Other => lower == "pods",
+        .Dotnet | .Coverage | .Xcode => false,
+        _ => true,
+    }
+}
+
+priv fn subdir(parent: u64, name: str) -> bool needs { Directory } {
+    let dir = Directory.open(parent, name)
+    if dir == 0 { return false }
+    Directory.close(dir)
+    true
+}
+
+// A new stream keeps this sibling check independent of the outer walk.
+priv fn dotnet_project(parent: u64) -> bool needs { Directory } fails { std.os.Errno } {
+    let dir = Directory.open(parent, ".")
+    if dir == 0 { fail std.os.Errno { code: 5 } }
+    defer Directory.close(dir)
+    let buf = std.bytes.Bytes.zeroed(1024)
+    let meta: Vec<u64> = [0, 0]
+    loop {
+        let n = Directory.next(dir, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, 2))
+        if n == 0 { return false }
+        if n < 0 { fail std.os.Errno { code: 5 } }
+        if meta[0] != 1 { continue }
+        let name = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+            std.Malformed { .. } => { fail std.os.Errno { code: 5 } },
+        }
+        if suffix_matches(name, ".csproj") || suffix_matches(name, ".vbproj") || suffix_matches(name, ".fsproj") {
+            return file(parent, name)?
+        }
+    }
 }
 
 // Adapted from Mole's purge_shared.sh and project.sh (Tw93 and contributors,
@@ -96,6 +138,14 @@ priv fn discover(parent: u64, dir: u64, name: str) -> Option<Task> needs { Direc
         .Zig => file(parent, "build.zig")?,
         .Terraform => file(parent, "terragrunt.hcl")?,
         .Composer => file(parent, "composer.json")? && file(parent, "composer.lock")? && file(dir, "autoload.php")?,
+        .Dotnet => {
+            if !dotnet_project(parent)? { return .Some(Task.Discover) }
+            subdir(dir, "Debug") || subdir(dir, "Release") ||
+            (name == "obj" && file(dir, "project.assets.json")?)
+        },
+        .Coverage => file(dir, "lcov.info")? || file(dir, "coverage-final.json")? ||
+            file(dir, "coverage.xml")? || subdir(dir, "lcov-report"),
+        .Xcode => file(dir, "info.plist")? || subdir(dir, "Build"),
         .Other => { return .Some(Task.Discover) },
     }
     // Do not mistake packages inside an unverified artifact for projects.
@@ -176,6 +226,9 @@ priv fn walk(dir: u64, path: str, task: Task, depth: u64, mut report: Report) ->
         if meta[0] == 2 {
             if task is .Discover | .Apps | .Installer | .Large(_) && (git_entry(name) || name == ".sweep-quarantine") { continue }
             let child_path = join(path, name)
+            if task is .Discover && name == "DerivedData" &&
+                (child_path == "Library/Developer/Xcode/DerivedData" ||
+                 child_path.ends_with("/Library/Developer/Xcode/DerivedData")) { continue }
             let planned = if task is .Caches(offset) {
                 let .Some(choice) = cache_task(child_path[offset..], offset) else { continue }
                 choice
