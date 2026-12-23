@@ -57,7 +57,15 @@ The [reference workflow](.github/workflows/reference.yml) runs the five upstream
 | 60 | 10 | 2.205 | 2.206 | 477.343 |
 | 3 | 2,000 | 8.260 | 8.256 | 124.200 |
 
-Mole timings include starting Bash, sourcing the module and running `scan_purge_targets` with `MO_USE_FIND=1`. Sweep includes startup and JSON output. These fixtures exercise shared discovery rules only. Mole supports many more rules. The measurements do not establish macOS performance, full purge parity or any comparison to Mole’s interactive analyzer.
+[macOS 15 raw samples](benchmarks/macos.csv) from [the same checks on GitHub Actions](https://github.com/iarmankhan/sweep/actions/runs/51299803361), also in milliseconds.
+
+| Projects | Files per artifact | Sweep scan | Sweep analyze | Mole discovery via find |
+| ---: | ---: | ---: | ---: | ---: |
+| 3 | 10 | 4.262 | 3.876 | 582.795 |
+| 60 | 10 | 8.465 | 7.888 | 5115.510 |
+| 3 | 2,000 | 13.559 | 13.657 | 480.168 |
+
+Mole timings include starting Bash, sourcing the module and running `scan_purge_targets` with `MO_USE_FIND=1`. Sweep includes startup and JSON output. These fixtures exercise shared discovery rules only. Mole supports many more rules. The measurements do not establish general performance on real developer trees, full purge parity or any comparison to Mole’s interactive analyzer.
 
 ## License
 
