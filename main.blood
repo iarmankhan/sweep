@@ -143,6 +143,7 @@ priv struct Report {
     identities: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>(),
     review_only: Vec<str> = [],
     incomplete_review: bool = false,
+    entry_hints: Map<str, str> = Map.new<str, str>(),
     overview_mounts: Map<str, u64> = Map.new<str, u64>(),
     overview_labels: Map<str, str> = Map.new<str, str>(),
     mode: str,

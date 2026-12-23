@@ -85,6 +85,16 @@ priv fn access_time(seconds: u64) -> str {
     std.time.format_rfc3339(std.time.Timestamp { ns: seconds.to_i64() * 1000000000 })
 }
 
+// Match Mole’s coarse last-access labels. A timestamp is a display hint,
+// never a reason to consider a file safe to remove.
+priv fn unused_time(access: u64, now: u64) -> str {
+    if access == 0 || access >= now { return "" }
+    let days = (now-access)/86400
+    if days < 90 { return "" }
+    if days >= 365 { return ">${days/365}yr" }
+    ">${days/30}mo"
+}
+
 priv fn record_large(path: str, name: str, size: u64, mut files: Vec<FileEntry>) {
     if size < 1048576 || (files.len() == 20 && files[19].size > size) { return }
     for extension in [".go", ".js", ".ts", ".tsx", ".jsx", ".json", ".md", ".txt", ".yml", ".yaml", ".xml",
@@ -144,7 +154,9 @@ priv fn analysis_walk(dir: u64, path: str, device: u64, depth: u64, track_large:
     let agent_version = report.mode == "agent_version"
     let preview_trash = report.mode == "trash_preview"
     let trash = preview_trash || report.mode == "trash_size"
-    let browser_files = depth == 0 && report.mode == "browse" && scan.details && scan.browser_files
+    let browser = depth == 0 && report.mode == "browse" && scan.details
+    let now = if browser { Directory.app_now() } else { 0u64 }
+    let browser_files = browser && scan.browser_files
     let downloads = !scan.explicit && report.mode == "analyze" && depth == 1 && path == join(scan.home, "Downloads")
     let cutoff = if downloads { Directory.download_cutoff() } else { 0u64 }
     if downloads && cutoff == 0 { report.errors += 1 }
@@ -272,7 +284,11 @@ priv fn analysis_walk(dir: u64, path: str, device: u64, depth: u64, track_large:
                 report.identities.insert(join(path, name), [meta[8], meta[7], meta[11], meta[12], meta[13], meta[14]])
             }
             report.items.push(Item { path: join(path, name), bytes: size, is_dir: meta[0] == 2, partial: partial })
-            if scan.details {
+            if browser {
+                let hint = if cleanable && !partial { "cleanable" }
+                    else if meta[0] == 1 { unused_time(meta[4], now) } else { "" }
+                if !hint.is_empty() { report.entry_hints.insert(join(path, name), move hint) }
+            } else if scan.details {
                 scan.entries.push(Entry { name: name.clone(), path: join(path, name), size: scan.measured - before,
                     is_dir: meta[0] == 2, scan_status: if partial { "partial" } else { "complete" },
                     cleanable: cleanable && !partial, last_access: if meta[0] == 1 { access_time(meta[4]) } else { "" } })

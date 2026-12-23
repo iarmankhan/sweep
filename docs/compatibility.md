@@ -20,6 +20,10 @@ The [command map](#command-map) covers accepted arguments and defaults. The [tes
 
 ## Latest development changes
 
+- The interactive analyzer marks recognized build directories and shows coarse last-access ages from 90 days onward when space permits. The labels do not change removal eligibility.
+- On macOS, reviewed browser caches for Ardia, Dia, BrowserOS and Dew can move to quarantine. Sweep checks for activity and profile locks before moving or restoring them. Accounts, offline storage and browser settings remain excluded.
+- Cleanup previews include the Opam download cache, Prisma, OpenCode, pre-commit and Oh My Zsh cache entries. These are review-only. Shell completions remain excluded.
+
 - While the interactive analyzer shows `Scanning…`, press `q` or `Q` to stop the scan and exit the analyzer. Sweep checks for input periodically during traversal. A cancelled scan discards the partial results. JSON and redirected scans keep their existing behavior.
 - For one unmanaged app directly under `~/Applications`, `uninstall --with-data` can offer a separate Trash confirmation for an inactive `~/Library/LaunchAgents/<bundle-id>.plist`. Its label must match the unique bundle ID and its only program must be the app’s executable without arguments. Sweep checks that the job is absent from both the user and GUI launchd domains and rechecks after moving the app. Loaded jobs, unverified plists and LaunchAgents in batch or permanent removals stay in place.
 - `uninstall --permanent --with-data` now offers [reversible data cleanup before permanent bundle removal](#permanent-uninstall).
@@ -102,7 +106,6 @@ The [first RC 25 development build](https://github.com/iarmankhan/sweep/commit/c
 
 ## RC 20 development changes
 
-- Browser cache previews for Ardia, Dia, BrowserOS and Dew report individual caches. Account and offline data stay excluded. These entries are review-only.
 - Explicit analysis resolves paths lexically before opening them. Direct npm and tnpm cache scans include nested sizes without suggesting individual dependency files. Sweep refuses symlink traversal.
 - Installer scans recognize single-disk ZIP64 archives without extracting them. The 50-name matching limit and 8 MiB directory limit still apply.
 - On macOS, status samples the highest active display refresh rate. Unknown and variable modes may leave this value blank.

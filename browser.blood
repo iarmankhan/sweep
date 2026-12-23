@@ -135,6 +135,9 @@ priv fn browse_draw(path: str, report: Report, mut view: BrowseView) needs { Dir
         let room = if width > lead.len()+6 { width-lead.len()-6 } else { 8u64 }
         let suffix = if item.is_dir { "/" } else { "" }
         let shown = browse_label(label, room)
+        if report.entry_hints.lookup(item.path) is .Some(hint) && shown.len()+hint.len()+2 <= room {
+            suffix.push("  ${hint}")
+        }
         if view.device_labels.contains(item.path) { shown = shown.replace("\\u00b7", "·") }
         out.push("${marker}${lead}${shown}${suffix}${reset}\n")
     }

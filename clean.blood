@@ -81,6 +81,8 @@ priv fn clean_children(base: str, relative: str, protected_paths: Vec<str>, mut 
             std.Malformed { .. } => { problem(root, mut report); continue },
         }
         if name.starts_with(".") || protected(name, true) { continue }
+        // Open shells can still autoload functions from this directory.
+        if relative == ".oh-my-zsh/cache" && folded(name) == "completions" { continue }
         if relative == "Library/Caches" && clean_cache_protected(name) { continue }
         if relative == "Library/Caches/pnpm" && (meta[0] != 2 || !pnpm_metadata(name)) { continue }
         if relative == "Library/Logs" {
@@ -174,7 +176,8 @@ priv fn clean_inventory(base: str, protected_paths: Vec<str>, debug: bool, previ
         problem("developer tool home", mut report)
         return report
     }
-    for relative in ["Library/Caches", "Library/Caches/pnpm", "Library/Logs", "Library/Logs/DiagnosticReports"] {
+    for relative in ["Library/Caches", "Library/Caches/pnpm", "Library/Logs", "Library/Logs/DiagnosticReports",
+                     ".oh-my-zsh/cache"] {
         if debug { std.sys.Stdio.eprintln("sweep: checking ${terminal_path(join(base, relative))}") }
         clean_children(base, relative, keep, mut report)
     }
@@ -199,6 +202,7 @@ priv fn clean_inventory(base: str, protected_paths: Vec<str>, debug: bool, previ
         ".local/share/containers/storage/tmp", ".config/gcloud/logs", ".vagrant.d/tmp",
         // Cache roots that may hold live build workers or dependency state.
         ".cache/bazel", ".cache/terraform", ".cache/gitlab-runner",
+        ".opam/download-cache", ".cache/prisma", ".cache/opencode", ".cache/pre-commit",
     ] {
         clean_folder(join(base, relative), keep, mut report)
     }
@@ -290,32 +294,23 @@ priv fn split_browser_caches(base: str, keep: Vec<str>, mut report: Report) need
     let caches = join(base, "Library/Caches")
     let support = join(base, "Library/Application Support")
     for app in ["Ardia", "Dia", "BrowserOS", "Dew"] {
-        let folder = match app {
-            "Ardia" => "com.ardia.browser/Chromium",
-            "Dia" => "Dia/User Data",
-            _ => app.clone(),
-        }
+        let folder = browser_folder(app)
         let http = join(caches, folder)
         let data = join(support, folder)
         if Directory.probe(http) != 1 && Directory.probe(data) != 1 { continue }
-        if std.os.macos() && Directory.login_home(base) == 1 && Directory.editor_idle(app) != 1 { continue }
+        if std.os.macos() && Directory.login_home(base) == 1 && !cache_processes_idle(app) { continue }
+        if !browser_unlocked(base, folder) { continue }
         if app == "Dew" {
             clean_folder(join(http, "fsCachedData"), keep, mut report)
             continue
         }
-        // Chromium also creates dangling lock symlinks. Any lock or failure
-        // to verify its absence suppresses both sides of the profile.
-        if Directory.probe(join(data, "SingletonLock")) != 0 { continue }
         let scope = if app == "Ardia" { ProfileScope.Ardia } else { ProfileScope.Chromium }
-        profile_caches(http, ["Cache", "Code Cache"], scope, keep, mut report)
-        profile_caches(data, ["GPUCache", "DawnGraphiteCache", "DawnWebGPUCache"], scope, keep, mut report)
-        let roots: Vec<str> = ["GraphiteDawnCache", "component_crx_cache"]
-        if app != "Ardia" { roots.push("GPUPersistentCache") }
-        if app != "BrowserOS" { roots.push("extensions_crx_cache") }
-        else {
-            for leaf in ["ShaderCache", "GrShaderCache", "Crashpad/completed"] { roots.push(leaf.clone()) }
+        profile_caches(http, browser_leaves(true), scope, keep, mut report, data)
+        profile_caches(data, browser_leaves(false), scope, keep, mut report, http)
+        for leaf in browser_roots(app) {
+            if leaf == "Crashpad/completed" && Directory.probe(join(data, "Crashpad/SingletonLock")) != 0 { continue }
+            clean_folder(join(data, leaf), keep, mut report)
         }
-        for leaf in roots { clean_folder(join(data, leaf), keep, mut report) }
     }
 }
 
@@ -355,7 +350,7 @@ priv fn agent_browser_caches(base: str, keep: Vec<str>, mut report: Report) need
 @derive(Copy)
 priv enum ProfileScope { All, Chromium, Ardia, T3, Playwright }
 
-priv fn profile_caches(path: str, leaves: Vec<str>, scope: ProfileScope, keep: Vec<str>, mut report: Report) needs { Directory, std.sys.Stdio } {
+priv fn profile_caches(path: str, leaves: Vec<str>, scope: ProfileScope, keep: Vec<str>, mut report: Report, sibling: str = "") needs { Directory, std.sys.Stdio } {
     let dir = Directory.open(0, path)
     if dir == 0 {
         if Directory.probe(path) < 0 { problem(path, mut report) }
@@ -373,13 +368,11 @@ priv fn profile_caches(path: str, leaves: Vec<str>, scope: ProfileScope, keep: V
             std.Malformed { .. } => { problem(path, mut report); continue },
         }
         if profile.starts_with(".") || protected(profile, true) { continue }
-        if (scope is .Chromium || scope is .Ardia) && profile != "Default" {
-            if scope is .Ardia && profile.starts_with("Profile p-") {
-                if positive(profile[10..]) == 0 { continue }
-            } else if !profile.starts_with("Profile ") || positive(profile[8..]) == 0 { continue }
-        }
+        if (scope is .Chromium || scope is .Ardia) && !browser_profile(profile, scope is .Ardia) { continue }
         if scope is .T3 && !profile.starts_with("t3code-preview-") { continue }
         let root = join(path, profile)
+        if (scope is .Chromium || scope is .Ardia) && Directory.probe(join(root, "SingletonLock")) != 0 { continue }
+        if !sibling.is_empty() && Directory.probe(join(sibling, "${profile}/SingletonLock")) != 0 { continue }
         if scope is .Playwright {
             if !profile.starts_with("mcp-") { continue }
             root = join(root, "Default")

@@ -192,6 +192,11 @@ def check_clean(home):
         home / ".sonar/cache": 29,
         home / ".cache/zig": 30,
         home / ".cache/bazel": 31,
+        home / ".opam/download-cache": 43,
+        home / ".cache/prisma": 44,
+        home / ".cache/opencode": 45,
+        home / ".cache/pre-commit": 46,
+        home / ".oh-my-zsh/cache/compiled": 47,
         caches / "Dew/fsCachedData": 35,
         caches / "com.ardia.browser/Chromium/Profile p-12/Cache": 36,
         support / "com.ardia.browser/Chromium/Default/GPUCache": 37,
@@ -262,6 +267,8 @@ def check_clean(home):
         caches / "ms-playwright-mcp/mcp-linked/Default/Cache/private",
         home / ".cache/chrome-devtools-mcp/chrome-profile/Default/Local Storage/db",
         home / ".sonar/ssl/keystore", home / ".github/cache/.git/config",
+        home / ".oh-my-zsh/cache/completions/_gh", home / ".opam/default/bin/ocaml",
+        home / ".local/share/opencode/snapshot/state", home / ".local/share/opencode/log/session.jsonl",
         caches / "pnpm/metadata-backup/state", caches / "pnpm/metadata-v1.3-copy/state",
         home / ".npm/_npx/tool", home / ".tnpm/_npx/tool",
         home / ".mix/archives/installed", home / ".hex/cache/keep",
@@ -309,6 +316,10 @@ def check_clean(home):
     checked.update(package_caches)
     if sys.platform == "darwin":
         checked.update(editors | guarded_caches)
+        checked.update({caches / "Dew/fsCachedData", caches / "com.ardia.browser/Chromium/Profile p-12/Cache",
+                        support / "com.ardia.browser/Chromium/Default/GPUCache", caches / "Dia/User Data/Profile 2/Code Cache",
+                        support / "Dia/User Data/GPUPersistentCache", support / "Dia/User Data/Profile 2/DawnWebGPUCache",
+                        caches / "BrowserOS/Default/Cache", support / "BrowserOS/Crashpad/completed"})
         checked.update({support / "Slack/Cache", support / "obsidian/Cache",
                         support / "vesktop/sessionData/Code Cache", support / "Microsoft/Teams/GPUCache"})
     assert eligible == checked, eligible
@@ -316,9 +327,10 @@ def check_clean(home):
                    profile / "extensions_crx_cache", home / ".gemini/tmp", partitions / "dev/IndexedDB", partitions / "test/Service Worker/CacheStorage",
                    partitions / "keep/Cache", home / ".docker/buildx/instances", home / ".dartServer/plugins",
                    home / "Library/Arduino15/packages", home / ".nuget/packages", home / ".local/share/NuGet/plugin-cache",
-                   support / "Slack/Local Storage", caches / "BrowserOS/Default/Cache", support / "Dia/User Data/GPUPersistentCache",
+                   support / "Slack/Local Storage", caches / "BrowserOS/Other/Cache", caches / "Dew/Accounts",
                    caches / "pnpm/dlx", caches / "pnpm/metadata-v1.3-copy", home / ".tnpm/_npx",
                    home / ".sonar", home / ".sonar/ssl", home / ".github/cache", home / ".hex/cache",
+                   home / ".cache/opencode", home / ".oh-my-zsh/cache/compiled",
                    caches / "Codex/Default/Cache", support / "t3code-v2/Partitions/t3code-preview-demo/Cache",
                    home / ".kube/cache", home / ".kube/cache/oidc-login", caches / "pdm/packages",
                    home / ".cache/poetry/virtualenvs", home / ".expo", caches / "Example", support / "Code/Code Cache", support / "Claude/logs",
@@ -358,6 +370,13 @@ def check_clean(home):
     assert not locked["errors"] and not any("BrowserOS/" in row["path"] for row in locked["items"])
     assert not any("antigravity-browser-profile/" in row["path"] for row in locked["items"])
     assert snapshot(home) == protected
+    for blocked in (caches / "Dew/SingletonLock", caches / "Dia/User Data/Profile 2/SingletonLock"):
+        blocked.symlink_to("missing")
+        rows = json.loads(subprocess.check_output([BIN, "clean", "-n", "--json"], env=env))["items"]
+        assert not any(blocked.parent in Path(row["path"]).parents for row in rows)
+        if blocked.parent.name == "Profile 2":
+            assert not any("Dia/User Data/Profile 2/" in row["path"] for row in rows)
+        blocked.unlink()
     profile_lock.unlink()
     lock.unlink()
     browser = support / "Chromium"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise DeviceSupport in a private macOS build without observing live processes."""
+"""Exercise DeviceSupport and browser caches in a private macOS build without observing live processes."""
 import json
 import os
 from pathlib import Path
@@ -100,6 +100,40 @@ def check(stage, home):
     assert (old / "payload").read_bytes() == b"data"
 
 
+def check_browser(stage, home):
+    binary = stage / "sweep"
+    env = dict(HOME=str(home), TERM="dumb", PATH="/usr/bin:/bin", MO_NO_OPLOG="1")
+    subprocess.run(["git", "init", "-q", home], check=True, env=env)
+    profile = home / "Library/Caches/com.ardia.browser/Chromium/Profile p-12"
+    cache = profile / "Cache"
+    verify_clean.put(cache / "payload", b"cache")
+    verify_clean.put(profile / "Accounts/session", b"private")
+    lock = home / "Library/Application Support/com.ardia.browser/Chromium/SingletonLock"
+    lock.parent.mkdir(parents=True)
+    command = [binary, "quarantine", cache, "--apply"]
+    for exe in ("/fixture/Ardia.app/Contents/Frameworks/Helper", "/fixture/Ardia Helper", ""):
+        result = subprocess.run(command, env=dict(env, FIXTURE_EXECUTABLE=exe), capture_output=True)
+        assert result.returncode and b"profile lock" in result.stderr, result
+    lock.symlink_to("missing")
+    result = subprocess.run(command, env=env, capture_output=True)
+    assert result.returncode and b"profile lock" in result.stderr, result
+    lock.unlink()
+    subprocess.run(command, env=env, check=True, capture_output=True)
+    assert not cache.exists() and (profile / "Accounts/session").read_bytes() == b"private"
+    [receipt] = json.loads(subprocess.check_output([binary, "history", "--receipts", "--json"], env=env))
+    restore = [binary, "restore", receipt["receipt"], "--apply"]
+    result = subprocess.run(restore, env=dict(env, FIXTURE_EXECUTABLE="/fixture/Ardia"), capture_output=True)
+    assert result.returncode and b"profile lock" in result.stderr and not cache.exists(), result
+    paired_lock = lock.parent / "Profile p-12/SingletonLock"
+    paired_lock.parent.mkdir()
+    paired_lock.symlink_to("missing")
+    result = subprocess.run(restore, env=env, capture_output=True)
+    assert result.returncode and b"profile lock" in result.stderr and not cache.exists(), result
+    paired_lock.unlink()
+    subprocess.run(restore, env=env, check=True, capture_output=True)
+    assert (cache / "payload").read_bytes() == b"cache"
+
+
 if __name__ == "__main__":
     if sys.platform != "darwin" or not os.geteuid():
         raise SystemExit("Run as a non-root macOS user")
@@ -110,4 +144,6 @@ if __name__ == "__main__":
         home.mkdir()
         build(stage, home)
         check(stage, home)
-    print("DeviceSupport retention, restore and synthetic activity guards passed")
+        (home / "busy").unlink()
+        check_browser(stage, home)
+    print("Browser caches, DeviceSupport retention, restore and synthetic activity guards passed")

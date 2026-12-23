@@ -48,6 +48,8 @@ priv fn antigravity_leaves() -> Vec<str> {
 priv fn cache_owner(home: str, path: str) -> str {
     let base = join(home, "")
     if !path.starts_with(base) { return "" }
+    let browser = browser_cache_owner(path[base.len()..])
+    if !browser.is_empty() { return browser }
     let profile = join(home, "${ANTIGRAVITY}/")
     if path.starts_with(profile) && antigravity_leaves().contains(path[profile.len()..]) { return "Antigravity" }
     match path[base.len()..] {
@@ -104,6 +106,7 @@ priv fn cache_processes_idle(owner: str) -> bool needs { Directory } {
         "Arduino" => ["Arduino IDE", "arduino-cli"],
         "docker" => ["docker-buildx", "buildkitd", "buildctl"],
         "Postman" => ["Postman Helper"],
+        "Ardia" | "Dia" | "Dew" | "BrowserOS" => ["${owner} Helper"],
         _ => [],
     }
     helpers.push(owner.clone())
@@ -118,10 +121,15 @@ priv fn cache_owner_idle(home: str, path: str) -> bool needs { Directory, std.sy
 }
 
 priv fn cache_unlocked(home: str, path: str, owner: str) -> bool needs { Directory } {
+    let folder = browser_folder(owner)
+    if !folder.is_empty() && !browser_unlocked(home, folder) { return false }
     if owner == "Antigravity" && path.starts_with(join(home, "${ANTIGRAVITY}/Default/")) &&
        Directory.probe(join(home, "${ANTIGRAVITY}/SingletonLock")) != 0 { return false }
     if owner == "Postman" && Directory.probe(join(home, "Library/Application Support/Postman/SingletonLock")) != 0 { return false }
     let root = picker_parent(path)
+    if !folder.is_empty() && browser_profile(basename(root), owner == "Ardia") {
+        return browser_unlocked(home, join(folder, basename(root)))
+    }
     if Directory.probe(join(root, "SingletonLock")) != 0 { return false }
     if owner == "Vesktop" && Directory.probe(join(picker_parent(root), "SingletonLock")) != 0 { return false }
     true

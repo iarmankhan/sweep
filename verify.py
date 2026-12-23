@@ -366,7 +366,10 @@ def purge_build_outputs(home):
 
 
 def interactive_analyzer(root):
-    put(root / "Alpha/inside", b"alpha")
+    put(root / "Alpha/inside", b"data")
+    old = time.time() - 100 * 86400
+    os.utime(root / "Alpha/inside", (old, time.time()))
+    put(root / "Alpha/node_modules/file", b"x")
     put(root / "Beta/other", b"b" * 10)
     put(root / ".hidden/item", b"x")
     (root / "alias").symlink_to(root / "Alpha")
@@ -389,7 +392,8 @@ def interactive_analyzer(root):
         # A paste in navigation mode must never trigger shortcuts.
         assert b'"Beta"/' in frame(b"\x1b[200~q\x1b[201~")
         assert b'> 2.' in frame(b"\x1b[B")
-        assert b'"inside"' in frame(b"\x1b[C")
+        child = frame(b"\x1b[C")
+        assert b'"inside"  >3mo' in child and b'"node_modules"/  cleanable' in child
         assert b'> 2.' in frame(b"\x1b[D")
         assert b'".hidden"' not in frame(b".")
         assert b'> 1.' in frame(b"s")  # keep Alpha highlighted in name order

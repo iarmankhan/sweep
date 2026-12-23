@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+priv fn browser_folder(owner: str) -> str {
+    match owner {
+        "Ardia" => "com.ardia.browser/Chromium",
+        "Dia" => "Dia/User Data",
+        "BrowserOS" | "Dew" => owner.clone(),
+        _ => "",
+    }
+}
+
+priv fn browser_profile(name: str, ardia: bool) -> bool {
+    if name == "Default" { return true }
+    if ardia && name.starts_with("Profile p-") { return positive(name[10..]) > 0 }
+    name.starts_with("Profile ") && positive(name[8..]) > 0
+}
+
+priv fn browser_roots(app: str) -> Vec<str> {
+    let roots: Vec<str> = ["GraphiteDawnCache", "component_crx_cache"]
+    if app != "Ardia" { roots.push("GPUPersistentCache") }
+    if app != "BrowserOS" { roots.push("extensions_crx_cache") }
+    else {
+        for leaf in ["ShaderCache", "GrShaderCache", "Crashpad/completed"] { roots.push(leaf.clone()) }
+    }
+    roots
+}
+
+// Use the same profile and shared-cache lists for discovery and direct
+// quarantine. A browser's network and GPU caches live in different trees.
+priv fn browser_cache_owner(relative: str) -> str {
+    if relative == "Library/Caches/Dew/fsCachedData" { return "Dew" }
+    let http = "Library/Caches/"
+    let data = "Library/Application Support/"
+    let network = relative.starts_with(http)
+    if !network && !relative.starts_with(data) { return "" }
+    let prefix = if network { http } else { data }
+    for app in ["Ardia", "Dia", "BrowserOS"] {
+        let root = "${prefix}${browser_folder(app)}/"
+        if !relative.starts_with(root) { continue }
+        let tail = relative[root.len()..].clone()
+        if !network && browser_roots(app).contains(tail) { return app.clone() }
+        let parts = tail.split("/")
+        if parts.len() != 2 || !browser_profile(parts[0], app == "Ardia") { return "" }
+        if browser_leaves(network).contains(parts[1]) { return app.clone() }
+    }
+    ""
+}
+
+priv fn browser_leaves(network: bool) -> Vec<str> {
+    if network { ["Cache", "Code Cache"] }
+    else { ["GPUCache", "DawnGraphiteCache", "DawnWebGPUCache"] }
+}
+
+// Chromium lock links can dangle. Only a verified absence is safe.
+priv fn browser_unlocked(home: str, folder: str) -> bool needs { Directory } {
+    Directory.probe(join(home, "Library/Application Support/${folder}/SingletonLock")) == 0 &&
+    Directory.probe(join(home, "Library/Caches/${folder}/SingletonLock")) == 0
+}
+
+priv fn browser_restore_ready(home: str, path: str) -> bool needs { Directory } {
+    let owner = cache_owner(home, path)
+    browser_folder(owner).is_empty() || (cache_unlocked(home, path, owner) && cache_processes_idle(owner))
+}
