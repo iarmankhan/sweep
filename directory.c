@@ -210,7 +210,7 @@ int32_t sweep_cwd_valid(void) {
 int32_t sweep_flush_allowed(void) {
 #ifdef __APPLE__
     struct ifaddrs *interfaces;
-    if (geteuid() != 0 || getifaddrs(&interfaces)) return 0;
+    if (getifaddrs(&interfaces)) return 0;
     int allowed = 1;
     for (struct ifaddrs *it = interfaces; it; it = it->ifa_next) {
         if ((it->ifa_flags & IFF_UP) && (it->ifa_flags & IFF_POINTOPOINT)) {

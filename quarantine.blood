@@ -91,9 +91,10 @@ priv struct Origin {
     folder: Vec<u64>,
 }
 
-priv fn place(home: u64, base: str, path: str, apply: bool, unattended: bool, selected: Vec<u64>) -> u8 needs { Directory, Quarantine, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn place(home: u64, base: str, path: str, apply: bool, unattended: bool, selected: Vec<u64>) -> u8 needs { Directory, Quarantine, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     let .Some(rules) = configured_paths(base, true) else { return refuse("cannot verify protection rules") }
-    if excluded(path, rules) { return refuse("protected by whitelist") }
+    let .Some(keep) = tool_protections(rules) else { return refuse("invalid developer tool home") }
+    if excluded(path, keep) { return refuse("protected by whitelist or developer tool home") }
     let .Some(a) = artifact(base, path) else { return refuse("expected an absolute path to a supported artifact") }
     if base == path || base.starts_with("${path}/") { return refuse("artifact contains the home directory") }
     let parent = Directory.open(0, a.parent)
@@ -117,6 +118,7 @@ priv fn place(home: u64, base: str, path: str, apply: bool, unattended: bool, se
     if Quarantine.untracked(a.parent, a.name) != 1 { return refuse("tracked files or Git status unavailable") }
     if Quarantine.idle(path) != 1 { return refuse("artifact is in use or lsof could not verify it") }
     if unattended && !agents_clear(base, a.parent) { return refuse("cannot verify LaunchAgent references") }
+    if !editor_idle(base, path) { return refuse("close the editor or verify its process state before moving this cache") }
     let status = Quarantine.store(home, if apply { 1 } else { 0 })
     if status < 0 { return refuse("unsafe quarantine location") }
     if !apply {
@@ -138,8 +140,10 @@ priv fn place(home: u64, base: str, path: str, apply: bool, unattended: bool, se
     let receipt = Origin { ticket: ticket.clone(), leaf: a.name.clone(), path: path.clone(), project: project.clone(), artifact: data.clone(), folder: id.clone() }
     let location = "${base}/${STORE}/${ticket}"
     if Quarantine.write(folder, std.json.encode(receipt)) != 1 { return refuse("could not save receipt before moving") }
-    if !pinned(a.parent, project, 0) || !pinned(location, id, 1) ||
-        Quarantine.relocate(parent, a.name, folder, "data", data) != 1 {
+    let .Some(latest) = configured_paths(base, true) else { return refuse("cannot recheck protections") }
+    let .Some(current) = tool_protections(latest) else { return refuse("cannot recheck developer homes") }
+    if excluded(path, current) || !pinned(a.parent, project, 0) || !pinned(location, id, 1) ||
+        !editor_idle(base, path) || Quarantine.relocate(parent, a.name, folder, "data", data) != 1 {
         return refuse("source changed or atomic quarantine failed")
     }
     std.sys.Stdio.write_out("Quarantined ${terminal_path(path)}\nReceipt: ${terminal_path(location)}\n")?
@@ -219,6 +223,9 @@ priv fn quarantine(command: str, path: str, apply: bool, unattended: bool, selec
     defer Directory.close(home)
     if snapshot(home, 0).is_none() { return refuse("unsafe HOME permissions") }
     if command == "quarantine" { return place(home, base, path, apply, unattended, selected)? }
+    if command == "restore" && path.starts_with("/Volumes/") && !path.starts_with(join(base, "")) {
+        return external_restore(path, apply)?
+    }
     if command == "restore" || command == "trash" { return release_payload(home, base, path, apply, command == "trash")? }
     refuse("unknown operation")
 }

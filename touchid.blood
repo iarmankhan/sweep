@@ -52,7 +52,7 @@ priv fn touch_command(opts: Options) -> u8 needs { Directory, std.sys.Env, std.s
     if opts.json || opts.words.len() > 1 { return usage_error("expected touchid [status|enable|disable]") }
     let op = if opts.words.is_empty() { "" } else { opts.words[0].clone() }
     if !op.is_empty() && op != "status" && op != "enable" && op != "disable" { return usage_error("unknown touchid command") }
-    let fixture = (std.sys.Env.var("MOLE_TEST_MODE") ?? "") == "1" && !(std.sys.Env.var("MOLE_PAM_SUDO_FILE") ?? "").is_empty()
+    let fixture = (std.os.current_euid() ?? 0u32) != 0 && (std.sys.Env.var("MOLE_TEST_MODE") ?? "") == "1" && !(std.sys.Env.var("MOLE_PAM_SUDO_FILE") ?? "").is_empty()
     let primary = if fixture { std.sys.Env.var("MOLE_PAM_SUDO_FILE") ?? "" } else { "/private/etc/pam.d/sudo" }
     let overlay = if fixture { std.sys.Env.var("MOLE_PAM_SUDO_LOCAL_FILE") ?? "" } else { "/private/etc/pam.d/sudo_local" }
     if !fixture && !std.os.macos() { return refuse("Touch ID status requires macOS") }

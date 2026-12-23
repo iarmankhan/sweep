@@ -12,7 +12,7 @@ priv fn clean_cache_protected(name: str) -> bool {
         if lower.starts_with(prefix) { return true }
     }
     match lower {
-        "google" | "firefox" | "bravesoftware" | "chromium" | "com.apple.safari" |
+        "google" | "microsoft edge" | "firefox" | "bravesoftware" | "chromium" | "com.apple.safari" |
         "com.ardia.browser" | "dew" | "com.dewbrowser.macos" | "mbx" | "mise" |
         "homebrew" | "typescript" | "deno" | "kitty" | "llama.cpp" | "buzz" |
         "pypoetry" | "org.r-project.r" | "pnpm" | "pdm" | "tealdeer" | "tlrc" |
@@ -80,20 +80,34 @@ priv fn clean_children(base: str, relative: str, protected_paths: Vec<str>, mut 
     }
 }
 
-priv fn clean_inventory(base: str, protected_paths: Vec<str>, debug: bool) -> Report needs { Directory, std.sys.Stdio, std.sys.Env } {
-    let report = Report { mode: "clean" }
+priv fn tool_protections(protected_paths: Vec<str>) -> Option<Vec<str>> needs { std.sys.Env, Directory } {
     let keep = protected_paths.clone()
     for variable in ["DENO_DIR", "CARGO_HOME", "RUSTUP_HOME"] {
         let .Some(raw) = std.os.env_bytes(variable) else { continue }
         if raw.len() == 0 { continue }
         let value = try { raw.to_str()? } catch {
-            std.Malformed { .. } => { problem(variable, mut report); return report },
+            std.Malformed { .. } => { return .None },
         }
         if !value.starts_with("/") || value.contains("/../") || value.ends_with("/..") || value.contains("/./") || value.ends_with("/.") || value.contains("//") {
-            problem(variable, mut report)
-            return report
+            return .None
         }
+        let buf = std.bytes.Bytes.zeroed(4096)
+        let n = Directory.canonical(value, mut buf.slice_mut(0, 4096))
+        if n <= 0 { return .None }
+        let target = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+            std.Malformed { .. } => { return .None },
+        }
+        if target != value { keep.push(target.clone()) }
         keep.push(value)
+    }
+    .Some(keep)
+}
+
+priv fn clean_inventory(base: str, protected_paths: Vec<str>, debug: bool) -> Report needs { Directory, std.sys.Stdio, std.sys.Env } {
+    let report = Report { mode: "clean" }
+    let .Some(keep) = tool_protections(protected_paths) else {
+        problem("developer tool home", mut report)
+        return report
     }
     for relative in ["Library/Caches", "Library/Logs", "Library/Logs/DiagnosticReports"] {
         if debug { std.sys.Stdio.eprintln("sweep: checking ${terminal_path(join(base, relative))}") }
@@ -115,13 +129,54 @@ priv fn clean_inventory(base: str, protected_paths: Vec<str>, debug: bool) -> Re
     ] {
         clean_folder(join(base, relative), keep, mut report)
     }
-    for app in ["Code", "Code - Insiders", "Cursor", "Windsurf", "Qoder", "Claude", "Codex", "Figma"] {
+    for app in editor_names() {
         let support = join(base, "Library/Application Support/${app}")
-        for leaf in ["Cache", "Code Cache", "GPUCache", "CachedData", "DawnWebGPUCache", "DawnGraphiteCache", "logs"] {
+        for leaf in editor_cache_names() {
             clean_folder(join(support, leaf), keep, mut report)
         }
     }
+    browser_caches(base, keep, mut report)
     report.review_only = orphan_review(base, keep)
     rank(mut report)
     report
+}
+
+priv fn editor_names() -> Vec<str> {
+    ["Code", "Code - Insiders", "Cursor", "Windsurf", "Qoder", "Claude"]
+}
+
+priv fn editor_cache_names() -> Vec<str> {
+    ["Cache", "Code Cache", "GPUCache", "CachedData", "CachedExtensionVSIXs", "DawnWebGPUCache", "DawnGraphiteCache", "logs"]
+}
+
+// Inspect only cache leaves inside recognized profiles. Bookmarks, cookies,
+// sessions, offline data and extensions never enter the candidate inventory.
+priv fn browser_caches(base: str, keep: Vec<str>, mut report: Report) needs { Directory, std.sys.Stdio } {
+    for browser in ["Google/Chrome", "BraveSoftware/Brave-Browser", "Microsoft Edge", "Chromium"] {
+        for parent in ["Library/Application Support", "Library/Caches"] {
+            let path = join(join(base, parent), browser)
+            let dir = Directory.open(0, path)
+            if dir == 0 {
+                if Directory.probe(path) < 0 { problem(path, mut report) }
+                continue
+            }
+            defer Directory.close(dir)
+            let buf = std.bytes.Bytes.zeroed(1024)
+            let meta: Vec<u64> = [0,0]
+            loop {
+                let n = Directory.next(dir, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, 2))
+                if n == 0 { break }
+                if n < 0 { problem(path, mut report); if n == -2 { break }; continue }
+                if meta[0] != 2 { continue }
+                let profile = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+                    std.Malformed { .. } => { problem(path, mut report); continue },
+                }
+                if profile != "Default" && !(profile.starts_with("Profile ") && positive(profile[8..]) > 0) { continue }
+                let root = join(path, profile)
+                for leaf in ["Cache", "Code Cache", "GPUCache", "DawnCache", "GrShaderCache", "GraphiteDawnCache"] {
+                    clean_folder(join(root, leaf), keep, mut report)
+                }
+            }
+        }
+    }
 }

@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 
 from verify import BIN, put, snapshot
+from verify_quarantine import interact
 
 
 def check_external(home):
@@ -55,7 +56,14 @@ def check_external(home):
     preview({stage: 3, ds: 4})
     rules.write_text("# mole_whitelist_format=2\nDS_STORE\n")
     preview({stage: 3, apple: 2})
+    # Finder can leave zero-byte metadata. Keep it selectable, and never
+    # inventory previously quarantined data as another cleanup candidate.
+    put(disk / "docs/._empty")
+    put(disk / ".sweep-quarantine/old/data/._keep", b"private")
+    preview({stage: 3, apple: 2, "docs/._empty": 0})
     before = snapshot(home)
+    # A fixture override cannot authorize writes, even in a terminal.
+    interact(home, env, ("clean", "--external", target), [])
     for args in [[home], [link], [link / "alias"], [target / "docs"], [target, "--yes"],
                  [target, "--apply"]]:
         result = subprocess.run([BIN, "clean", "--external", *args], env=env, capture_output=True)

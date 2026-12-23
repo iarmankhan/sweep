@@ -2,49 +2,65 @@
 namespace sweep
 
 @derive(Copy)
-priv struct ExternalPolicy { device: u64, deadline: u64, ds: bool, apple: bool }
+priv struct ExternalPolicy { device: u64, deadline: u64, ds: bool, apple: bool, strict: bool = false }
+
+priv fn external_system(name: str) -> bool {
+    match folded(name) {
+        ".trashes" | ".spotlight-v100" | ".fseventsd" | ".documentrevisions-v100" |
+        ".appinstallationstaging" | ".sweep-quarantine" => true,
+        _ => false,
+    }
+}
+
+// Keep zero-length metadata rows. A zero-byte file can still be selected.
+priv fn external_add(path: str, bytes: u64, directory: bool, mut report: Report) needs { std.sys.Stdio } {
+    if bytes == 0 { report.items.push(Item { path: path.clone(), bytes: 0, is_dir: directory }) }
+    else { clean_add(path, bytes, directory, mut report) }
+}
 
 priv fn external_tree(dir: u64, path: str, policy: ExternalPolicy, rules: Vec<str>, depth: u64, temporary: bool, mut report: Report) -> u64 needs { Directory, std.sys.Stdio } {
     let buf = std.bytes.Bytes.zeroed(1024)
-    let meta: Vec<u64> = [0, 0]
+    let meta: Vec<u64> = [0,0,0,0,0,0,0,0,0,0]
+    let fields = if policy.strict { 10u64 } else { 2u64 }
     let total = 0u64
     loop {
         if report.errors > 0 { break }
         if Directory.clock_ms() >= policy.deadline { problem(path, mut report); break }
-        let n = Directory.next(dir, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, 2))
+        let n = Directory.next(dir, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, fields))
         if n == 0 { break }
-        if n < 0 { problem(path, mut report); break }
+        if n < 0 || (policy.strict && meta[9] != 1) { problem(path, mut report); break }
         if meta[0] == 0 { continue }
         let name = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
             std.Malformed { .. } => { problem(path, mut report); break },
         }
         let target = join(path, name)
+        if policy.strict && (protected(name, true) || external_system(name)) { problem(target, mut report); break }
         if meta[0] == 1 {
             if temporary {
                 if meta[1] > 18446744073709551615u64 - total { problem(target, mut report); break }
                 total += meta[1]
             } else if ((policy.ds && name == ".DS_Store") || (policy.apple && name.starts_with("._"))) && !excluded(target, rules) {
-                clean_add(target, meta[1], false, mut report)
+                external_add(target, meta[1], false, mut report)
             }
             continue
         }
-        if depth == 0 && (name == ".Trashes" || name == ".Spotlight-V100" || name == ".fseventsd" ||
-            name == ".DocumentRevisions-V100" || name == ".AppInstallationStaging") { continue }
+        if depth == 0 && external_system(name) { continue }
         let staging = depth == 0 && name == ".TemporaryItems"
         if staging && excluded(target, rules) { continue }
         if !temporary && !staging && !policy.ds && !policy.apple { continue }
         if depth >= 128 { problem(target, mut report); break }
         let child = Directory.open(dir, name)
         if child == 0 {
+            if staging { continue }
             problem(target, mut report)
             break
         }
         defer Directory.close(child)
         let device = Directory.device(child)
         if device == 0 { problem(target, mut report); break }
-        if device != policy.device { continue }
+        if device != policy.device { if policy.strict { problem(target, mut report); break }; continue }
         let size = external_tree(child, target, policy, rules, depth + 1, temporary || staging, mut report)
-        if staging { clean_add(target, size, true, mut report) }
+        if staging { external_add(target, size, true, mut report) }
         else if temporary {
             if size > 18446744073709551615u64 - total { problem(target, mut report); break }
             total += size
@@ -85,13 +101,211 @@ priv fn external_inventory(volume: str, base: str, protected_paths: Vec<str>) ->
     }
     // Before Mole format 2, both metadata classes were always protected.
     let .Some(config) = setting(base, "mole", 1) else { problem(base, mut report); return report }
-    let split = for line in config.text.lines() {
-        if line.trim() == "# mole_whitelist_format=2" { break true }
-    } else { false }
+    let split = metadata_enabled(config)
     let policy = ExternalPolicy { device: device, deadline: Directory.clock_ms() + 15000, ds: split && !disabled(protected_paths, "DS_STORE"),
         apple: split && !disabled(protected_paths, "FINDER_METADATA") }
     let _ = external_tree(dir, volume, policy, protected_paths, 0, false, mut report)
     if report.errors > 0 { return Report { mode: "clean", errors: report.errors } }
     rank(mut report)
     report
+}
+
+// A fixture path is valid for discovery only. Reconstruct the root from
+// the approved mount namespace for every live operation, including restore.
+priv fn external_root(path: str) -> bool {
+    physical(path) && path == join("/Volumes", basename(path))
+}
+
+priv fn external_target(volume: str, path: str) -> bool {
+    if !physical(path) || !path.starts_with(join(volume, "")) { return false }
+    let relative = path[volume.len()+1..].clone()
+    let parts = relative.split("/")
+    if external_system(parts[0]) { return false }
+    if folded(parts[0]) == ".temporaryitems" { return path == join(volume, ".TemporaryItems") }
+    let leaf = basename(path)
+    leaf == ".DS_Store" || leaf.starts_with("._")
+}
+
+// Save paths relative to the mount, since macOS may assign a different
+// device number and suffix the volume name when it is reconnected.
+@derive(std.Json)
+priv struct ExternalReceipt { uuid: str, root: Vec<u64>, origin: Origin }
+
+priv fn external_id(root: u64) -> Option<str> needs { Directory } {
+    let buf = std.bytes.Bytes.zeroed(32)
+    if Directory.external_uuid(root, mut buf.slice_mut(0, 32)) != 1 { return .None }
+    try { .Some(buf.to_str()?) } catch { std.Malformed { .. } => .None, }
+}
+
+priv fn external_rebind(record: ExternalReceipt, uuid: str, root: Vec<u64>, volume: str) -> Option<Origin> {
+    if !valid_ticket(uuid) || record.uuid != uuid || record.root.len() != 6 || root.len() != 6 ||
+        record.root[1] != root[1] { return .None }
+    let origin = record.origin.clone()
+    if origin.path.is_empty() || origin.path.starts_with("/") { return .None }
+    origin.path = join(volume, origin.path)
+    if !external_target(volume, origin.path) || basename(origin.path) != origin.leaf { return .None }
+    for stamp in [origin.project.clone(), origin.artifact.clone(), origin.folder.clone()] {
+        if stamp.len() != 6 || stamp[0] != record.root[0] { return .None }
+    }
+    origin.project[0] = root[0]
+    origin.artifact[0] = root[0]
+    origin.folder[0] = root[0]
+    .Some(origin)
+}
+
+priv fn external_stamp(parent: u64, name: str, path: str, directory: bool, device: u64) -> Option<Vec<u64>> needs { Directory, Quarantine, std.sys.Stdio } {
+    let stamp: Vec<u64> = [0,0,0,0,0,0]
+    if Quarantine.candidate(parent, name, path, if directory { 1 } else { 0 }, mut stamp.items.slice_mut(0, 6)) != 1 ||
+        stamp[0] != device { return .None }
+    if directory {
+        let dir = Directory.open(parent, name)
+        if dir == 0 { return .None }
+        defer Directory.close(dir)
+        let report = Report { mode: "clean" }
+        let policy = ExternalPolicy { device: device, deadline: Directory.clock_ms()+15000, ds: false, apple: false, strict: true }
+        let _ = external_tree(dir, path, policy, [], 1, true, mut report)
+        if report.errors > 0 || !same(dir, stamp, 0) { return .None }
+    }
+    .Some(stamp)
+}
+
+priv fn external_place(root: u64, root_id: Vec<u64>, uuid: str, volume: str, item: Item, base: str) -> u8 needs { Directory, Quarantine, std.sys.Stdio } fails { std.sys.IoError } {
+    if !external_target(volume, item.path) { return refuse("protected external path") }
+    let leaf = basename(item.path)
+    let parent_path = item.path[..item.path.len()-leaf.len()-1].clone()
+    let parent = Directory.open(0, parent_path)
+    if parent == 0 { return refuse("cannot open original directory") }
+    defer Directory.close(parent)
+    let .Some(project) = snapshot(parent, 0) else { return refuse("unsafe external directory") }
+    if root_id[0] != project[0] { return refuse("nested mounts are protected") }
+    let .Some(data) = external_stamp(parent, leaf, item.path, item.is_dir, root_id[0]) else {
+        return refuse("unsafe, protected or busy external item")
+    }
+    if Quarantine.untracked(parent_path, leaf) != 1 { return refuse("tracked item or unavailable Git status") }
+    if answer("Quarantine ${terminal_path(item.path)} on the same volume? Type yes to confirm > ")? != "yes" { return 0 }
+    let .Some(check) = external_stamp(parent, leaf, item.path, item.is_dir, root_id[0]) else { return refuse("selection unavailable") }
+    if check != data || !pinned(parent_path, project, 0) || !pinned(volume, root_id, 0) ||
+        (external_id(root) ?? "") != uuid || Directory.external_writable(root) != 1 { return refuse("selection or volume changed") }
+
+    // Re-read both protection lists and the format marker after the prompt.
+    let .Some(rules) = configured_paths(base, true) else { return refuse("cannot verify protection rules") }
+    let .Some(config) = setting(base, "mole", 1) else { return refuse("cannot verify external settings") }
+    if excluded(item.path, rules) || (!item.is_dir && (!metadata_enabled(config) ||
+        disabled(rules, if leaf == ".DS_Store" { "DS_STORE" } else { "FINDER_METADATA" }))) {
+        return refuse("external protections changed")
+    }
+
+    if Quarantine.store(root, 1) != 1 { return refuse("unsafe external quarantine") }
+    let store = Directory.open(root, STORE)
+    if store == 0 { return refuse("cannot open external quarantine") }
+    defer Directory.close(store)
+    if Directory.device(store) != root_id[0] || snapshot(store, 1).is_none() { return refuse("unsafe external quarantine") }
+    let buf = std.bytes.Bytes.zeroed(32)
+    if Quarantine.new_ticket(store, mut buf.slice_mut(0, 32)) != 1 { return refuse("cannot create external receipt") }
+    let ticket = try { buf.to_str()? } catch { std.Malformed { .. } => { return refuse("invalid receipt") }, }
+    let folder = Directory.open(store, ticket)
+    if folder == 0 { return refuse("cannot open external receipt") }
+    defer Directory.close(folder)
+    let .Some(id) = snapshot(folder, 1) else { return refuse("unsafe external receipt") }
+    let origin = Origin { ticket: ticket.clone(), leaf: leaf.clone(), path: item.path[volume.len()+1..].clone(),
+        project: project.clone(), artifact: data.clone(), folder: id.clone() }
+    let receipt = ExternalReceipt { uuid: uuid.clone(), root: root_id.clone(), origin: move origin }
+    let location = "${volume}/${STORE}/${ticket}"
+    if id[0] != root_id[0] || Quarantine.write(folder, std.json.encode(receipt)) != 1 { return refuse("cannot save external receipt") }
+    if Quarantine.untracked(parent_path, leaf) != 1 || !pinned(volume, root_id, 0) ||
+        !pinned(parent_path, project, 0) || !pinned(location, id, 1) ||
+        Quarantine.relocate(parent, leaf, folder, "data", data) != 1 { return refuse("selection changed or external move failed") }
+    std.sys.Stdio.write_out("Quarantined ${terminal_path(item.path)}. Space is still in use.\nRestore receipt: ${terminal_path(location)}\n")?
+    0
+}
+
+priv fn metadata_enabled(config: Setting) -> bool {
+    for line in config.text.lines() {
+        if line.trim() == "# mole_whitelist_format=2" { return true }
+    }
+    false
+}
+
+priv fn external_cleanup(volume: str, base: str, rules: Vec<str>, preview: bool, json: bool) -> u8 needs { Directory, Quarantine, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let interactive = !preview && !json && Directory.terminal() == 1 && external_root(volume)
+    let root = if interactive { Directory.open(0, volume) } else { 0u64 }
+    defer { if root != 0 { Directory.close(root) } }
+    let report = external_inventory(volume, base, rules)
+    if !json {
+        std.sys.Stdio.write_out("Clean External Volume\nExternal volume cleanup")?
+        if interactive { std.sys.Stdio.write_out(" · reversible quarantine\n")? }
+        else { std.sys.Stdio.write_out(" preview only. Nothing moved.\n")? }
+    }
+    output(report, json, interactive)?
+    if report.errors > 0 { return 1 }
+    if !interactive || report.items.is_empty() { return 0 }
+    if root == 0 || Directory.external_writable(root) != 1 { return refuse("requires a writable external disk with ownership enabled") }
+    let .Some(id) = snapshot(root, 0) else { return refuse("requires a private user-owned volume root") }
+    if !pinned(volume, id, 0) { return refuse("external volume changed") }
+    let .Some(uuid) = external_id(root) else { return refuse("cannot verify a stable external volume UUID") }
+    let response = answer("Quarantine one item by number, or Enter to cancel > ")?
+    if response.is_empty() || response == "q" { return 0 }
+    let choice = positive(response)
+    if choice == 0 || choice > report.items.len() { return usage_error("invalid selection") }
+    return external_place(root, id, uuid, volume, report.items[choice-1], base)?
+}
+
+priv fn external_restore(path: str, apply: bool) -> u8 needs { Directory, Quarantine, std.sys.Stdio } fails { std.sys.IoError } {
+    let parts = path.split("/")
+    if parts.len() != 5 || parts[3] != STORE || !valid_ticket(parts[4]) { return refuse("invalid external receipt path") }
+    let volume = join("/Volumes", parts[2])
+    if !external_root(volume) || path != "${volume}/${STORE}/${parts[4]}" { return refuse("invalid external volume") }
+    let root = Directory.open(0, volume)
+    if root == 0 { return refuse("volume unavailable") }
+    defer Directory.close(root)
+    if Directory.external_writable(root) != 1 || Quarantine.store(root, 0) != 1 { return refuse("unsafe external volume or store") }
+    let .Some(id) = snapshot(root, 0) else { return refuse("unsafe volume root") }
+    let folder = Directory.open(root, "${STORE}/${parts[4]}")
+    if folder == 0 { return refuse("receipt missing") }
+    defer Directory.close(folder)
+    if snapshot(folder, 1).is_none() || Directory.device(folder) != id[0] { return refuse("unsafe external receipt") }
+    let buf = std.bytes.Bytes.zeroed(32768)
+    let n = Quarantine.read(folder, mut buf.slice_mut(0, 32768))
+    if n <= 0 { return refuse("missing external receipt data") }
+    let record: ExternalReceipt = try { std.json.decode<ExternalReceipt>(std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))?)? } catch {
+        std.json.Bad { .. } => { return refuse("invalid external receipt data") },
+        std.Malformed { .. } => { return refuse("invalid external receipt text") },
+    }
+    let .Some(origin) = external_rebind(record, external_id(root) ?? "", id, volume) else { return refuse("external volume or destination changed") }
+    if !same(folder, origin.folder, 1) || origin.ticket != parts[4] { return refuse("unverified external destination") }
+    let parent_path = origin.path[..origin.path.len()-origin.leaf.len()-1].clone()
+    let parent = Directory.open(0, parent_path)
+    if parent == 0 { return refuse("missing original parent") }
+    defer Directory.close(parent)
+    if !same(parent, origin.project, 0) || Directory.device(parent) != id[0] || Quarantine.present(parent, origin.leaf) != 0 {
+        return refuse("original parent changed or destination occupied")
+    }
+    let .Some(data) = external_stamp(folder, "data", join(path, "data"), origin.leaf == ".TemporaryItems", id[0]) else {
+        return refuse("missing, unsafe or busy quarantined item")
+    }
+    if data[0] != origin.artifact[0] || data[1] != origin.artifact[1] { return refuse("quarantined item replaced") }
+    if !apply {
+        std.sys.Stdio.write_out("Would restore ${terminal_path(origin.path)}. Use --apply to move it.\n")?
+        return 0
+    }
+    if (external_id(root) ?? "") != record.uuid || !pinned(volume, id, 0) || !pinned(parent_path, origin.project, 0) || !pinned(path, origin.folder, 1) ||
+        Quarantine.relocate(folder, "data", parent, origin.leaf, data) != 1 { return refuse("external restore failed") }
+    std.sys.Stdio.write_out("Restored ${terminal_path(origin.path)}\n")?
+    0
+}
+
+test "external restore follows a renamed volume only with matching UUID and file identities" {
+    let uuid = "00000000000000000000000000000001"
+    let original = Origin { ticket: "1234567890abcdef1234567890abcdef", leaf: ".DS_Store", path: "docs/.DS_Store",
+        project: [1,3,0,0,0,0], artifact: [1,4,0,0,0,0], folder: [1,5,0,0,0,0] }
+    let record = ExternalReceipt { uuid: uuid.clone(), root: [1,2,0,0,0,0], origin: original.clone() }
+    let mount = "/Volumes/Renamed"
+    let root: Vec<u64> = [8,2,0,0,0,0]
+    let rebound = external_rebind(record, uuid, root, mount) ?? original
+    assert rebound.path == "/Volumes/Renamed/docs/.DS_Store"
+    assert rebound.project[0] == 8 && rebound.artifact[1] == 4 && rebound.folder[1] == 5
+    assert external_rebind(record, "00000000000000000000000000000002", record.root, mount).is_none()
+    assert external_rebind(record, uuid, [1,7,0,0,0,0], mount).is_none()
+    record.origin.path = "../.DS_Store"
+    assert external_rebind(record, uuid, root, mount).is_none()
 }

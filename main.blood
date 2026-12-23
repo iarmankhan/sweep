@@ -13,6 +13,12 @@ pub extern service Directory {
     fn flush_allowed() -> i32 = "sweep_flush_allowed"
     fn device(dir: u64) -> u64 = "sweep_external_device"
     fn local(dir: u64) -> i32 = "sweep_external_local"
+    fn editor_idle(owner: [u8]) -> i32 = "sweep_editor_idle"
+    fn volume_info(dir: u64, mut text: [u8]) -> i32 = "sweep_volume_info"
+    fn canonical(path: [u8], mut out: [u8]) -> i64 = "sweep_external_canonical"
+    fn external_uuid(dir: u64, mut out: [u8]) -> i32 = "sweep_external_uuid"
+    fn external_writable(dir: u64) -> i32 = "sweep_external_writable"
+    fn lint_plist(dir: u64, name: [u8]) -> i32 = "sweep_lint_plist"
     fn mounted(dir: u64) -> i32 = "sweep_external_mounted"
     fn fixture_root(home: [u8], root: [u8], mut buf: [u8]) -> i64 = "sweep_external_fixture_root"
     fn pam_admin() -> i32 = "sweep_pam_admin"
@@ -47,7 +53,7 @@ pub extern service Directory {
 }
 
 @derive(std.Json)
-priv struct Item { path: str, bytes: u64, is_dir: bool = false, partial: bool = false }
+priv struct Item { path: str, bytes: u64, is_dir: bool = false, partial: bool = false, review_only: bool = false }
 
 @derive(std.Json)
 priv struct Report {
@@ -348,6 +354,17 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, Directory, Quarantine, s
             },
         }
         args.push(value)
+    }
+    // Only the existing fixed local PAM edit may inherit administrator
+    // privileges. Never run discovery or read a user's startup files as root.
+    if (std.os.current_euid() ?? 0u32) == 0 {
+        for key in ["MOLE_TEST_MODE", "MOLE_TEST_NO_AUTH", "MOLE_PAM_SUDO_FILE", "MOLE_PAM_SUDO_LOCAL_FILE"] {
+            if std.os.env_bytes(key).is_some() { return refuse("test settings cannot be used with administrator privileges") }
+        }
+        if !std.os.macos() || args.len() != 2 || args[0] != "touchid" ||
+            (args[1] != "enable" && args[1] != "disable") || Directory.terminal() == 0 {
+            return refuse("Run Sweep without sudo. Individual maintenance actions request access separately.")
+        }
     }
     dispatch(args)?
 }

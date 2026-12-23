@@ -1,21 +1,52 @@
 // SPDX-License-Identifier: GPL-3.0-only
 namespace sweep
 
-@derive(Copy, std.Json)
-priv struct CpuInfo { usage: u64, logical_cpu: u64 }
-@derive(Copy, std.Json)
-priv struct MemoryInfo { used: u64, total: u64, available: u64, used_percent: u64 }
 @derive(std.Json)
-priv struct DiskInfo { path: str, used: u64, total: u64, used_percent: u64 }
+priv struct CpuInfo {
+    usage: f64, logical_cpu: u64, core_count: u64, p_core_count: u64, e_core_count: u64,
+    per_core: Vec<f64>, per_core_estimated: bool, load1: f64, load5: f64, load15: f64,
+}
+@derive(std.Json)
+priv struct MemoryInfo {
+    used: u64, total: u64, available: u64, used_percent: f64,
+    swap_used: u64, swap_total: u64, cached: u64, pressure: str,
+}
+@derive(std.Json)
+priv struct DiskInfo {
+    path: str, used: u64, total: u64, used_percent: f64,
+    mount: str, device: str, fstype: str, external: bool, smart_status: str = "unknown",
+}
+@derive(std.Json)
+priv struct HardwareInfo {
+    model: str, cpu_model: str, total_ram: str, disk_size: str, os_version: str, refresh_rate: str = "",
+}
+@derive(std.Json)
+priv struct GpuInfo {
+    name: str, usage: i64, core_count: u64, memory_used: f64, memory_total: f64 = 0.0, note: str,
+}
+@derive(std.Json)
+priv struct BatteryInfo {
+    percent: u64, status: str, time_left: str, health: str, cycle_count: u64, capacity: u64,
+}
+@derive(Copy, std.Json)
+priv struct ThermalInfo {
+    // Match Mole's zero sentinel for unavailable sensors. Battery temperature
+    // must never be treated as a processor or GPU reading.
+    cpu_temp: f64 = 0.0, gpu_temp: f64 = 0.0, battery_temp: f64, fan_speed: u64 = 0,
+    fan_count: u64 = 0, system_power: f64, adapter_power: f64, battery_power: f64,
+}
 @derive(Copy, std.Json)
 priv struct Transfer { read_rate: f64, write_rate: f64 }
 @derive(std.Json)
 priv struct Traffic { name: str, rx_rate_mbs: f64, tx_rate_mbs: f64 }
 @derive(std.Json)
+priv struct TrafficHistory { rx_history: Vec<f64> = [], tx_history: Vec<f64> = [] }
+@derive(std.Json)
 priv struct Metrics {
     path: str, capacity: u64, available: u64,
-    collected_at: str, host: str, uptime: str, uptime_seconds: u64,
-    cpu: CpuInfo, memory: MemoryInfo, disks: Vec<DiskInfo>,
+    collected_at: str, host: str, uptime: str, uptime_seconds: u64, platform: str, procs: u64,
+    cpu: CpuInfo, gpu: Vec<GpuInfo>, memory: MemoryInfo, disks: Vec<DiskInfo>, hardware: HardwareInfo,
+    batteries: Vec<BatteryInfo>, thermal: ThermalInfo, network_history: TrafficHistory,
     health_score: u64, health_score_msg: str,
     disk_io: Option<Transfer>, network: Vec<Traffic>,
 }
@@ -31,10 +62,10 @@ priv fn interval_ms(raw: str) -> u64 {
     if ms >= 1.0 && ms <= 86400000.0 { ms.to_u64() } else { 0 }
 }
 
-priv fn percent(used: u64, total: u64) -> u64 {
-    if total == 0 { return 0 }
-    if used >= total { return 100 }
-    (used.to_f64() * 100.0 / total.to_f64()).to_u64()
+priv fn percent(used: u64, total: u64) -> f64 {
+    if total == 0 { return 0.0 }
+    if used >= total { return 100.0 }
+    used.to_f64() * 100.0 / total.to_f64()
 }
 
 priv fn gauge(pct: u64, color: bool) -> str {
@@ -51,7 +82,7 @@ priv fn dashboard(m: Metrics, screen: i32) -> str {
     let color = screen == 2 || screen == 4
     let title = if color { "\x1b[1;38;5;203m◆  SWEEP\x1b[0m" } else { "SWEEP" }
     if screen < 3 {
-        return "${title}  /  ${m.health_score}/100\nCPU     ${m.cpu.usage}%\nMemory  ${m.memory.used_percent}%\nDisk    ${m.disks[0].used_percent}%\nEnter to exit"
+        return "${title}  /  ${m.health_score}/100\nCPU     ${m.cpu.usage.to_u64()}%\nMemory  ${m.memory.used_percent.to_u64()}%\nDisk    ${m.disks[0].used_percent.to_u64()}%\nEnter to exit"
     }
     let used = display_size(m.memory.used)
     let ram = display_size(m.memory.total)
@@ -61,10 +92,24 @@ priv fn dashboard(m: Metrics, screen: i32) -> str {
         .None => "I/O     unavailable",
     }
     let name = terminal_path(m.host)
-    let cpu = gauge(m.cpu.usage, color)
-    let mem = gauge(m.memory.used_percent, color)
-    let disk = gauge(m.disks[0].used_percent, color)
-    "${title}   ${name}   up ${m.uptime}\n\nCPU     ${cpu}   ${m.cpu.logical_cpu} logical CPUs\nMemory  ${mem}   ${used} / ${ram}\nDisk    ${disk}   ${free} available\n${throughput}\n\nHealth  ${m.health_score}/100    ${m.health_score_msg}\n\nEnter to exit"
+    let graphics = if m.gpu.is_empty() || m.gpu[0].usage < 0 { "" }
+        else { "\nGPU     ${gauge(m.gpu[0].usage.to_u64(), color)}   ${terminal_path(m.gpu[0].name)}" }
+    let power = if m.batteries.is_empty() { "" } else {
+        let b = m.batteries[0]
+        let temp = if m.thermal.battery_temp > 0.0 { "   ${m.thermal.battery_temp.to_u64()}°C" } else { "" }
+        let wear = if b.capacity > 0 { "   ${b.capacity}% capacity" } else { "" }
+        "\nBattery ${b.percent}%  ${b.status}${wear}${temp}"
+    }
+    let pressure = if m.memory.pressure.is_empty() { "" } else { "   ${m.memory.pressure}" }
+    let traffic = if m.network.is_empty() { "" } else {
+        let rx = display_size((m.network[0].rx_rate_mbs * 1048576.0).to_u64())
+        let tx = display_size((m.network[0].tx_rate_mbs * 1048576.0).to_u64())
+        "\nNetwork ${rx}/s down   ${tx}/s up"
+    }
+    let cpu = gauge(m.cpu.usage.to_u64(), color)
+    let mem = gauge(m.memory.used_percent.to_u64(), color)
+    let disk = gauge(m.disks[0].used_percent.to_u64(), color)
+    "${title}   ${name}   up ${m.uptime}\n\nCPU     ${cpu}   ${m.cpu.logical_cpu} logical CPUs${graphics}\nMemory  ${mem}   ${used} / ${ram}${pressure}\nDisk    ${disk}   ${free} available\n${throughput}${traffic}${power}\n\nHealth  ${m.health_score}/100    ${m.health_score_msg}\n\nEnter to exit"
 }
 
 priv fn delta(now: u64, before: u64) -> u64 {
@@ -74,6 +119,104 @@ priv fn delta(now: u64, before: u64) -> u64 {
 priv fn rate(now: u64, before: u64, elapsed: u64) -> f64 {
     // Mole expresses both network and disk rates in MiB per second.
     delta(now, before).to_f64() * 1000.0 / elapsed.to_f64() / 1048576.0
+}
+
+priv fn sample_text(buf: std.bytes.Bytes, offset: u64, width: u64) -> str {
+    let end = std.bytes.find_byte(buf.view_of(), offset, offset + width, 0)
+    try { std.text.from_utf8_slice(buf.view_range(offset, end))? } catch { std.Malformed { .. } => "<invalid>", }
+}
+
+priv fn cpu_usage(v: Vec<u64>, before: Vec<u64>, elapsed: u64) -> CpuInfo {
+    let cores: Vec<f64> = []
+    let total = 0.0
+    let estimated = v[34] != v[2] || v[34] != before[34]
+    if !estimated {
+        // Apple silicon can stop accumulating idle ticks for parked cores.
+        let window = elapsed.to_f64() * v[35].to_f64() / 1000.0
+        for i in 0..v[34] {
+            let at = 40 + 2*i
+            let busy = delta(v[at], before[at]).to_f64()
+            let ticks = delta(v[at+1], before[at+1]).to_f64()
+            let span = if ticks < window { window } else { ticks }
+            let pct = if span == 0.0 { 0.0 } else if busy >= span { 100.0 } else { busy * 100.0 / span }
+            cores.push(pct)
+            total += pct
+        }
+    }
+    let average = if estimated { percent(delta(v[0], before[0]), delta(v[1], before[1])) } else { total / v[2].to_f64() }
+    CpuInfo { usage: average, logical_cpu: v[2], core_count: if v[13] > 0 { v[13] } else { v[2] },
+        p_core_count: v[14], e_core_count: v[15], per_core: move cores, per_core_estimated: estimated,
+        load1: v[16].to_f64()/1000.0, load5: v[17].to_f64()/1000.0, load15: v[18].to_f64()/1000.0 }
+}
+
+priv fn sample_batteries(v: Vec<u64>, health: str) -> Vec<BatteryInfo> {
+    if v[24] == 0 { return [] }
+    let state = match v[24] { 1 => "discharging", 2 => "charging", 3 => "charged", _ => "AC attached", }
+    let m = v[26] % 60
+    let pad = if m < 10 { "0" } else { "" }
+    let left = if v[26] == 0 { "" } else { "${v[26]/60}:${pad}${m}" }
+    [BatteryInfo { percent: v[25], status: state.clone(), time_left: left.clone(),
+        health: health.clone(), cycle_count: v[27], capacity: v[28] }]
+}
+
+priv fn load_penalty(value: f64, normal: f64, high: f64, weight: f64) -> f64 {
+    if value <= normal { return 0.0 }
+    if value > high { return weight * (value - normal) / (100.0 - normal) }
+    (weight / 2.0) * (value - normal) / (high - normal)
+}
+
+priv struct Health { score: u64, message: str }
+
+// Keep thresholds and issue ordering aligned with Mole cmd/status/metrics_health.go.
+priv fn health(cpu: f64, ram: f64, pressure: str, disk: f64, free: u64, io: f64,
+               batteries: Vec<BatteryInfo>, uptime: u64) -> Health {
+    let score = 100.0 - load_penalty(cpu, 50.0, 85.0, 30.0) - load_penalty(ram, 70.0, 88.0, 25.0)
+    let issues: Vec<str> = []
+    if cpu > 85.0 { issues.push("High CPU") }
+    if ram > 88.0 { issues.push("High Memory") }
+    if pressure == "warn" { score -= 5.0; issues.push("Memory Pressure") }
+    if pressure == "critical" { score -= 15.0; issues.push("Critical Memory") }
+    score -= load_penalty(disk, 80.0, 93.0, 20.0)
+    if disk >= 90.0 && free < 30000000000 { issues.push("Disk Almost Full") }
+    if io > 150.0 { score -= 10.0; issues.push("Heavy Disk IO") }
+    else if io > 50.0 { score -= 10.0 * (io - 50.0) / 100.0 }
+    let wear = 0u64
+    for battery in batteries {
+        let service = match folded(battery.health.trim()) {
+            "check battery" | "permanent battery failure" | "service recommended" |
+            "service battery" | "replace soon" | "replace now" => true,
+            _ => false,
+        }
+        if service || (battery.capacity > 0 && battery.capacity < 60) { wear = 5; break }
+        if battery.cycle_count > 1000 || (battery.capacity > 0 && battery.capacity < 80) { wear = 2 }
+    }
+    if wear == 5 { issues.push("Battery Service Soon") }
+    score -= wear.to_f64()
+    if uptime > 1209600 { score -= 3.0; issues.push("Restart Recommended") }
+    else if uptime > 604800 { score -= 1.0 }
+    let band = if score >= 85.0 { "Excellent" } else if score >= 65.0 { "Good" }
+        else if score >= 45.0 { "Fair" } else { "Needs Attention" }
+    Health { score: if score < 0.0 { 0 } else { score.to_u64() },
+        message: if issues.is_empty() { band.clone() } else { "${band}: ${std.text.join(issues, ", ")}" } }
+}
+
+priv fn up_for(seconds: u64) -> str {
+    let d = seconds/86400
+    let h = seconds/3600 % 24
+    let m = seconds/60 % 60
+    if d > 0 { "${d}d ${h}h" } else if h > 0 { "${h}h ${m}m" } else { "${m}m" }
+}
+
+priv fn sample_slots() -> Vec<u64> {
+    let slots: Vec<u64> = []
+    for _ in 0..1064 { slots.push(0) }
+    slots
+}
+
+priv fn append_rate(mut samples: Vec<f64>, value: f64) {
+    if samples.len() < 120 { samples.push(value); return }
+    for i in 1..120 { samples[i-1] = samples[i] }
+    samples[119] = value
 }
 
 // Counters follow status.c. Read one initial sample and use consecutive
@@ -93,9 +236,12 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
     let interactive = !watch && !json && Directory.terminal() == 1
     if debug { std.sys.Stdio.eprintln("sweep: sampling system metrics for ${terminal_path(path)}") }
     let sizes: Vec<u64> = [0, 0]
-    let text = std.bytes.Bytes.zeroed(320)
-    let before: Vec<u64> = [0,0,0,0,0,0,0,0,0,0,0,0,0]
-    if Directory.metrics(mut before.items.slice_mut(0, 13), mut text.slice_mut(0, 320)) != 0 {
+    let text = std.bytes.Bytes.zeroed(960)
+    let volume = std.bytes.Bytes.zeroed(2176)
+    let external = Directory.volume_info(dir, mut volume.slice_mut(0, 2176))
+    let history = TrafficHistory {}
+    let before = sample_slots()
+    if Directory.metrics(mut before.items.slice_mut(0, 1064), mut text.slice_mut(0, 960)) != 0 {
         std.sys.Stdio.eprintln("sweep: unable to sample system metrics")
         return 1
     }
@@ -103,8 +249,8 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
     let delay: u64 = 30
     loop {
         if Directory.pause_ms(delay) != 0 { return 1 }
-        let v: Vec<u64> = [0,0,0,0,0,0,0,0,0,0,0,0,0]
-        if Directory.metrics(mut v.items.slice_mut(0, 13), mut text.slice_mut(0, 320)) != 0 ||
+        let v = sample_slots()
+        if Directory.metrics(mut v.items.slice_mut(0, 1064), mut text.slice_mut(0, 960)) != 0 ||
             Directory.space(dir, mut sizes.items.slice_mut(0, 2)) != 0 {
             std.sys.Stdio.eprintln("sweep: unable to sample system or disk metrics")
             return 1
@@ -113,34 +259,56 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
         let elapsed = if now > last { now - last } else { 1u64 }
         let time = try { std.text.from_utf8_slice(text.view_range(0, 24))? } catch { std.Malformed { .. } => { return 1 }, }
         let host = try { std.text.from_utf8_slice(text.view_range(24, 24 + v[12]))? } catch { std.Malformed { .. } => "<invalid>", }
-        let cpu = percent(delta(v[0], before[0]), delta(v[1], before[1]))
+        let cpu = cpu_usage(v, before, elapsed)
         let ram = percent(v[3] - v[4], v[3])
         let disk_used = delta(sizes[0], sizes[1])
         let disk = percent(disk_used, sizes[0])
-        // Sweep's score is an explicit headroom heuristic, not a diagnosis.
-        let penalty = delta(cpu, 80) + 2 * delta(ram, 80) + 2 * delta(disk, 80)
-        let message = if disk >= 90 { "Low disk space" } else if ram >= 90 { "High memory use" }
-            else if cpu >= 90 { "High CPU use" } else { "Within normal limits" }
+        let pressure = match v[22] { 1 => "normal", 2 => "warn", 4 => "critical", _ => "", }
         let network: Vec<Traffic> = []
         if v[8] == 1 && before[8] == 1 {
-            network.push(Traffic { name: "all", rx_rate_mbs: rate(v[6], before[6], elapsed), tx_rate_mbs: rate(v[7], before[7], elapsed) })
+            let rx = rate(v[6], before[6], elapsed)
+            let tx = rate(v[7], before[7], elapsed)
+            append_rate(mut history.rx_history, rx)
+            append_rate(mut history.tx_history, tx)
+            network.push(Traffic { name: "all", rx_rate_mbs: rx, tx_rate_mbs: tx })
         }
         let io: Option<Transfer> = if v[11] != 0 && before[11] == v[11] && v[9] >= before[9] && v[10] >= before[10] {
             .Some(Transfer { read_rate: rate(v[9], before[9], elapsed), write_rate: rate(v[10], before[10], elapsed) })
         } else { .None }
+        let io_rate = match io { .Some(t) => t.read_rate + t.write_rate, .None => 0.0, }
+        let batteries = sample_batteries(v, sample_text(text, 704, 128))
+        let condition = health(cpu.usage, ram, pressure, disk, sizes[1], io_rate, batteries, v[5])
+        let version = sample_text(text, 320, 128)
+        let platform = if std.os.macos() { "darwin ${version}" } else { "linux ${version}" }
+        let os = if std.os.macos() { "macOS ${version}" } else { "Linux ${version}" }
+        let gpu: Vec<GpuInfo> = []
+        if v[36] != 0 {
+            let model = sample_text(text, 832, 128)
+            gpu.push(GpuInfo { name: if model.is_empty() { "GPU" } else { model.clone() },
+                usage: v[37].to_i64() - 1, core_count: v[38], memory_used: v[39].to_f64()/1048576.0,
+                note: if v[37] == 0 { "Usage unavailable" } else { "" } })
+        }
         let m = Metrics {
             path: path.clone(), capacity: sizes[0], available: sizes[1],
-            host: host, collected_at: time, uptime_seconds: v[5], uptime: "${v[5] / 86400}d ${v[5] / 3600 % 24}h ${v[5] / 60 % 60}m",
-            cpu: CpuInfo { usage: cpu, logical_cpu: v[2] },
-            memory: MemoryInfo { total: v[3], used: v[3] - v[4], available: v[4], used_percent: ram },
-            disks: [DiskInfo { path: path.clone(), total: sizes[0], used: disk_used, used_percent: disk }],
-            health_score: 100 - penalty, health_score_msg: message,
-            disk_io: move io, network: move network,
+            host: host, collected_at: time, uptime_seconds: v[5], uptime: up_for(v[5]), platform: platform.trim(), procs: v[23],
+            hardware: HardwareInfo { model: sample_text(text, 448, 128), cpu_model: sample_text(text, 576, 128),
+                total_ram: display_size(v[3]).replace("iB", "B"), disk_size: display_size(sizes[0]).replace("iB", "B"), os_version: os.trim() },
+            cpu: move cpu, gpu: move gpu,
+            memory: MemoryInfo { total: v[3], used: v[3] - v[4], available: v[4], used_percent: ram,
+                swap_used: v[19], swap_total: v[20], cached: v[21], pressure: pressure.clone() },
+            disks: [DiskInfo { path: path.clone(), total: sizes[0], used: disk_used, used_percent: disk,
+                mount: sample_text(volume, 0, 1024), device: sample_text(volume, 1024, 1024), fstype: sample_text(volume, 2048, 128),
+                external: external == 1 }],
+            health_score: condition.score, health_score_msg: condition.message,
+            thermal: ThermalInfo { battery_temp: v[29].to_f64()/100.0,
+                adapter_power: v[30].to_f64(), system_power: v[31].to_f64()/1000.0,
+                battery_power: (v[32].to_f64() - v[33].to_f64())/1000.0 },
+            batteries: move batteries, disk_io: move io, network: move network, network_history: history.clone(),
         }
         if interactive {
             let screen = Directory.menu_screen()
             if screen == 0 {
-                std.sys.Stdio.write_out("CPU ${cpu}%   Memory ${ram}%   Disk ${disk}%   Health ${m.health_score}/100\n")?
+                std.sys.Stdio.write_out("CPU ${m.cpu.usage.to_u64()}%   Memory ${ram.to_u64()}%   Disk ${disk.to_u64()}%   Health ${m.health_score}/100\n")?
                 return 0
             }
             std.sys.Stdio.write_out("\x1b[H\x1b[2J${dashboard(m, screen)}\n")?
@@ -153,4 +321,15 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
         last = now
         delay = period
     }
+}
+
+test "Mole health thresholds separate normal use from pressure, low space and service warnings" {
+    let normal = health(50.0, 70.0, "normal", 80.0, 120000000000, 50.0, [], 604800)
+    assert normal.score == 100 && normal.message == "Excellent"
+    let roomy = health(50.0, 70.0, "normal", 90.0, 30000000000, 50.0, [], 604800)
+    assert roomy.score == 92 && roomy.message == "Excellent"
+    let failing = BatteryInfo { percent: 99, status: "charging", time_left: "", health: "Check Battery", cycle_count: 21, capacity: 96 }
+    let busy = health(95.0, 95.0, "critical", 98.0, 1000000000, 200.0, [failing], 1209601)
+    assert busy.score == 1
+    assert busy.message == "Needs Attention: High CPU, High Memory, Critical Memory, Disk Almost Full, Heavy Disk IO, Battery Service Soon, Restart Recommended"
 }

@@ -1,13 +1,70 @@
 """Verify maintenance under a disposable HOME and an isolated Homebrew prefix."""
 import json
 import os
+import plistlib
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 
 from verify import BIN, put
 import verify_quarantine
+
+
+def verify_repairs(home):
+    env = dict(HOME=str(home), PATH="/usr/bin:/bin", MOLE_ASSUME_VPN_ACTIVE="1")
+    library = home / "Library"
+    cache = library / "Caches/com.apple.iconservices"
+    put(cache / "thumb", b"sample")
+    (cache.parent / "com.apple.iconservices.store").symlink_to(cache)
+    rules = home / ".config/mole/whitelist_optimize"
+    put(rules, b"prevent_network_dsstore\nlegacy_overrides_audit\nspotlight_index_optimize\n"
+               b"launch_agents_cleanup\nsaved_state_cleanup\nnetwork_optimization\nperiodic_maintenance\n")
+    quicklook = cache.parent / "com.apple.QuickLook.thumbnailcache"
+    put(quicklook / "kept", b"private")
+    put(rules.with_name("whitelist"), b"~/Library/Caches/com.apple.QuickLook.thumbnailcache/kept\n")
+    preview = subprocess.check_output([BIN, "optimize", "-n"], env=env)
+    assert b"[protected] Reset Quick Look" in preview and str(quicklook).encode() not in preview
+    assert b"Finder cache" in preview and str(cache).encode() in preview
+    assert b"com.apple.iconservices.store" not in preview and (cache / "thumb").is_file()
+    if sys.platform != "darwin":
+        return
+
+    # Only the malformed third-party plist and list may be offered. Never
+    # run maintenance commands on the host. Everything else is disabled.
+    rules.write_bytes(rules.read_bytes() + b"cache_refresh\n")
+    prefs = library / "Preferences"
+    lists = library / "Application Support/com.apple.sharedfilelist"
+    broken = prefs / "ByHost/org.example.damaged.plist"
+    damaged_list = lists / "favorites.sfl3"
+    invalid = b"<?xml version='1.0'?><plist><dict><key>missing"
+    for path in (broken, damaged_list, prefs / "com.apple.fake.plist", prefs / "loginwindow.plist",
+                 prefs / ".GlobalPreferences.plist", prefs / "org.protected.plist",
+                 lists / "ApplicationRecentDocuments/keep.sfl3"):
+        put(path, invalid)
+    put(prefs / "org.valid.plist", plistlib.dumps({"ok": True}, fmt=plistlib.FMT_BINARY))
+    (prefs / "alias.plist").symlink_to(broken)
+    put(rules.with_name("whitelist"), b"~/Library/Preferences/org.protected.plist\n")
+    # Bind the Git ownership check to this fixture, independent of any parent repository.
+    subprocess.run(["git", "init", "-q", home], check=True, env=env)
+    trash = home / ".Trash"
+    trash.mkdir(mode=0o700)
+    preview = subprocess.check_output([BIN, "optimize", "-n"], env=env)
+    assert preview.count(b"[review]") == 2 and b"Finder cache" not in preview, preview
+    assert broken.read_bytes() == damaged_list.read_bytes() == invalid and not list(trash.iterdir())
+
+    def repair_before_consent():
+        broken.write_bytes(plistlib.dumps({"fixed": True}))
+        return b"yes\n"
+
+    marker = b"Type yes to move"
+    verify_quarantine.interact(home, env, ("optimize",), [(marker, repair_before_consent),
+                               (marker, b"no\n")], expected=1)
+    assert broken.exists() and damaged_list.is_file() and not list(trash.iterdir())
+    verify_quarantine.interact(home, env, ("optimize",), [(marker, b"yes\n")])
+    assert not damaged_list.exists() and (trash / "Sweep - com.apple.sharedfilelist - favorites.sfl3").read_bytes() == invalid
+    assert plistlib.loads(broken.read_bytes()) == {"fixed": True}
 
 
 def verify(home):
@@ -126,4 +183,5 @@ if __name__ == "__main__":
     os.umask(0o077)
     with tempfile.TemporaryDirectory() as tmp:
         verify(Path(tmp).resolve())
+        verify_repairs(Path(tmp).resolve() / "repairs")
     print("Maintenance protections, dry runs and confirmed Homebrew commands passed")

@@ -2,7 +2,9 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
+import sys
 import tempfile
 
 from verify import BIN, put, snapshot
@@ -11,6 +13,7 @@ from verify import BIN, put, snapshot
 def check_clean(home):
     caches = home / "Library/Caches"
     logs = home / "Library/Logs"
+    support = home / "Library/Application Support"
     expected = {
         caches / "Example": 1,
         caches / "Homebrew/downloads": 2,
@@ -20,6 +23,11 @@ def check_clean(home):
         home / ".bun/install/cache": 6,
         home / "Library/Application Support/Code/Code Cache": 7,
         home / ".cache/pip": 8,
+        home / "Library/Application Support/Google/Chrome/Profile 1/GPUCache": 9,
+        caches / "Microsoft Edge/Default/Cache": 10,
+        support / "Qoder/Cache": 11,
+        support / "Claude/logs": 12,
+        support / "Code/CachedExtensionVSIXs": 13,
     }
     for path, size in expected.items():
         put(path if path.suffix == ".ips" else path / "sample", b"x" * size)
@@ -34,6 +42,9 @@ def check_clean(home):
         caches / "KeepPrefix-v2/session", home / ".npm/_cacache/cache.db",
         home / ".gradle/caches/live", home / ".cache/huggingface/model",
         home / "Library/Application Support/Code/User/settings.json",
+        home / "Library/Application Support/Google/Chrome/Profile 1/Cookies",
+        home / "Library/Application Support/Google/Chrome/Other/GPUCache/private",
+        caches / "Microsoft Edge/Default/Bookmarks",
     ]:
         put(path, b"private")
     (caches / "shortcut").symlink_to(home)
@@ -47,10 +58,55 @@ def check_clean(home):
     data = json.loads(subprocess.check_output([BIN, "clean", "-n", "--json"], env=env))
     assert data["errors"] == 0 and data["bytes"] == sum(expected.values()), data
     assert {Path(item["path"]): item["bytes"] for item in data["items"]} == expected, data
-    # Extra discovery must not grant quarantine rights to application folders.
-    refused = subprocess.run([BIN, "quarantine", caches / "Example", "--apply"],
-                             env=env, capture_output=True)
-    assert refused.returncode != 0 and snapshot(home) == before
+    eligible = {Path(row["path"]) for row in data["items"] if not row["review_only"]}
+    editors = {support / "Qoder/Cache", support / "Code/CachedExtensionVSIXs"}
+    checked = {caches / "Homebrew/downloads", home / ".bun/install/cache", home / ".cache/pip"}
+    if sys.platform == "darwin":
+        checked.update(editors)
+    assert eligible == checked, eligible
+    for target in [caches / "Example", support / "Code/Code Cache", support / "Claude/logs",
+                   support / "Google/Chrome/Profile 1/GPUCache", caches / "Microsoft Edge/Default/Cache"]:
+        refused = subprocess.run([BIN, "quarantine", target, "--apply"], env=env, capture_output=True)
+        assert refused.returncode != 0 and snapshot(home) == before, refused
+    # A direct quarantine must honor relocated tool homes as well as clean.
+    pip = home / ".cache/pip"
+    refused = subprocess.run([BIN, "quarantine", pip, "--apply"], env=dict(env, DENO_DIR=str(pip / "private")),
+                             capture_output=True)
+    assert refused.returncode != 0 and b"protected" in refused.stderr and snapshot(home) == before, refused
+    alias = home / "deno-alias"
+    alias.symlink_to(pip)
+    for target in (alias, alias / "new"):
+        guarded = dict(env, DENO_DIR=str(target))
+        preview = json.loads(subprocess.check_output([BIN, "clean", "-n", "--json"], env=guarded))
+        assert not any(row["path"] == str(pip) for row in preview["items"])
+        refused = subprocess.run([BIN, "quarantine", pip, "--apply"], env=guarded, capture_output=True)
+        assert refused.returncode and b"protected" in refused.stderr and pip.is_dir()
+    alias.unlink()
+    alias.symlink_to(pip / "missing")
+    guarded = dict(env, DENO_DIR=str(alias))
+    refused = subprocess.run([BIN, "quarantine", pip, "--apply"], env=guarded, capture_output=True)
+    assert refused.returncode and b"developer tool home" in refused.stderr and pip.is_dir()
+    alias.unlink()
+    browser = support / "Chromium"
+    browser.symlink_to(home)
+    partial = subprocess.run([BIN, "clean", "-n", "--json"], env=env, capture_output=True)
+    assert partial.returncode == 1 and json.loads(partial.stdout)["errors"] > 0, partial
+    browser.unlink()
+    if sys.platform == "darwin":
+        # A helper with no cache descriptors must still block its parent app's move.
+        subprocess.run(["git", "init", "-q", home], env=env, check=True)
+        worker = home / "Qoder.app/Contents/MacOS/worker"
+        worker.parent.mkdir(parents=True)
+        shutil.copy("/bin/sleep", worker)
+        before = snapshot(home)
+        with subprocess.Popen([worker, "60"], env=env, cwd=home) as proc:
+            try:
+                refused = subprocess.run([BIN, "quarantine", support / "Qoder/Cache", "--apply"],
+                                         env=env, capture_output=True)
+                assert proc.poll() is None and refused.returncode != 0 and b"editor" in refused.stderr, refused
+                assert snapshot(home) == before
+            finally:
+                proc.terminate()
     # Debug summaries must not append through a link into an unrelated file.
     debug = logs / "mole/mole_debug_session.log"
     debug.symlink_to(whitelist)

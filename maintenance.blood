@@ -18,6 +18,23 @@ priv fn invoke(args: Vec<str>) -> Option<str> needs { std.sys.Process } {
     .Some(result.stdout.trim())
 }
 
+priv fn brew_prefix() -> Option<str> needs { Directory, std.sys.Env, std.sys.Process } {
+    let binary = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => { return .None }, }
+    let parts = binary.split("/Cellar/sweep/")
+    if parts.len() != 2 || !physical(parts[0]) { return .None }
+    let prefix = parts[0]
+    let keg = parts[1].split("/")
+    if keg.len() != 3 || keg[1] != "bin" || keg[2] != "sweep" ||
+       (prefix != "/opt/homebrew" && prefix != "/usr/local" && prefix != "/home/linuxbrew/.linuxbrew" &&
+        prefix != (std.sys.Env.var("HOMEBREW_PREFIX") ?? "")) { return .None }
+    let cellar = join(prefix, "Cellar/sweep")
+    let dir = Directory.open(0, join(cellar, keg[0]))
+    if dir == 0 { return .None }
+    defer Directory.close(dir)
+    if Directory.file(dir, "INSTALL_RECEIPT.json") != 1 { return .None }
+    .Some(prefix.clone())
+}
+
 // The running executable must belong to this formula's keg. Never search
 // PATH for brew or use a package name taken from the command line.
 priv fn manage_package(command: str, preview: bool) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Stdio, Directory } fails { std.sys.IoError } {
@@ -27,19 +44,8 @@ priv fn manage_package(command: str, preview: bool) -> u8 needs { std.sys.Proces
     if preview { return 0 }
     if Directory.terminal() == 0 { return refuse("interactive confirmation required. Use --dry-run to preview") }
     if (std.os.current_euid() ?? 0u32) == 0 { return refuse("Homebrew management requires a non-root account") }
-    let binary = std.sys.Process.self_path()?
-    let parts = binary.split("/Cellar/sweep/")
-    if parts.len() != 2 || !physical(parts[0]) { return refuse("this executable is not in the Sweep Homebrew Cellar") }
-    let prefix = parts[0]
-    let keg = parts[1].split("/")
-    if keg.len() != 3 || keg[1] != "bin" || keg[2] != "sweep" ||
-       (prefix != "/opt/homebrew" && prefix != "/usr/local" && prefix != "/home/linuxbrew/.linuxbrew" &&
-        prefix != (std.sys.Env.var("HOMEBREW_PREFIX") ?? "")) { return refuse("unrecognized Homebrew installation") }
+    let .Some(prefix) = brew_prefix() else { return refuse("expected a verified Sweep Homebrew installation receipt") }
     let cellar = join(prefix, "Cellar/sweep")
-    let dir = Directory.open(0, join(cellar, keg[0]))
-    if dir == 0 { return refuse("unavailable Homebrew keg") }
-    defer Directory.close(dir)
-    if Directory.file(dir, "INSTALL_RECEIPT.json") != 1 { return refuse("missing Homebrew installation receipt") }
     let brew = join(prefix, "bin/brew")
     if answer("Run ${terminal_path(brew)} ${action} ${formula}? Type yes to continue > ")? != "yes" { return 0 }
     if (invoke([brew.clone(), "--cellar", formula.clone()]) ?? "") != cellar { return refuse("Homebrew could not verify the formula cellar") }
@@ -50,9 +56,13 @@ priv fn manage_package(command: str, preview: bool) -> u8 needs { std.sys.Proces
 
 priv struct Action { key: str, title: str, command: Vec<str> }
 
+priv fn finder_caches() -> Vec<str> {
+    ["com.apple.QuickLook.thumbnailcache", "com.apple.iconservices.store", "com.apple.iconservices"]
+}
+
 priv fn maintenance_plan(disk: bool) -> Vec<Action> {
     let plan: Vec<Action> = [
-        Action { key: "network_optimization", title: "Flush directory service caches", command: ["/usr/bin/dscacheutil", "-flushcache"] },
+        Action { key: "network_optimization", title: "Flush directory service caches (requires cached administrator access)", command: ["/usr/bin/sudo", "-n", "--", "/usr/bin/dscacheutil", "-flushcache"] },
         Action { key: "cache_refresh", title: "Reset Quick Look thumbnail cache", command: ["/usr/bin/qlmanage", "-r", "cache"] },
         Action { key: "cache_refresh", title: "Reload Quick Look generators", command: ["/usr/bin/qlmanage", "-r"] },
     ]
@@ -65,8 +75,8 @@ priv fn maintenance_plan(disk: bool) -> Vec<Action> {
         plan.push(Action { key: "legacy_overrides_audit", title: "Remove legacy override ${key}",
             command: ["/usr/bin/defaults", "delete", domain, key.clone()] })
     }
-    plan.push(Action { key: "periodic_maintenance", title: "Run overdue daily, weekly and monthly maintenance",
-        command: ["/usr/sbin/periodic", "daily", "weekly", "monthly"] })
+    plan.push(Action { key: "periodic_maintenance", title: "Run daily, weekly and monthly maintenance because daily.out is stale or absent (requires cached administrator access)",
+        command: ["/usr/bin/sudo", "-n", "--", "/usr/sbin/periodic", "daily", "weekly", "monthly"] })
     if disk {
         plan.push(Action { key: "disk_verify", title: "Verify startup volume (can take several minutes)",
             command: ["/usr/sbin/diskutil", "verifyVolume", "/"] })
@@ -76,6 +86,13 @@ priv fn maintenance_plan(disk: bool) -> Vec<Action> {
 
 priv fn action_state(action: Action, rules: Vec<str>, protected_paths: Vec<str>, base: str) -> str needs { Directory, std.sys.Process, std.sys.Env } {
     if disabled(rules, action.key) { return "protected" }
+    // A service reset cannot exclude individual entries, so protecting
+    // any covered path blocks the service-wide refresh as well.
+    if action.key == "cache_refresh" {
+        for name in finder_caches() {
+            if excluded(join(base, "Library/Caches/${name}"), protected_paths) { return "protected" }
+        }
+    }
     if action.key == "periodic_maintenance" && !periodic_due() { return "skipped" }
     if action.key == "network_optimization" {
         let vpn = folded(std.sys.Env.var("MOLE_ASSUME_VPN_ACTIVE") ?? "")
@@ -132,10 +149,10 @@ priv fn inspect_agents(base: str, protections: Vec<str>) needs { Directory, std.
     if unknown > 0 { std.sys.Stdio.write_out("  [incomplete] Some Launch Agents could not be inspected.\n")? }
 }
 
-// Only run periodic when already privileged, installed and last run at
+// Offer periodic only when installed and last run at
 // least a week ago. Refuse non-regular log entries and incomplete scans.
 priv fn periodic_due() -> bool needs { Directory } {
-    if (std.os.current_euid() ?? 1u32) != 0 { return false }
+    if !std.os.macos() { return false }
     let bin = Directory.open(0, "/usr/sbin")
     if bin == 0 { return false }
     defer Directory.close(bin)
@@ -156,7 +173,131 @@ priv fn periodic_due() -> bool needs { Directory } {
     }
 }
 
-priv fn maintenance(command: str, opts: Options) -> u8 needs { std.sys.Env, std.sys.Stdio, Directory, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+priv struct Repair { path: str, key: str, kind: i32 }
+priv struct RepairScan {
+    items: Vec<Repair> = [], deadline: u64,
+    remaining: u64 = 50000, incomplete: bool = false,
+}
+
+priv fn inspect_preferences(dir: u64, path: str, lists: bool, depth: u64, device: u64,
+                            protections: Vec<str>, mut scan: RepairScan) needs { Directory } {
+    let buf = std.bytes.Bytes.zeroed(1024)
+    let meta: Vec<u64> = [0,0]
+    loop {
+        if scan.remaining == 0 || Directory.clock_ms() >= scan.deadline {
+            scan.incomplete = true
+            return
+        }
+        let n = Directory.next(dir, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, 2))
+        if n == 0 { return }
+        scan.remaining -= 1
+        if n < 0 { scan.incomplete = true; if n == -2 { return }; continue }
+        let name = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+            std.Malformed { .. } => { scan.incomplete = true; continue },
+        }
+        let file = join(path, name)
+        let lower = folded(name)
+        if excluded(file, protections) || lower.contains("applicationrecentdocuments") { continue }
+        if meta[0] == 2 && (lists || depth > 0 || name == "ByHost") {
+            if depth >= 16 { scan.incomplete = true; continue }
+            let child = Directory.open(dir, name)
+            if child == 0 { scan.incomplete = true; continue }
+            defer Directory.close(child)
+            if Directory.device(child) == device {
+                inspect_preferences(child, file, lists, depth + 1, device, protections, mut scan)
+            }
+            continue
+        }
+        if meta[0] != 1 { continue }
+        if lists {
+            if !name.ends_with(".sfl2") && !name.ends_with(".sfl3") && !name.ends_with(".sfl4") { continue }
+        } else if !name.ends_with(".plist") || lower.starts_with("com.apple.") ||
+                  lower.starts_with(".globalpreferences") || lower == "loginwindow.plist" { continue }
+        let lint = Directory.lint_plist(dir, name)
+        if lint < 0 { scan.incomplete = true }
+        if lint == 1 {
+            let key = if lists { "shared_file_list_repair" } else { "fix_broken_configs" }
+            scan.items.push(Repair { path: file, key: key.clone(), kind: 1 })
+        }
+    }
+}
+
+priv fn inspect_repairs(base: str, rules: Vec<str>, protections: Vec<str>) -> RepairScan needs { Directory } {
+    let scan = RepairScan { deadline: Directory.clock_ms() + 15000 }
+    if !disabled(rules, "cache_refresh") {
+        let path = join(base, "Library/Caches")
+        let dir = Directory.open(0, path)
+        if dir != 0 {
+            defer Directory.close(dir)
+            let meta: Vec<u64> = [0,0,0]
+            for name in finder_caches() {
+                let file = join(path, name)
+                let kind = Directory.app_entry(dir, name, mut meta.items.slice_mut(0, 3))
+                if kind != 0 && !excluded(file, protections) {
+                    scan.items.push(Repair { path: file, key: "cache_refresh", kind: kind })
+                }
+            }
+        }
+    }
+    if !std.os.macos() { return scan }
+    for lists in [false, true] {
+        let key = if lists { "shared_file_list_repair" } else { "fix_broken_configs" }
+        if disabled(rules, key) { continue }
+        let path = join(base, if lists { "Library/Application Support/com.apple.sharedfilelist" } else { "Library/Preferences" })
+        let dir = Directory.open(0, path)
+        if dir == 0 {
+            if Directory.probe(path) != 0 { scan.incomplete = true }
+            continue
+        }
+        defer Directory.close(dir)
+        let device = Directory.device(dir)
+        if device == 0 || Directory.local(dir) != 1 { scan.incomplete = true; continue }
+        inspect_preferences(dir, path, lists, 0, device, protections, mut scan)
+    }
+    scan
+}
+
+// Lint a second time after consent. No destination is overwritten and the
+// existing Trash primitive checks owner, open handles, Git and file identity.
+priv fn repair_one(base: str, item: Repair, protections: Vec<str>) -> i32 needs { Directory, Quarantine, std.sys.Stdio } fails { std.sys.IoError } {
+    let trash_path = join(base, ".Trash")
+    let trash = Directory.open(0, trash_path)
+    if trash == 0 { return -1 }
+    defer Directory.close(trash)
+    let .Some(target) = snapshot(trash, 1) else { return -1 }
+    let .Some(review) = trash_entry(item.path, false, trash, target[0], protections) else { return -1 }
+    if item.kind != review.kind { return -1 }
+    let leaf = basename(item.path)
+    let parent = item.path[..item.path.len()-leaf.len()-1]
+    let source = Directory.open(0, parent)
+    if source == 0 { return -1 }
+    defer Directory.close(source)
+    if item.key != "cache_refresh" && Directory.lint_plist(source, leaf) != 1 { return -1 }
+    if answer("Move ${terminal_path(item.path)} to Trash? Type yes to move, Enter to keep > ")? != "yes" { return 0 }
+    let .Some(current) = optimization_rules(base) else { return -1 }
+    let .Some(paths) = configured_paths(base, true) else { return -1 }
+    if disabled(current, item.key) { return -1 }
+    let .Some(check) = trash_entry(item.path, false, trash, target[0], paths) else { return -1 }
+    if check.kind != review.kind || check.stamp != review.stamp || !pinned(trash_path, target, 1) { return -1 }
+    if item.key != "cache_refresh" && Directory.lint_plist(source, leaf) != 1 { return -1 }
+    if Quarantine.relocate(source, leaf, trash, review.destination, review.stamp) != 1 { return -1 }
+    std.sys.Stdio.write_out("Moved to Trash as ${terminal_path(review.destination)}\n")?
+    1
+}
+
+priv fn maintenance_health(base: str) needs { Directory, std.sys.Stdio } fails { std.sys.IoError } {
+    let dir = Directory.open(0, base)
+    if dir == 0 { return }
+    defer Directory.close(dir)
+    let v: Vec<u64> = [0,0,0,0,0,0,0,0,0,0,0,0,0]
+    let text = std.bytes.Bytes.zeroed(320)
+    let sizes: Vec<u64> = [0,0]
+    if Directory.metrics(mut v.items.slice_mut(0, 13), mut text.slice_mut(0, 320)) != 0 ||
+       Directory.space(dir, mut sizes.items.slice_mut(0, 2)) != 0 { return }
+    std.sys.Stdio.write_out("System  ${display_size(delta(v[3], v[4]))}/${display_size(v[3])} RAM | ${display_size(delta(sizes[0], sizes[1]))}/${display_size(sizes[0])} Disk | Uptime ${v[5]/86400}d\n")?
+}
+
+priv fn maintenance(command: str, opts: Options) -> u8 needs { std.sys.Env, std.sys.Stdio, Directory, Quarantine, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     if (opts.json && !opts.whitelist) || !opts.words.is_empty() { return usage_error("unexpected maintenance argument") }
     if command == "update" || command == "remove" { return manage_package(command, opts.preview)? }
     let .Some(base) = home_path() else { return usage_error("invalid HOME") }
@@ -170,6 +311,20 @@ priv fn maintenance(command: str, opts: Options) -> u8 needs { std.sys.Env, std.
     let .Some(protections) = configured_paths(base, true) else { return refuse("cannot verify path protections") }
     let plan = maintenance_plan((std.sys.Env.var("MOLE_ENABLE_DISK_VERIFY") ?? "0") == "1")
     std.sys.Stdio.write_out("Maintenance plan for macOS\n")?
+    if opts.preview { std.sys.Stdio.write_out("DRY RUN MODE, No files will be modified\n")? }
+    if !rules.is_empty() && rules.len() <= 3 {
+        std.sys.Stdio.write_out("Active Whitelist: ${terminal_path(std.text.join(rules, ", "))}\n")?
+    }
+    maintenance_health(base)?
+    let repairs = inspect_repairs(base, rules, protections)
+    for repair in repairs.items {
+        let title = match repair.key {
+            "cache_refresh" => "Finder cache", "shared_file_list_repair" => "Damaged shared file list",
+            _ => "Damaged preference file",
+        }
+        std.sys.Stdio.write_out("  [review] ${title}  ${terminal_path(repair.path)}\n")?
+    }
+    if repairs.incomplete { std.sys.Stdio.write_out("  [incomplete] Unverified preference files and shared lists will be kept.\n")? }
     if !disabled(rules, "saved_state_cleanup") { show_orphan_review(orphan_review(base, protections))? }
     if std.os.macos() {
         if !disabled(rules, "launch_agents_cleanup") { inspect_agents(base, protections)? }
@@ -190,6 +345,14 @@ priv fn maintenance(command: str, opts: Options) -> u8 needs { std.sys.Env, std.
     if Directory.terminal() == 0 { return refuse("interactive confirmation required. Use --dry-run to preview") }
     let completed = 0u64
     let failed = 0u64
+    for item in repairs.items {
+        let result = repair_one(base, item, protections)?
+        if result == 1 { completed += 1 }
+        else if result < 0 {
+            failed += 1
+            std.sys.Stdio.eprintln("sweep: unable to safely move ${terminal_path(item.path)}. Kept.")
+        }
+    }
     for i in ready {
         let action = plan[i]
         if answer("${action.title}? Type yes to run, Enter to skip > ")? != "yes" { continue }
@@ -202,6 +365,6 @@ priv fn maintenance(command: str, opts: Options) -> u8 needs { std.sys.Env, std.
             std.sys.Stdio.eprintln("sweep: ${action.title} failed")
         } else { completed += 1 }
     }
-    std.sys.Stdio.write_out("Completed ${completed}, skipped or unchanged ${plan.len()-completed-failed}, failed ${failed}\n")?
+    std.sys.Stdio.write_out("Completed ${completed}, skipped or unchanged ${plan.len()+repairs.items.len()-completed-failed}, failed ${failed}\n")?
     if failed == 0 { 0 } else { 1 }
 }

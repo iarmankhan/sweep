@@ -46,6 +46,7 @@ jobs:
           python3 verify_external.py
           python3 verify_maintenance.py
           python3 verify_slim.py
+          python3 verify_status.py
           cc -Wall -Wextra -Werror scripts/verify-touchid.c -o "$RUNNER_TEMP/verify-touchid"
           "$RUNNER_TEMP/verify-touchid"
           if [[ "$RUNNER_OS" == Linux ]]; then python3 verify_orphans.py; fi

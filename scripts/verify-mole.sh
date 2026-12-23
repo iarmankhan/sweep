@@ -11,7 +11,7 @@ git -C "$reference" archive "$revision" tests/cli.bats tests/installer.bats test
 mkdir "$work/bin"
 cp ./sweep "$work/mole"
 ln -s mole "$work/mo"
-for command in status analyze optimize touchid completion installer; do
+for command in status analyze optimize touchid completion installer clean; do
     printf '#!/bin/sh\nexec "$(dirname "$0")/../mole" %s "$@"\n' "$command" > "$work/bin/$command.sh"
     chmod +x "$work/bin/$command.sh"
 done
@@ -19,7 +19,8 @@ export MOLE_TEST_ANALYZE_BIN="$work/bin/analyze.sh" MOLE_TEST_STATUS_BIN="$work/
 unset OPERATIONS_LOG_FILE MOLE_DELETE_LOG
 # Only run contract tests with temporary fixture paths. In particular do not
 # scan the host's /tmp, modify system services or invoke admin commands.
-filter='^(mo clean --debug |mo clean without debug |touchid status reflects|touchid enable --dry-run|touchid menu cancels|mo clean --help includes external|mo uninstall --help directs|mo clean --external accepts|mole --help |mole refuses a deleted cwd|mole unknown command |every subcommand sends|every command answers |mole (check|doctor) is not |mole optimize --check |optimize accepts -n |mole uninstall --whitelist |mo analyze --json with multiple paths|mo status --(json|watch) )'
+filter='^(mo clean --debug |mo clean without debug |touchid status reflects|touchid enable --dry-run|touchid menu cancels|mo clean --help includes external|mo uninstall --help directs|mo clean --external accepts|mole --help |mole still answers version and help probes|mole --version does not hang|mole refuses a deleted cwd|mole unknown command |every subcommand sends|every command answers |mole (check|doctor) is not |mole optimize --check |optimize accepts -n |mole uninstall --whitelist |mo analyze --json with multiple paths|mo status --(json|watch) )'
+if [[ $(uname -s) == Darwin ]]; then filter="$filter|^touchid status reports current configuration"; fi
 bats --formatter tap --filter "$filter" "$work/tests/cli.bats"
 
 # Select only history tests that invoke the CLI on isolated fixture logs.
@@ -27,9 +28,13 @@ bats --formatter tap --filter "$filter" "$work/tests/cli.bats"
 history_filter='^(mo history (text|summarizes|--json|preserves|keeps|reads each|retains|attributes|orders|still|closes|adds rows|JSON repairs|--limit|handles empty|tolerates|marks|load time|early dispatch keeps|does not create logs|rejects)|rotated legacy session times)'
 bats --formatter tap --filter "$history_filter" "$work/tests/history.bats"
 
-bats --formatter tap --filter '^(MOLE_DRY_RUN enables the complete clean preview|mo clean rejects removed cleanup selection flags)' "$work/tests/clean_core.bats"
+bats --formatter tap --filter '^(MOLE_DRY_RUN enables the complete clean preview|mo clean --dry-run (reports user cache|writes no probe)|mo clean rejects removed cleanup selection flags)' "$work/tests/clean_core.bats"
 
-bats --formatter tap --filter '^mo purge(: shows in help text| --help includes| -h shows)' "$work/tests/purge.bats"
+purge_filter='^mo purge(: shows in help text| --help includes| -h shows)'
+if command -v timeout >/dev/null || command -v gtimeout >/dev/null; then
+    purge_filter="$purge_filter|^mo purge: accepts --(dry-run|include-empty) flag"
+fi
+bats --formatter tap --filter "$purge_filter" "$work/tests/purge.bats"
 
 shell_filter='^(completion (--help shows usage|bash |zsh |fish (generates|includes|completes|confirmation)|accepts its shell operand|confirmation cancels|--dry-run previews|script handles invalid|subcommand supports|auto-install does not mistake)|bash analyze completion)'
 if [[ -x /bin/zsh ]]; then

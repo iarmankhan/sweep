@@ -19,6 +19,16 @@ priv fn command_name(arg: str) -> str {
     }
 }
 
+// Match the boolean values accepted by the Go flag parser used by
+// Mole's analyze and status helpers. Do not apply these to cleanup flags.
+priv fn helper_bool(value: str) -> Option<bool> {
+    match value {
+        "1" | "t" | "T" | "true" | "True" | "TRUE" => .Some(true),
+        "0" | "f" | "F" | "false" | "False" | "FALSE" => .Some(false),
+        _ => .None,
+    }
+}
+
 priv fn diagnostic(prefix: str, arg: str) -> u8 needs { std.sys.Stdio } {
     let safe = terminal_path(arg)
     std.sys.Stdio.eprintln("${prefix}: ${safe[1..safe.len() - 1]}")
@@ -52,11 +62,26 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, Direc
             if command.is_empty() { return diagnostic("Unknown command", arg) }
         } else if arg == "--" { literal = true }
         else if arg == "--json" || (arg == "-json" && (command == "analyze" || command == "status")) { opts.json = true }
+        else if (command == "analyze" || command == "status") &&
+            (arg.starts_with("--json=") || arg.starts_with("-json=")) {
+            let value = arg[if arg.starts_with("--") { 7u64 } else { 6u64 }..]
+            let .Some(on) = helper_bool(value) else { return diagnostic("Invalid JSON flag", arg) }
+            opts.json = on
+        }
         else if arg == "-n" || arg == "--dry-run" { opts.preview = true }
         else if arg == "--apply" && !opts.apply { opts.apply = true }
         else if command == "history" && arg == "--limit" && opts.limit == 0 { value_for = arg.clone() }
         else if command == "status" && (arg == "--watch" || arg == "--ndjson" || arg == "-watch") { opts.watch = true }
-        else if command == "status" && arg == "--interval" && opts.interval.is_empty() { value_for = arg.clone() }
+        else if command == "status" && (arg.starts_with("--watch=") || arg.starts_with("-watch=")) {
+            let value = arg[if arg.starts_with("--") { 8u64 } else { 7u64 }..]
+            let .Some(on) = helper_bool(value) else { return diagnostic("Invalid watch flag", arg) }
+            opts.watch = on
+        }
+        else if command == "status" && (arg == "--interval" || arg == "-interval") { value_for = "--interval" }
+        else if command == "status" && (arg.starts_with("--interval=") || arg.starts_with("-interval=")) {
+            let offset = if arg.starts_with("--") { 11u64 } else { 10u64 }
+            opts.interval = arg[offset..].clone()
+        }
         else if command == "clean" && (arg == "--select" || arg == "--categories" || arg == "--exclude") {
             return refuse("mo clean ${arg} was removed in this release. Use mo clean --dry-run or mo clean --whitelist")
         }
@@ -101,7 +126,8 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, Direc
     if opts.apply { return usage_error("--apply requires quarantine, restore or trash") }
     if command == "version" {
         if count > 0 || opts.preview || opts.json { return usage_error("unexpected version argument") }
-        std.sys.Stdio.write_out("sweep 0.3.0-rc.4\n")?
+        let install = if brew_prefix().is_none() { "Manual" } else { "Homebrew" }
+        std.sys.Stdio.write_out("sweep 0.3.0-rc.5\nMole version target: 1.78.0 (partial compatibility)\nInstall: ${install}\n")?
         return 0
     }
     if Directory.cwd_valid() == 0 { return refuse("Cannot access the current directory. Run cd ~ and retry") }
@@ -138,10 +164,7 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, Direc
         if count > 0 || opts.whitelist { return usage_error("use --external PATH on its own") }
         let .Some(base) = home_path() else { return usage_error("invalid HOME") }
         let .Some(rules) = configured_paths(base, true) else { return refuse("cannot verify protection rules") }
-        let report = external_inventory(opts.external, base, rules)
-        if !opts.json { std.sys.Stdio.write_out("Clean External Volume\nExternal volume cleanup preview only. Nothing moved.\n")? }
-        output(report, opts.json, false)?
-        return if report.errors == 0 { 0 } else { 1 }
+        return external_cleanup(opts.external, base, rules, opts.preview, opts.json)?
     }
     if opts.whitelist && count > 0 { return usage_error("--whitelist reads the current user configuration") }
     if opts.paths && (count > 0 || opts.include_empty) { return usage_error("--paths lists configured roots only") }
