@@ -70,7 +70,7 @@ def check(root):
         top = dev / p.relative_to(dev).parts[0]
         sizes[top] = sizes.get(top, 0) + (p.stat().st_size if p.is_file() else 0)
     assert report(dev, "analyze") == sizes
-    for args in (["clean", dev], ["scan", dev, "--delete"], ["scan", dev / "link"],
+    for args in (["clean", dev, "--apply"], ["scan", dev, "--delete"], ["scan", dev / "link"],
                  ["analyze", dev / "loop/web"], ["scan", dev / "missing"]):
         assert subprocess.run([BIN, *args], capture_output=True).returncode != 0, args
     assert snapshot(root) == before
@@ -93,7 +93,40 @@ def check(root):
         ]
 
 
+def inventory(root):
+    # Recognize only exact cache roots, leaving nearby user data alone.
+    home = root / "profile"
+    put(home / "Library/Caches/Homebrew/bottle", b"01234")
+    put(home / "Library/Caches/Homebrew Personal/notes", b"private")
+    put(home / ".cache/pip/pool/archive", b"123")
+    put(home / "Downloads/Setup.DMG", b"download")
+    put(home / "Downloads/payload.pkg/nested.pkg", b"payload")
+    put(home / "Downloads/unrelated.zip", b"unrelated")
+    put(home / "Applications/Examples.app/Contents/Helper.app/bin", b"abc")
+    with (home / "big").open("wb") as stream:
+        stream.truncate(1048576)
+    (home / "nested-link").symlink_to(home)
+    before = snapshot(home)
+    assert report(home, "clean") == {home / "Library/Caches/Homebrew": 5, home / ".cache/pip": 3}
+    assert report(home, "apps") == {home / "Applications/Examples.app": 3}
+    assert report(home, "installer") == {home / "Downloads/Setup.DMG": 8, home / "Downloads/payload.pkg": 7}
+    for size, expected in [(1, [str(home / "big")]), (2, [])]:
+        data = json.loads(subprocess.check_output([BIN, "large", home, str(size), "--json"]))
+        assert [row["path"] for row in data["items"]] == expected
+    space = json.loads(subprocess.check_output([BIN, "status", home, "--json"]))
+    assert 0 <= space["available"] <= space["capacity"] and space["capacity"] > 0
+    assert snapshot(home) == before
+
+    for manifest, name in [("Package.swift", ".build"), ("build.gradle.kts", ".gradle"),
+                           ("build.zig", "zig-out"), ("pubspec.yaml", ".dart_tool")]:
+        project = root / manifest
+        put(project / manifest)
+        put(project / name / "unit", b"unit")
+        assert report(project) == {project / name: 4}
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(tmp).resolve())
+        inventory(Path(tmp).resolve())
     print("Artifact selection, sizes, symlink boundaries and unchanged files passed")

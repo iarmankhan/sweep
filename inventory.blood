@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+// Only descend known cache prefixes. In particular do not enumerate a
+// user's entire Library, cloud storage or browser profiles.
+priv fn cache_task(relative: str, offset: u64) -> Option<Task> {
+    let locations: Vec<str> = [
+        "Library/Caches/Homebrew", "Library/Caches/pip", "Library/Caches/Yarn",
+        "Library/Caches/go-build", "Library/Caches/ms-playwright",
+        "Library/Caches/CocoaPods", "Library/Caches/com.apple.dt.Xcode",
+        "Library/Developer/Xcode/DerivedData", "Library/Developer/Xcode/ModuleCache.noindex",
+        ".cache/pip", ".cache/uv", ".cache/yarn", ".cache/go-build", ".cache/ms-playwright",
+        ".npm/_cacache", ".npm/_logs", ".gradle/caches", ".cargo/registry/cache",
+        ".local/share/pnpm/store",
+    ]
+    let prefix = "${relative}/"
+    for location in locations {
+        if location == relative { return .Some(Task.Size) }
+        if location.starts_with(prefix) { return .Some(Task.Caches(offset)) }
+    }
+    .None
+}
+
+priv fn installer(name: str) -> bool {
+    suffix_matches(name, ".dmg") || suffix_matches(name, ".pkg") ||
+    suffix_matches(name, ".mpkg") || suffix_matches(name, ".xip") ||
+    suffix_matches(name, ".deb") || suffix_matches(name, ".rpm") ||
+    suffix_matches(name, ".appimage")
+}
+
+@derive(std.Json)
+priv struct Space {
+    path: str,
+    capacity: u64,
+    available: u64,
+}
+
+priv fn status(path: str, json: bool) -> u8 needs { Directory, std.sys.Stdio } fails { std.sys.IoError } {
+    let dir = Directory.open(0, path)
+    if dir == 0 {
+        std.sys.Stdio.eprintln("sweep: cannot open ${terminal_path(path)}")
+        return 1
+    }
+    defer Directory.close(dir)
+    let sizes: Vec<u64> = [0, 0]
+    if Directory.space(dir, mut sizes.items.slice_mut(0, 2)) != 0 {
+        std.sys.Stdio.eprintln("sweep: unable to read volume capacity")
+        return 1
+    }
+    let space = Space { path: path.clone(), capacity: sizes[0], available: sizes[1] }
+    if json {
+        std.sys.Stdio.write_out(std.json.encode(space))?
+        std.sys.Stdio.write_out("\n")?
+    } else {
+        std.sys.Stdio.write_out("Volume  ${terminal_path(path)}\nAvailable  ${display_size(space.available)} of ${display_size(space.capacity)}\n")?
+    }
+    0
+}
+
+// A cache path must match a whole, known home-relative location.
+pub fn cache_path(home: str, path: str) -> bool {
+    if home.is_empty() || home == "/" { return false }
+    let base = join(home, "")
+    if !path.starts_with(base) { return false }
+    let .Some(Task.Size) = cache_task(path[base.len()..], 0) else { return false }
+    true
+}

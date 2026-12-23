@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+priv const USAGE: str = "Sweep 0.2.0  •  developer disk tools\n\n  sweep status [PATH]           volume capacity and available space\n  sweep analyze ROOT            rank immediate children by size\n  sweep browse ROOT             drill down into directories by number\n  sweep scan ROOT               find project artifacts (alias purge)\n  sweep clean [HOME]            preview known tool caches\n  sweep installer ROOT          locate installer packages\n  sweep apps ROOT               measure .app bundles\n  sweep large ROOT [MiB]        files at least 100 MiB by default\n  sweep history                 list quarantined items\n  sweep quarantine PATH         preview moving one eligible artifact\n  sweep restore RECEIPT         preview recovery\n  sweep trash RECEIPT           hand off to Trash on macOS\n\nAppend --json to inventories or history. Moves require --apply.\n"
+
+priv fn collect(root: str, mode: str, task: Task) -> Report needs { std.sys.Stdio, Directory } {
+    let report = Report { mode: mode.clone() }
+    let dir = Directory.open(0, root)
+    if dir == 0 {
+        problem(root, mut report)
+    } else {
+        defer Directory.close(dir)
+        report.bytes = walk(dir, root, task, 0, mut report) ?? 0
+    }
+    report.items.sort_by { (a: Item, b: Item) -> Ordering =>
+        if a.bytes == b.bytes { a.path.cmp(b.path) } else { b.bytes.cmp(a.bytes) }
+    }
+    report
+}
+
+priv fn output(report: Report, json: bool, numbered: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json {
+        std.sys.Stdio.write_out(std.json.encode(report))?
+        std.sys.Stdio.write_out("\n")?
+        return
+    }
+    let total = display_size(report.bytes)
+    std.sys.Stdio.write_out("Sweep  /  ${report.mode}     ${total}     ${report.items.len()} items     ${report.errors} errors\n\n")?
+    let peak = if report.items.len() > 0 { report.items[0].bytes } else { 0u64 }
+    let unit = peak / 16 + if peak % 16 == 0 { 0u64 } else { 1u64 }
+    let index: u64 = 0
+    for item in report.items {
+        index += 1
+        let size = display_size(item.bytes)
+        let pad = "           "[size.len()..]
+        let cells = if item.bytes == 0 { 0u64 } else { 1 + (item.bytes - 1) / unit }
+        let fill = "████████████████"[0..cells * 3]
+        let empty = "                "[cells..]
+        let prefix = if numbered { "${index}. " } else { "" }
+        std.sys.Stdio.write_out("${pad}${size}  ${fill}${empty}  ${prefix}${terminal_path(item.path)}\n")?
+    }
+    if report.mode == "clean" || report.mode == "scan" {
+        std.sys.Stdio.write_out("\nPreview only. Sizes are logical bytes. Nothing moved.\n")?
+    }
+}
+
+priv fn browse(root: str) -> u8 needs { Directory, std.sys.Stdio } fails { std.sys.IoError } {
+    let stack: Vec<str> = [root.clone()]
+    let buf = std.bytes.Bytes.new()
+    let cursor: u64 = 0
+    loop {
+        let path = stack[stack.len() - 1].clone()
+        let report = collect(path, "browse", Task.Analyze)
+        if report.errors > 0 { return 1 }
+        std.sys.Stdio.write_out("\n${terminal_path(path)}\n")?
+        output(report, false, true)?
+        std.sys.Stdio.write_out("\nDirectory number  /  b back  /  q quit  > " )?
+        if cursor >= buf.len() {
+            buf.clear()
+            cursor = 0
+            if std.sys.Stdio.read_in(mut buf)? == 0 { return 0 }
+        }
+        let end = std.bytes.find_byte(buf.view_of(), cursor, buf.len(), 10)
+        let answer = try { std.text.from_utf8_slice(buf.view_range(cursor, end))?.trim() } catch {
+            std.Malformed { .. } => { return 2 },
+        }
+        cursor = end + 1
+        if answer == "q" { return 0 }
+        if answer == "b" {
+            if stack.len() > 1 { let _ = stack.pop() ?? "" }
+            continue
+        }
+        let n = try { std.num.parse_u64(answer)? } catch {
+            std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64,
+        }
+        if n > 0 && n <= report.items.len() {
+            let child = report.items[n - 1].path.clone()
+            let dir = Directory.open(0, child)
+            if dir != 0 {
+                Directory.close(dir)
+                stack.push(child)
+                continue
+            }
+        }
+        std.sys.Stdio.eprintln("sweep: select an accessible directory")
+    }
+}
+
+priv fn inventory(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, Directory } fails { std.sys.IoError } {
+    let command = args[0]
+    let json = args[args.len() - 1] == "--json"
+    let preview = args[args.len() - 1] == "--dry-run"
+    let count = args.len() - if json || preview { 1u64 } else { 0u64 }
+    let root = if count >= 2 { args[1].clone() }
+        else if command == "status" { "." }
+        else if command == "clean" {
+            try { std.os.env("HOME")? } catch { std.NotFound { .. } => { std.sys.Stdio.eprintln("sweep: specify a home directory"); return 2 }, }
+        } else { "" }
+    if count > 3 || (count == 3 && command != "large") || root.is_empty() || root.starts_with("--") {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    if command == "status" { return status(root, json)? }
+    if command == "browse" && !json && !preview { return browse(root)? }
+    let mode = if command == "purge" { "scan" } else { command.clone() }
+    let task: Task = match mode {
+        "scan" => .Discover,
+        "analyze" => .Analyze,
+        "apps" => .Apps,
+        "installer" => .Installer,
+        "clean" => .Caches(root.len() + if root.ends_with("/") { 0u64 } else { 1u64 }),
+        "large" => {
+            let mib = if count == 3 {
+                try { std.num.parse_u64(args[2])? } catch {
+                    std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64,
+                }
+            } else { 100u64 }
+            if mib == 0 || mib > 17592186044415 {
+                std.sys.Stdio.eprintln("sweep: expected a positive size in MiB")
+                return 2
+            }
+            .Large(mib * 1048576)
+        },
+        _ => { std.sys.Stdio.eprintln(USAGE); return 2 },
+    }
+    let report = collect(root, mode, task)
+    output(report, json, false)?
+    if report.errors == 0 { 0 } else { 1 }
+}

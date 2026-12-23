@@ -91,3 +91,13 @@ int32_t sweep_file(uint64_t dir, const uint8_t *s, size_t n) {
     if (faccessat(fd, name, R_OK, AT_SYMLINK_NOFOLLOW)) return -errno;
     return 1;
 }
+
+#include <sys/statvfs.h>
+
+int32_t sweep_space(uint64_t dir, uint64_t *sizes, size_t count) {
+    struct statvfs v;
+    if (count < 2 || fstatvfs(dirfd((DIR *)(uintptr_t)dir), &v)) return -1;
+    sizes[0] = (uint64_t)v.f_blocks * v.f_frsize;
+    sizes[1] = (uint64_t)v.f_bavail * v.f_frsize;
+    return 0;
+}

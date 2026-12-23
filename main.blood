@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 namespace sweep
 
-priv extern service Directory {
+pub extern service Directory {
     fn open(parent: u64, path: [u8]) -> u64 = "sweep_open"
+    fn space(dir: u64, mut sizes: [u64]) -> i32 = "sweep_space"
     fn close(dir: u64) = "sweep_close"
     fn next(dir: u64, mut name: [u8], mut meta: [u64]) -> i64 = "sweep_next"
     fn file(dir: u64, name: [u8]) -> i32 = "sweep_file"
@@ -19,35 +20,75 @@ priv struct Report {
     errors: u64 = 0,
 }
 
-priv const USAGE: str = "Usage: sweep scan|purge|analyze ROOT [--json]\n  scan, purge   inventory developer artifacts (read-only)\n  analyze       list immediate children by recursive size\nSizes are logical bytes. No files are removed.\n"
-
 priv fn file(dir: u64, name: str) -> bool needs { Directory } fails { std.os.Errno } {
     let result = Directory.file(dir, name)
     if result < 0 { fail std.os.Errno { code: 0 - result } }
     result == 1
 }
 
+@derive(Copy)
+priv enum ArtifactKind { Node, Target, Venv, Web, Python, Gradle, Swift, Pods, Dart, Zig, Terraform, Composer, Other }
+
+priv fn kind(name: str) -> ArtifactKind {
+    match name {
+        "node_modules" => .Node,
+        "target" => .Target,
+        "venv" | ".venv" => .Venv,
+        ".next" | ".nuxt" | ".turbo" | ".parcel-cache" | ".output" |
+        ".expo" | ".angular" | ".svelte-kit" | ".astro" | "dist" => .Web,
+        ".pytest_cache" | ".mypy_cache" | ".ruff_cache" | ".nox" | ".tox" | "__pycache__" => .Python,
+        "build" | ".gradle" | ".cxx" => .Gradle,
+        ".build" => .Swift,
+        "Pods" => .Pods,
+        ".dart_tool" => .Dart,
+        ".zig-cache" | "zig-out" => .Zig,
+        ".terragrunt-cache" => .Terraform,
+        "vendor" => .Composer,
+        _ => .Other,
+    }
+}
+
+priv fn folded(name: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(name).view_of() {
+        buf.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b })
+    }
+    try { buf.to_str()? } catch { std.Malformed { .. } => "<invalid>", }
+}
+
+pub fn artifact_name(name: str) -> bool {
+    let lower = folded(name)
+    lower == "pods" || !(kind(lower) is .Other)
+}
+
 // Adapted from Mole's purge_shared.sh and project.sh (Tw93 and contributors,
 // e1180cc). Restrict matching to artifacts with corroborating file markers.
 priv fn discover(parent: u64, dir: u64, name: str) -> Option<Task> needs { Directory } fails { std.os.Errno } {
-    let matches = match name {
-        "node_modules" => file(parent, "package.json")? && (
+    let matches = match kind(name) {
+        .Node => file(parent, "package.json")? && (
             ((file(parent, "package-lock.json")? || file(parent, "npm-shrinkwrap.json")?) && file(dir, ".package-lock.json")?) ||
             (file(parent, "pnpm-lock.yaml")? && file(dir, ".modules.yaml")?) ||
             (file(parent, "yarn.lock")? && (file(dir, ".yarn-integrity")? || file(dir, ".yarn-state.yml")?))
         ),
-        "target" => file(parent, "Cargo.toml")? || file(parent, "pom.xml")?,
-        "venv" | ".venv" => file(dir, "pyvenv.cfg")?,
-        ".next" | ".nuxt" | ".turbo" | ".parcel-cache" => file(parent, "package.json")?,
-        ".pytest_cache" | ".mypy_cache" | ".ruff_cache" => file(parent, "pyproject.toml")? || file(parent, "requirements.txt")?,
-        _ => { return .Some(Task.Discover) },
+        .Target => file(parent, "Cargo.toml")? || file(parent, "pom.xml")?,
+        .Venv => file(dir, "pyvenv.cfg")?,
+        .Web => file(parent, "package.json")?,
+        .Python => file(parent, "pyproject.toml")? || file(parent, "requirements.txt")?,
+        .Gradle => file(parent, "build.gradle")? || file(parent, "build.gradle.kts")?,
+        .Swift => file(parent, "Package.swift")?,
+        .Pods => file(parent, "Podfile")? && file(parent, "Podfile.lock")?,
+        .Dart => file(parent, "pubspec.yaml")?,
+        .Zig => file(parent, "build.zig")?,
+        .Terraform => file(parent, "terragrunt.hcl")?,
+        .Composer => file(parent, "composer.json")? && file(parent, "composer.lock")? && file(dir, "autoload.php")?,
+        .Other => { return .Some(Task.Discover) },
     }
     // Do not mistake packages inside an unverified artifact for projects.
     if matches { .Some(Task.Candidate) } else { .None }
 }
 
 // Do not miss case variants of protected names on case-insensitive volumes.
-priv fn suffix_matches(name: str, suffix: str) -> bool {
+pub fn suffix_matches(name: str, suffix: str) -> bool {
     if name.len() < suffix.len() { return false }
     let start = name.len() - suffix.len()
     for i in 0..suffix.len() {
@@ -65,18 +106,19 @@ priv fn git_entry(name: str) -> bool {
 priv fn protected(name: str, top: bool) -> bool {
     if git_entry(name) || suffix_matches(name, "-keypair.json") { return true }
     if !top { return false }
-    match name {
-        "package.json" | "Cargo.toml" | "go.mod" | "pom.xml" | "build.gradle" |
-        "build.gradle.kts" | "Package.swift" | "pyproject.toml" => true,
+    match folded(name) {
+        "package.json" | "cargo.toml" | "go.mod" | "pom.xml" | "build.gradle" |
+        "build.gradle.kts" | "package.swift" | "pyproject.toml" | "composer.json" |
+        "pubspec.yaml" | "build.zig" | "podfile" | "terragrunt.hcl" => true,
         _ => false,
     }
 }
 
 @derive(Copy)
-priv enum Task { Discover, Analyze, Size, Candidate, Nested }
+priv enum Task { Discover, Analyze, Size, Candidate, Nested, Apps, Installer, Large(u64), Caches(u64) }
 
 // Keep terminal controls and directional overrides out of human output.
-priv fn terminal_path(path: str) -> str {
+pub fn terminal_path(path: str) -> str {
     let out = std.bytes.Bytes.new()
     std.json.push_str_with(mut out, path, std.json.PutStrOptions { escape_del: true, escape_non_ascii: true })
     try { out.to_str()? } catch { std.Malformed { .. } => "<invalid path>", }
@@ -115,8 +157,12 @@ priv fn walk(dir: u64, path: str, task: Task, depth: u64, mut report: Report) ->
         if meta[0] == 0 { continue }
         let size = meta[1]
         if meta[0] == 2 {
-            if task is .Discover && git_entry(name) { continue }
+            if task is .Discover | .Apps | .Installer | .Large(_) && (git_entry(name) || name == ".sweep-quarantine") { continue }
             let child_path = join(path, name)
+            let planned = if task is .Caches(offset) {
+                let .Some(choice) = cache_task(child_path[offset..], offset) else { continue }
+                choice
+            } else { task }
             if depth >= 128 {
                 problem(child_path, mut report)
                 continue
@@ -139,6 +185,10 @@ priv fn walk(dir: u64, path: str, task: Task, depth: u64, mut report: Report) ->
                     choice
                 },
                 .Analyze | .Size => .Size,
+                .Caches(_) => planned,
+                .Apps => if suffix_matches(name, ".app") { .Size } else { .Apps },
+                .Installer => if suffix_matches(name, ".pkg") || suffix_matches(name, ".mpkg") { .Size } else { .Installer },
+                .Large(_) => task,
                 .Candidate | .Nested => .Nested,
             }
             let errors = report.errors
@@ -148,13 +198,19 @@ priv fn walk(dir: u64, path: str, task: Task, depth: u64, mut report: Report) ->
             }
             if next is .Candidate && errors != report.errors { continue }
             size = count
-            if next is .Candidate || task is .Analyze {
+            if next is .Candidate || (next is .Size && !(task is .Size)) {
                 report.items.push(Item { path: child_path, bytes: size })
             }
-        } else if task is .Discover {
-            continue
-        } else if task is .Analyze {
-            report.items.push(Item { path: join(path, name), bytes: size })
+        } else {
+            match task {
+                .Discover | .Apps | .Caches(_) => continue,
+                .Installer if !installer(name) => continue,
+                .Large(minimum) if size < minimum => continue,
+                .Installer | .Large(_) | .Analyze => {
+                    report.items.push(Item { path: join(path, name), bytes: size })
+                },
+                .Size | .Candidate | .Nested => {},
+            }
         }
         if size > 18446744073709551615u64 - total {
             problem(path, mut report)
@@ -163,6 +219,21 @@ priv fn walk(dir: u64, path: str, task: Task, depth: u64, mut report: Report) ->
         total += size
     }
     .Some(total)
+}
+
+// Recheck the marker and all protected descendants using the open directory.
+pub fn approved(parent: u64, child: u64, name: str, path: str) -> bool needs { Directory, std.sys.Stdio } {
+    let candidate = try { discover(parent, child, name)? } catch {
+        std.os.Errno { .. } => { return false },
+    }
+    let .Some(Task.Candidate) = candidate else { return false }
+    approved_cache(child, path)
+}
+
+pub fn approved_cache(child: u64, path: str) -> bool needs { Directory, std.sys.Stdio } {
+    let report = Report { mode: "scan" }
+    let .Some(_) = walk(child, path, Task.Candidate, 0, mut report) else { return false }
+    report.errors == 0
 }
 
 priv fn display_size(n: u64) -> str {
@@ -178,22 +249,7 @@ priv fn display_size(n: u64) -> str {
     "${n / scale}.${decimal} ${units[i]}"
 }
 
-priv fn output(report: Report, json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if json {
-        std.sys.Stdio.write_out(std.json.encode(report))?
-        std.sys.Stdio.write_out("\n")?
-        return
-    }
-    for item in report.items {
-        let size = display_size(item.bytes)
-        let pad = "           "[size.len()..]
-        let label = "${pad}${size}  ${terminal_path(item.path)}\n"
-        std.sys.Stdio.write_out(label)?
-    }
-    std.sys.Stdio.write_out("Total  ${display_size(report.bytes)}  (${report.bytes} bytes)  |  Items  ${report.items.len()}  |  Errors  ${report.errors}\n")?
-}
-
-priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, Directory } fails { std.sys.IoError } {
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, Directory, Quarantine } fails { std.sys.IoError } {
     let args: Vec<str> = []
     for arg in std.os.args_bytes() {
         let value = try { arg.to_str()? } catch {
@@ -204,33 +260,26 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, Directory } fails { std.
         }
         args.push(value)
     }
-    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+    if args.len() == 1 && args[0] == "--version" {
+        std.sys.Stdio.write_out("sweep 0.2.0\n")?
+        return 0
+    }
+    if args.len() == 0 || (args.len() == 1 && (args[0] == "--help" || args[0] == "-h")) {
         std.sys.Stdio.write_out(USAGE)?
         return 0
     }
-    if args.len() < 2 || args.len() > 3 || (args.len() == 3 && args[2] != "--json") ||
-        (args[0] != "scan" && args[0] != "purge" && args[0] != "analyze") {
-        std.sys.Stdio.eprintln(USAGE)
-        return 2
+    if args.len() >= 1 && args[0] == "history" && (args.len() == 1 || (args.len() == 2 && args[1] == "--json")) {
+        return history(args.len() == 2)?
     }
-    let task = if args[0] == "analyze" { Task.Analyze } else { Task.Discover }
-    let report = Report { mode: if task is .Analyze { "analyze" } else { "scan" } }
-    let dir = Directory.open(0, args[1])
-    if dir == 0 {
-        problem(args[1], mut report)
-    } else {
-        defer Directory.close(dir)
-        report.bytes = walk(dir, args[1], task, 0, mut report) ?? 0
+    if args.len() >= 2 && (args[0] == "quarantine" || args[0] == "restore" || args[0] == "trash") &&
+        (args.len() == 2 || (args.len() == 3 && (args[2] == "--apply" || args[2] == "--dry-run"))) {
+        return quarantine(args[0], args[1], args.len() == 3 && args[2] == "--apply")?
     }
-    report.items.sort_by { (a: Item, b: Item) -> Ordering =>
-        if a.bytes == b.bytes { a.path.cmp(b.path) } else { b.bytes.cmp(a.bytes) }
-    }
-    output(report, args.len() == 3)?
-    if report.errors == 0 { 0 } else { 1 }
+    inventory(args)?
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, Directory } {
+    provide { std.sys.Host, Directory, Quarantine } {
         try { run()? } catch {
             std.sys.IoError { .. } => {
                 std.sys.Stdio.eprintln("sweep: output error")

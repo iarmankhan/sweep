@@ -1,0 +1,273 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+pub extern service Quarantine {
+    fn stamp(dir: u64, private_mode: i32, mut out: [u64]) -> i32 = "sweep_q_stamp"
+    fn store(home: u64, create: i32) -> i32 = "sweep_q_store"
+    fn new_ticket(store: u64, mut name: [u8]) -> i32 = "sweep_q_new"
+    fn write(dir: u64, data: [u8]) -> i32 = "sweep_q_write"
+    fn read(dir: u64, mut data: [u8]) -> i64 = "sweep_q_read"
+    fn idle(path: [u8]) -> i32 = "sweep_q_idle"
+    fn untracked(parent: [u8], name: [u8]) -> i32 = "sweep_q_untracked"
+    fn relocate(src: u64, name: [u8], dst: u64, target: [u8], expected: [u64]) -> i32 = "sweep_q_move"
+    fn present(dir: u64, name: [u8]) -> i32 = "sweep_q_present"
+}
+
+priv const STORE: str = ".sweep-quarantine"
+
+// Only the original tightly scoped project rules are eligible for moves.
+// Adding a new scanner must never implicitly make more directories movable.
+priv fn allowed(name: str) -> bool {
+    match name {
+        "node_modules" | "target" | ".venv" | "venv" | ".next" | ".nuxt" |
+        ".turbo" | ".parcel-cache" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache" => true,
+        _ => false,
+    }
+}
+
+priv fn physical(path: str) -> bool {
+    if !path.starts_with("/") || path.ends_with("/") || path.contains("//") || path.contains("\x00") { return false }
+    for part in path.split("/") {
+        if part == ".." || part == "." || (part.len() == STORE.len() && suffix_matches(part, STORE)) ||
+            (part.len() == 4 && suffix_matches(part, ".git")) { return false }
+    }
+    true
+}
+
+priv struct Artifact { parent: str, name: str }
+priv fn artifact(base: str, path: str) -> Option<Artifact> {
+    if !physical(path) { return .None }
+    let parts = path.split("/")
+    if parts.len() < 3 { return .None }
+    let name = parts[parts.len() - 1]
+    if !cache_path(base, path) {
+        if !allowed(name) { return .None }
+        for i in 1..parts.len() - 1 {
+            if artifact_name(parts[i]) { return .None }
+        }
+    }
+    .Some(Artifact { parent: path[0..path.len() - name.len() - 1].clone(), name: name.clone() })
+}
+
+priv fn valid_ticket(ticket: str) -> bool {
+    if ticket.len() != 32 { return false }
+    for c in ticket.chars() {
+        if !(c >= 48 && c <= 57) && !(c >= 97 && c <= 102) { return false }
+    }
+    true
+}
+
+priv fn snapshot(dir: u64, private_mode: i32) -> Option<Vec<u64>> needs { Quarantine } {
+    let v: Vec<u64> = [0, 0, 0, 0, 0, 0]
+    if Quarantine.stamp(dir, private_mode, mut v.items.slice_mut(0, 6)) != 1 { return .None }
+    .Some(v)
+}
+
+priv fn same(dir: u64, expected: Vec<u64>, private_mode: i32) -> bool needs { Quarantine } {
+    let .Some(now) = snapshot(dir, private_mode) else { return false }
+    expected.len() == 6 && now[0] == expected[0] && now[1] == expected[1]
+}
+
+priv fn pinned(path: str, expected: Vec<u64>, private_mode: i32) -> bool needs { Directory, Quarantine } {
+    let dir = Directory.open(0, path)
+    if dir == 0 { return false }
+    defer Directory.close(dir)
+    same(dir, expected, private_mode)
+}
+
+priv fn refuse(reason: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("sweep: ${reason}")
+    1
+}
+
+@derive(std.Json)
+priv struct Origin {
+    ticket: str,
+    path: str,
+    project: Vec<u64>,
+    artifact: Vec<u64>,
+    folder: Vec<u64>,
+}
+
+priv fn place(home: u64, base: str, path: str, apply: bool) -> u8 needs { Directory, Quarantine, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(a) = artifact(base, path) else { return refuse("expected an absolute path to a supported artifact") }
+    if base == path || base.starts_with("${path}/") { return refuse("artifact contains the home directory") }
+    let parent = Directory.open(0, a.parent)
+    if parent == 0 { return refuse("cannot safely open the project directory") }
+    defer Directory.close(parent)
+    let child = Directory.open(parent, a.name)
+    if child == 0 { return refuse("cannot safely open the artifact") }
+    defer Directory.close(child)
+    let .Some(project) = snapshot(parent, 0) else { return refuse("unsafe project owner or permissions") }
+    let .Some(data) = snapshot(child, 0) else { return refuse("unsafe artifact owner or permissions") }
+    let .Some(root) = snapshot(home, 0) else { return refuse("unsafe home directory") }
+    if root[0] != data[0] || data[0] != project[0] { return refuse("quarantine requires a single filesystem") }
+    let ok = if cache_path(base, path) { approved_cache(child, path) } else { approved(parent, child, a.name, path) }
+    if !ok { return refuse("protected, unreadable or unverified artifact") }
+    if Quarantine.untracked(a.parent, a.name) != 1 { return refuse("tracked files or Git status unavailable") }
+    if Quarantine.idle(path) != 1 { return refuse("artifact is in use or lsof could not verify it") }
+    let status = Quarantine.store(home, if apply { 1 } else { 0 })
+    if status < 0 { return refuse("unsafe quarantine location") }
+    if !apply {
+        std.sys.Stdio.write_out("Would quarantine ${terminal_path(path)}. Use --apply to move it.\n")?
+        return 0
+    }
+    let store = Directory.open(home, STORE)
+    if store == 0 { return refuse("cannot open quarantine") }
+    defer Directory.close(store)
+    let .Some(dest) = snapshot(store, 1) else { return refuse("unsafe quarantine permissions") }
+    if dest[0] != data[0] { return refuse("quarantine must be on the same filesystem") }
+    let buf = std.bytes.Bytes.zeroed(32)
+    if Quarantine.new_ticket(store, mut buf.slice_mut(0, 32)) != 1 { return refuse("cannot create receipt") }
+    let ticket = try { buf.to_str()? } catch { std.Malformed { .. } => { return refuse("invalid receipt") }, }
+    let folder = Directory.open(store, ticket)
+    if folder == 0 { return refuse("cannot open receipt") }
+    defer Directory.close(folder)
+    let .Some(id) = snapshot(folder, 1) else { return refuse("unsafe receipt permissions") }
+    let receipt = Origin { ticket: ticket.clone(), path: path.clone(), project: project.clone(), artifact: data.clone(), folder: id.clone() }
+    let location = "${base}/${STORE}/${ticket}"
+    if Quarantine.write(folder, std.json.encode(receipt)) != 1 { return refuse("could not save receipt before moving") }
+    if !pinned(a.parent, project, 0) || !pinned(location, id, 1) ||
+        Quarantine.relocate(parent, a.name, folder, "data", data) != 1 {
+        return refuse("source changed or atomic quarantine failed")
+    }
+    std.sys.Stdio.write_out("Quarantined ${terminal_path(path)}\nReceipt: ${terminal_path(location)}\n")?
+    0
+}
+
+priv fn read_origin(base: str, folder: u64, ticket: str) -> Option<Origin> needs { Quarantine } {
+    if snapshot(folder, 1).is_none() { return .None }
+    let buf = std.bytes.Bytes.zeroed(32768)
+    let n = Quarantine.read(folder, mut buf.slice_mut(0, 32768))
+    if n <= 0 { return .None }
+    let result: Origin = try { std.json.decode<Origin>(std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))?)? } catch {
+        std.json.Bad { .. } => { return .None },
+        std.Malformed { .. } => { return .None },
+    }
+    if result.ticket != ticket || !same(folder, result.folder, 1) || artifact(base, result.path).is_none() { return .None }
+    .Some(result)
+}
+
+priv fn release_payload(home: u64, base: str, path: str, apply: bool, trash: bool) -> u8 needs { Directory, Quarantine, std.sys.Stdio } fails { std.sys.IoError } {
+    let prefix = "${base}/${STORE}/"
+    if !path.starts_with(prefix) || !valid_ticket(path[prefix.len()..]) || Quarantine.store(home, 0) != 1 {
+        return refuse("expected an absolute receipt path from sweep history")
+    }
+    let ticket = path[prefix.len()..]
+    let folder = Directory.open(home, "${STORE}/${ticket}")
+    if folder == 0 { return refuse("missing receipt") }
+    defer Directory.close(folder)
+    let .Some(origin) = read_origin(base, folder, ticket) else { return refuse("invalid receipt") }
+    let .Some(a) = artifact(base, origin.path) else { return refuse("invalid original path") }
+    if trash && !std.os.macos() { return refuse("Trash handoff requires macOS") }
+    let destination = if trash { "${base}/.Trash" } else { a.parent.clone() }
+    let name = if trash { "Sweep-${ticket}-${a.name}" } else { a.name.clone() }
+    let parent = Directory.open(0, destination)
+    if parent == 0 { return refuse("destination missing or unsafe") }
+    defer Directory.close(parent)
+    let .Some(target) = snapshot(parent, if trash { 1 } else { 0 }) else { return refuse("unsafe destination permissions") }
+    if (!trash && !same(parent, origin.project, 0)) || Quarantine.present(parent, name) != 0 {
+        return refuse("original parent changed or destination occupied")
+    }
+    let child = Directory.open(folder, "data")
+    if child == 0 { return refuse("missing quarantined artifact") }
+    defer Directory.close(child)
+    if !same(child, origin.artifact, 0) { return refuse("stale receipt") }
+    let .Some(data) = snapshot(child, 0) else { return refuse("unsafe artifact permissions") }
+    if Quarantine.idle("${path}/data") != 1 { return refuse("artifact is in use or lsof could not verify it") }
+    let label = terminal_path("${destination}/${name}")
+    if !apply {
+        std.sys.Stdio.write_out("Would move quarantined ${terminal_path(origin.path)} to ${label}. Use --apply to move it.\n")?
+        return 0
+    }
+    if !pinned(destination, target, if trash { 1 } else { 0 }) || !pinned(path, origin.folder, 1) ||
+        Quarantine.relocate(folder, "data", parent, name, data) != 1 {
+        return refuse("source changed or atomic move failed")
+    }
+    if trash {
+        std.sys.Stdio.write_out("Moved to ${label}. Restore manually from Trash.\n")?
+    } else {
+        std.sys.Stdio.write_out("Restored ${label}\n")?
+    }
+    0
+}
+
+priv fn home_path() -> Option<str> needs { std.sys.Env } {
+    let .Some(raw) = std.os.env_bytes("HOME") else { return .None }
+    let base = try { raw.to_str()? } catch { std.Malformed { .. } => { return .None }, }
+    if !physical(base) { return .None }
+    .Some(base)
+}
+
+pub fn quarantine(command: str, path: str, apply: bool) -> u8 needs { Directory, Quarantine, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let .Some(base) = home_path() else { return refuse("invalid HOME") }
+    let home = Directory.open(0, base)
+    if home == 0 { return refuse("cannot open HOME safely") }
+    defer Directory.close(home)
+    if snapshot(home, 0).is_none() { return refuse("unsafe HOME permissions") }
+    if command == "quarantine" { return place(home, base, path, apply)? }
+    if command == "restore" || command == "trash" { return release_payload(home, base, path, apply, command == "trash")? }
+    refuse("unknown operation")
+}
+
+@derive(std.Json)
+priv struct Active { path: str, receipt: str }
+
+priv fn active_receipt(base: str, store: u64, ticket: str, mut entries: Vec<Active>) -> bool needs { Directory, Quarantine } {
+    if !valid_ticket(ticket) { return false }
+    let folder = Directory.open(store, ticket)
+    if folder == 0 { return false }
+    defer Directory.close(folder)
+    if snapshot(folder, 1).is_none() { return false }
+    // Completed restores and interrupted transactions have no payload.
+    if Quarantine.present(folder, "data") == 0 { return true }
+    let .Some(origin) = read_origin(base, folder, ticket) else { return false }
+    let payload = Directory.open(folder, "data")
+    if payload == 0 { return false }
+    defer Directory.close(payload)
+    if !same(payload, origin.artifact, 0) { return false }
+    entries.push(Active { path: origin.path, receipt: "${base}/${STORE}/${ticket}" })
+    true
+}
+
+pub fn history(json: bool) -> u8 needs { Directory, Quarantine, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let .Some(base) = home_path() else { return refuse("invalid HOME") }
+    let home = Directory.open(0, base)
+    if home == 0 { return refuse("cannot open HOME safely") }
+    defer Directory.close(home)
+    if snapshot(home, 0).is_none() { return refuse("unsafe HOME permissions") }
+    let status = Quarantine.store(home, 0)
+    if status < 0 { return refuse("unsafe quarantine") }
+    let entries: Vec<Active> = []
+    let errors = false
+    if status == 1 {
+        let store = Directory.open(home, STORE)
+        if store == 0 { return refuse("cannot open quarantine") }
+        defer Directory.close(store)
+        if snapshot(store, 1).is_none() { return refuse("unsafe quarantine permissions") }
+        let buf = std.bytes.Bytes.zeroed(1024)
+        let meta: Vec<u64> = [0, 0]
+        loop {
+            let n = Directory.next(store, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, 2))
+            if n == 0 { break }
+            if n < 0 { errors = true; break }
+            let ticket = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+                std.Malformed { .. } => { errors = true; continue },
+            }
+            if ticket == ".DS_Store" { continue }
+            if !active_receipt(base, store, ticket, mut entries) { errors = true }
+        }
+    }
+    entries.sort_by { (a: Active, b: Active) -> Ordering => a.path.cmp(b.path) }
+    if json {
+        std.sys.Stdio.write_out(std.json.encode(entries))?
+        std.sys.Stdio.write_out("\n")?
+    } else {
+        for entry in entries {
+            std.sys.Stdio.write_out("${terminal_path(entry.path)}\n  Receipt: ${terminal_path(entry.receipt)}\n")?
+        }
+        if entries.is_empty() && !errors { std.sys.Stdio.write_out("No active receipts.\n")? }
+    }
+    if errors { return refuse("some receipts could not be verified") }
+    0
+}

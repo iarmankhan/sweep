@@ -8,3 +8,5 @@
 *.obj
 /sweep
 __pycache__/
+/sweep-dev
+/sweep-test
