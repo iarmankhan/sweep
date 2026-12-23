@@ -5,13 +5,13 @@ namespace sweep
 // independently per platform, including protected versions in the keep count.
 priv struct SymbolVersion { path: str, modified: u64 }
 
-priv fn support_retention() -> u64 needs { std.sys.Env } {
-    let .Some(raw) = std.os.env_bytes("MOLE_XCODE_DEVICE_SUPPORT_KEEP") else { return 2 }
-    let value = try { raw.to_str()? } catch { std.Malformed { .. } => { return 2 }, }
-    if value.is_empty() { return 2 }
-    for ch in value.chars() { if ch < '0' || ch > '9' { return 2 } }
+priv fn version_retention(variable: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    let .Some(raw) = std.os.env_bytes(variable) else { return fallback }
+    let value = try { raw.to_str()? } catch { std.Malformed { .. } => { return fallback }, }
+    if value.is_empty() { return fallback }
+    for ch in value.chars() { if ch < '0' || ch > '9' { return fallback } }
     try { std.num.parse_u64(value)? } catch {
-        std.Malformed { .. } => 2u64, std.Overflow { .. } => 18446744073709551615u64,
+        std.Malformed { .. } => fallback, std.Overflow { .. } => 18446744073709551615u64,
     }
 }
 
@@ -61,6 +61,10 @@ priv fn support_preview(root: str, retain: u64, keep: Vec<str>, mut report: Repo
     }
 }
 
+priv fn device_platforms() -> Vec<str> {
+    ["iOS", "macOS", "watchOS", "tvOS", "visionOS", "xrOS"]
+}
+
 priv fn xcode_preview(base: str, keep: Vec<str>, mut report: Report) needs { Directory, std.sys.Stdio, std.sys.Env } {
     let root = join(base, "Library/Developer/Xcode")
     if Directory.probe(root) != 1 { return }
@@ -70,8 +74,8 @@ priv fn xcode_preview(base: str, keep: Vec<str>, mut report: Report) needs { Dir
         }
     }
     for name in ["Products", "UserData/IB Support"] { clean_folder(join(root, name), keep, mut report) }
-    let retain = support_retention()
-    for platform in ["iOS", "macOS", "watchOS", "tvOS", "visionOS", "xrOS"] {
+    let retain = version_retention("MOLE_XCODE_DEVICE_SUPPORT_KEEP", 2)
+    for platform in device_platforms() {
         support_preview(join(root, "${platform} DeviceSupport"), retain, keep, mut report)
     }
 }

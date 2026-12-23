@@ -19,13 +19,18 @@ priv fn setting(base: str, app: str, key: i32) -> Option<Setting> needs { Direct
     .Some(Setting { present: true, text: contents })
 }
 
-priv fn configured_paths(base: str, protected_list: bool) -> Option<Vec<str>> needs { Directory } {
+priv fn configured_paths(base: str, protected_list: bool, clean_preview: bool = false) -> Option<Vec<str>> needs { Directory } {
     let key: i32 = if protected_list { 1 } else { 0 }
     let .Some(local) = setting(base, "sweep", key) else { return .None }
     if !protected_list && !local.text.is_empty() { return parse_paths(base, false, local.text) }
     let .Some(imported) = setting(base, "mole", key) else { return .None }
     if !protected_list && !imported.present { return .Some([]) }
-    if protected_list { return parse_paths(base, true, "${imported.text}\n${local.text}") }
+    if protected_list {
+        let .Some(roots) = read_paths(base, true, imported.text, clean_preview, true) else { return .None }
+        let .Some(extra) = parse_paths(base, true, local.text) else { return .None }
+        for item in move extra { roots.push(move item) }
+        return .Some(move roots)
+    }
     parse_paths(base, false, imported.text)
 }
 
@@ -52,7 +57,7 @@ priv fn trim_root(path: str) -> str {
     path[..end].clone()
 }
 
-priv fn read_paths(base: str, protected_list: bool, contents: str, preview: bool) -> Option<Vec<str>> {
+priv fn read_paths(base: str, protected_list: bool, contents: str, preview: bool, imported: bool = false) -> Option<Vec<str>> {
     let roots: Vec<str> = []
     for line in contents.lines() {
         let path = line.trim()
@@ -67,6 +72,25 @@ priv fn read_paths(base: str, protected_list: bool, contents: str, preview: bool
             // targets .DS_Store or AppleDouble files for standalone cleanup.
             if path == "DS_STORE" || path == "FINDER_METADATA" {
                 roots.push(path.clone())
+                continue
+            }
+            // Mole #2199. Only interpret the two exact editor presets in
+            // imported rules. A user's local wildcard retains its full scope.
+            if imported && preview && expanded == join(base, "Library/Caches/ms-playwright*") {
+                expanded = join(base, "Library/Caches/ms-playwright")
+            }
+            if imported && (expanded == join(base, "Library/Developer/Xcode/iOS DeviceSupport/*/Symbols/System/Library/Caches/*") ||
+                            expanded == join(base, "Library/Developer/Xcode/* DeviceSupport/*/Symbols/System/Library/Caches/*")) {
+                // A move of the enclosing version also takes its symbol cache.
+                if !preview {
+                    // Future platforms must also remain protected on every
+                    // mutation path, including explicit project purges.
+                    roots.push(join(base, "Library/Developer/Xcode"))
+                    continue
+                }
+                for platform in device_platforms() {
+                    roots.push(join(base, "Library/Developer/Xcode/${platform} DeviceSupport"))
+                }
                 continue
             }
             let end = if expanded.ends_with("*") { expanded.len() - 1 } else { expanded.len() }

@@ -4,7 +4,11 @@ namespace sweep
 // Keep only the navigation history. Entry lists are rebuilt on a new scan,
 // never on a cursor movement, and the highlight follows its path across sorts.
 priv struct BrowseLevel { path: str, focus: str = "" }
+// Retain only display preferences across a top-files rescan. Marks and
+// actions must always be resolved against the new list.
+priv struct TopRefresh { filter: Vec<u8>, hidden: bool, by_name: bool, focus: str }
 priv struct BrowseView {
+    resume_top: Option<TopRefresh> = .None,
     display_home: str = "",
     preview: bool = false, can_trash: bool = false,
     rows: Vec<u64> = [], cursor: u64 = 0, page: u64 = 1,
@@ -254,7 +258,7 @@ priv fn browse_input(path: str, report: Report, mut view: BrowseView) -> BrowseA
 priv fn browse_directory(path: str, report: Report, large: Vec<FileEntry>, mut view: BrowseView) -> BrowseAction
     needs { Directory, std.sys.Stdio } fails { std.sys.IoError } {
     loop {
-        let action = browse_input(path, report, mut view)?
+        let action = if view.resume_top.is_some() { BrowseAction.Top } else { browse_input(path, report, mut view)? }
         if action is .Top {
             clear_marks(mut view)
             if !view.filter.is_empty() {
@@ -268,9 +272,21 @@ priv fn browse_directory(path: str, report: Report, large: Vec<FileEntry>, mut v
                 top.bytes += file.size
             }
             let files = BrowseView { can_trash: view.can_trash, preview: view.preview, display_home: view.display_home.clone() }
-            browse_rows(top, "", mut files)
+            let focus = ""
+            if view.resume_top is .Some(saved) {
+                files.filter = saved.filter.clone()
+                files.hidden = saved.hidden
+                files.by_name = saved.by_name
+                focus = saved.focus.clone()
+            }
+            view.resume_top = .None
+            browse_rows(top, focus, mut files)
             let response = browse_input(path, top, mut files)?
             if response is .Back | .Top { continue }
+            if response is .Refresh {
+                view.resume_top = .Some(TopRefresh { filter: files.filter.clone(), hidden: files.hidden, by_name: files.by_name,
+                    focus: if files.rows.is_empty() { "" } else { top.items[files.rows[files.cursor]].path.clone() } })
+            }
             return response
         }
         return action

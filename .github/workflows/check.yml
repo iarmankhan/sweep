@@ -65,6 +65,8 @@ jobs:
           if [[ "$RUNNER_OS" == macOS ]]; then cwd_flags=(-framework CoreFoundation); fi
           cc -Wall -Wextra -Werror scripts/verify-cwd.c "${cwd_flags[@]}" -o "$RUNNER_TEMP/verify-cwd"
           "$RUNNER_TEMP/verify-cwd"
+          cc -Wall -Wextra -Werror scripts/verify-system.c "${cwd_flags[@]}" -o "$RUNNER_TEMP/verify-system"
+          "$RUNNER_TEMP/verify-system"
           if [[ "$RUNNER_OS" == macOS ]]; then
             cc -Wall -Wextra -Werror scripts/verify-editor.c -o "$RUNNER_TEMP/verify-editor"
             "$RUNNER_TEMP/verify-editor"

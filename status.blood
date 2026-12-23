@@ -22,7 +22,7 @@ priv struct HardwareInfo {
 }
 @derive(std.Json)
 priv struct GpuInfo {
-    name: str, usage: i64, core_count: u64, memory_used: f64, memory_total: f64 = 0.0, note: str,
+    name: str, usage: f64, core_count: u64, memory_used: f64, memory_total: f64 = 0.0, note: str,
 }
 @derive(std.Json)
 priv struct BatteryInfo {
@@ -111,8 +111,13 @@ priv fn dashboard(m: Metrics, screen: i32, partial: bool, prefs: DashboardPrefs,
         .None => "I/O     unavailable",
     }
     let name = terminal_path(m.host)
-    let graphics = if m.gpu.is_empty() || m.gpu[0].usage < 0 { "" }
-        else { "\nGPU     ${gauge(m.gpu[0].usage.to_u64(), color)}   ${terminal_path(m.gpu[0].name)}" }
+    let graphics = ""
+    for gpu in m.gpu {
+        let cores = if gpu.core_count == 0 { "" } else { "  ${gpu.core_count} cores" }
+        let usage = if gpu.usage < 0.0 { "Usage unavailable" } else { gauge(gpu.usage.to_u64(), color) }
+        graphics.push("\nGPU     ${usage}   ${terminal_path(gpu.name)}${cores}")
+    }
+    if m.thermal.fan_speed > 0 { graphics.push("\nFan     ${m.thermal.fan_speed} RPM") }
     let power = if m.batteries.is_empty() { "" } else {
         let b = m.batteries[0]
         let temp = if m.thermal.battery_temp > 0.0 { "   ${m.thermal.battery_temp.to_u64()}°C" } else { "" }
@@ -152,6 +157,29 @@ priv fn rate(now: u64, before: u64, elapsed: u64) -> f64 {
 priv fn sample_text(buf: std.bytes.Bytes, offset: u64, width: u64) -> str {
     let end = std.bytes.find_byte(buf.view_of(), offset, offset + width, 0)
     try { std.text.from_utf8_slice(buf.view_range(offset, end))? } catch { std.Malformed { .. } => "<invalid>", }
+}
+
+priv fn gpu_rows(rows: Vec<u64>, names: std.bytes.Bytes, count: u64) -> Vec<GpuInfo> {
+    let result: Vec<GpuInfo> = []
+    for i in 0..count {
+        let model = sample_text(names, i*128, 128)
+        let busy = rows[i*3]
+        let usage = if busy == 0 || busy > 10001 { -1.0 } else { (busy-1).to_f64()/100.0 }
+        result.push(GpuInfo { name: if model.is_empty() { "GPU" } else { model.clone() },
+            usage: usage, core_count: rows[i*3+1], memory_used: rows[i*3+2].to_f64()/1048576.0,
+            note: if usage < 0.0 { "Usage unavailable" } else { "" } })
+    }
+    result
+}
+
+priv fn sample_gpus() -> Vec<GpuInfo> needs { Directory } {
+    if !std.os.macos() { return [] }
+    let rows: Vec<u64> = []
+    for _ in 0..24 { rows.push(0) }
+    let names = std.bytes.Bytes.zeroed(1024)
+    let count = Directory.gpus(mut rows.items.slice_mut(0, 24), mut names.slice_mut(0, 1024))
+    if count <= 0 || count > 8 { return [] }
+    gpu_rows(rows, names, count.to_u64())
 }
 
 priv fn cpu_usage(v: Vec<u64>, before: Vec<u64>, elapsed: u64) -> CpuInfo {
@@ -273,6 +301,11 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
     let full_bluetooth = (std.sys.Env.var("SWEEP_BLUETOOTH") ?? "") == "full"
     let devices: Option<Vec<BluetoothDevice>> = .None
     let refresh_devices = 0u64
+    // Keep one-shot status fast unless a caller requests profiler data.
+    let fan_mode = std.sys.Env.var("SWEEP_FAN") ?? ""
+    let streaming = watch || (interactive && Directory.menu_screen() != 0)
+    let probe_fan = std.os.macos() && fan_mode != "0" && (streaming || (fan_mode == "1" && !interactive))
+    let fan = FanSample {}
     let hz = Directory.refresh_rate()
     let refresh_extra = Directory.clock_ms() + 5000
     let refresh_volume = Directory.clock_ms() + 120000
@@ -298,6 +331,7 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
             devices = .Some(bluetooth_snapshot(full_bluetooth))
             refresh_devices = Directory.clock_ms() + 30000
         }
+        if probe_fan { sample_fan(streaming, mut fan) }
         let v = sample_slots()
         if Directory.metrics(mut v.items.slice_mut(0, 1064), mut text.slice_mut(0, 960)) != 0 ||
             Directory.space(dir, mut sizes.items.slice_mut(0, 2)) != 0 {
@@ -344,13 +378,6 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
         let version = sample_text(text, 320, 128)
         let platform = if std.os.macos() { "darwin ${version}" } else { "linux ${version}" }
         let os = if std.os.macos() { "macOS ${version}" } else { "Linux ${version}" }
-        let gpu: Vec<GpuInfo> = []
-        if v[36] != 0 {
-            let model = sample_text(text, 832, 128)
-            gpu.push(GpuInfo { name: if model.is_empty() { "GPU" } else { model.clone() },
-                usage: v[37].to_i64() - 1, core_count: v[38], memory_used: v[39].to_f64()/1048576.0,
-                note: if v[37] == 0 { "Usage unavailable" } else { "" } })
-        }
         if now >= trash.refresh { trash = trash_sample(now) }
         let stale = now < processes.refresh
         if !stale { processes = sample_processes(now, time, v[3], mut watcher) }
@@ -364,12 +391,12 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
             hardware: HardwareInfo { model: sample_text(text, 448, 128), cpu_model: sample_text(text, 576, 128),
                 refresh_rate: if hz == 0 { "" } else { "${hz}Hz" },
                 total_ram: display_size(v[3]).replace("iB", "B"), disk_size: display_size(sizes[0]).replace("iB", "B"), os_version: os.trim() },
-            cpu: move cpu, gpu: move gpu,
+            cpu: move cpu, gpu: sample_gpus(),
             memory: MemoryInfo { total: v[3], used: v[3] - v[4], available: v[4], used_percent: ram,
                 swap_used: v[19], swap_total: v[20], cached: v[21], pressure: pressure.clone() },
             disks: move disks,
             health_score: condition.score, health_score_msg: condition.message,
-            thermal: ThermalInfo { battery_temp: v[29].to_f64()/100.0,
+            thermal: ThermalInfo { fan_speed: fan.speed, battery_temp: v[29].to_f64()/100.0,
                 adapter_power: v[30].to_f64(), system_power: v[31].to_f64()/1000.0,
                 battery_power: (v[32].to_f64() - v[33].to_f64())/1000.0 },
             trash_size: trash.bytes, trash_approx: trash.approx,
@@ -463,7 +490,25 @@ test "dashboard prioritizes failing SMART and attributes load only from current 
     m.proxy = ProxyStatus { enabled: true, type: "TUN", host: "utun4" }
     m.network.push(Traffic { name: "en0", ip: "192.0.2.10", rx_rate_mbs: 3.0, tx_rate_mbs: 0.0 })
     m.network_history = TrafficHistory { rx_history: [1.0, 2.0, 3.0], tx_history: [0.0] }
+    m.gpu = [GpuInfo { name: "Integrated", usage: -1.0, core_count: 8, memory_used: 0.0, note: "" },
+             GpuInfo { name: "Discrete", usage: 75.0, core_count: 16, memory_used: 1.0, note: "" }]
+    m.thermal.fan_speed = 2234
     let full = dashboard(m, 3, false, DashboardPrefs {}, 24, false)
+    assert full.contains("2234 RPM")
+    assert full.contains("Integrated\"  8 cores") && full.contains("Discrete\"  16 cores")
     assert full.contains("Tunnel") && !full.contains("Proxy") && full.contains("▁▁▃▅█")
     assert !full.contains("utun4")
+}
+
+test "GPU readings keep per-device identity and distinguish idle from missing load" {
+    let names = std.bytes.Bytes.new()
+    for model in ["Apple M2", "Discrete", "Idle"] {
+        names.push_str(model)
+        while names.len() % 128 != 0 { names.push_byte(0) }
+    }
+    let cards = gpu_rows([0,10,0, 2538,16,3145728, 1,4,0], names, 3)
+    assert cards.len() == 3 && cards[0].name == "Apple M2" && cards[0].core_count == 10
+    assert cards[0].usage == -1.0 && !cards[0].note.is_empty()
+    assert cards[1].name == "Discrete" && cards[1].usage == 25.37 && cards[1].memory_used == 3.0
+    assert cards[2].name == "Idle" && cards[2].usage == 0.0 && cards[2].note.is_empty()
 }

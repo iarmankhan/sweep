@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 namespace sweep
 
-priv const SWEEP_VERSION: str = "0.3.0-rc.24"
+priv const SWEEP_VERSION: str = "0.3.0-rc.25"
 priv const NAMES: str = "clean purge analyze analyse status installer apps uninstall history scan browse large quarantine restore trash completion help version slim optimize optimise touchid update remove"
 
 

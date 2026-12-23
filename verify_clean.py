@@ -11,6 +11,74 @@ from verify import BIN, put, snapshot
 from verify_quarantine import interact
 
 
+def check_agent_versions(home):
+    # Mole dev_extended.bats: launchers may point at a file or inside
+    # a directory. Newer pre-downloads do not replace the active pin.
+    embedded = home / "Library/Application Support/Cursor/User/globalStorage/anysphere.cursor-agent-worker/agent-cli"
+    profiles = [
+        (home, "claude", ".local/share/claude/versions"),
+        (home, "cursor-agent", ".local/share/cursor-agent/versions"),
+        (embedded, "cursor-agent", ".local/share/cursor-agent/versions"),
+        (home, "copilot", ".copilot/pkg/universal"),
+    ]
+    old = set()
+    for prefix, agent, relative in profiles:
+        root = prefix / relative
+        for i, label in enumerate(["9-old", "1-active", "2-update"]):
+            entry = root / label
+            payload = entry if agent == "claude" else entry / agent
+            put(payload, b"version")
+            payload.chmod(0o600)
+            if agent != "claude":
+                entry.chmod(0o700)
+            os.utime(entry, (1700000000 + i, 1700000000 + i))
+        old.add(root / "9-old")
+        put(root / "current", b"ignore")
+        link = prefix / ".local/bin" / agent
+        link.parent.mkdir(parents=True, exist_ok=True)
+        target = root / "1-active"
+        link.symlink_to(target if agent == "claude" else os.path.relpath(target / agent, link.parent))
+
+    def preview(keep=None):
+        env = dict(HOME=str(home))
+        if keep is not None:
+            env["MOLE_AI_AGENTS_KEEP"] = keep
+        before = snapshot(home)
+        data = json.loads(subprocess.check_output([BIN, "clean", "-n", "--json"], env=env))
+        assert not data["errors"] and snapshot(home) == before
+        assert all(item["review_only"] for item in data["items"])
+        assert data["files"] == len(data["items"])
+        assert data["bytes"] == len(data["items"]) * 7
+        return {Path(row["path"]) for row in data["items"]}
+
+    claude = home / ".local/share/claude/versions"
+    key = claude / "0-keypair.json"
+    put(key, b"private")
+    key.chmod(0o600)
+    repo = home / ".local/share/cursor-agent/versions/0-branch"
+    put(repo / "payload", b"before git")
+    put(repo / "nested/.git/config", b"private")
+    for path in [repo, *repo.rglob("*")]:
+        path.chmod(0o700 if path.is_dir() else 0o600)
+    os.utime(repo, (1600000000, 1600000000))
+    assert preview() == old
+    assert not preview("2")
+    assert preview("0") == old | {path.with_name("2-update") for path in old}
+    link = home / ".local/bin/claude"
+    link.unlink()
+    assert preview("2") == {claude / "9-old"}
+    old.remove(claude / "9-old")
+    for broken in ("missing", "1-active/."):
+        link.symlink_to(f"{claude}/{broken}")
+        assert preview("invalid") == old
+        link.unlink()
+    link.symlink_to(home / ".copilot/pkg/universal/1-active/copilot")
+    put(home / ".config/mole/whitelist", b"~/.copilot/pkg/universal/9-old/copilot\n")
+    (home / ".config/mole/whitelist").chmod(0o600)
+    old.remove(home / ".copilot/pkg/universal/9-old")
+    assert preview() == old
+
+
 def check_clean(home):
     caches = home / "Library/Caches"
     logs = home / "Library/Logs"
@@ -71,6 +139,10 @@ def check_clean(home):
     guarded_caches = {home / ".local/share/NuGet/v3-cache", home / ".dartServer/.analysis-driver",
                       home / "Library/Arduino15/staging/packages", home / "Library/Arduino15/staging/libraries",
                       home / ".docker/buildx/cache", partitions / "dev/Cache", partitions / "test/Code Cache"}
+    profile = home / ".gemini/antigravity-browser-profile"
+    guarded_caches.update(profile / leaf for leaf in (
+        "Default/Cache", "Default/Code Cache", "Default/GPUCache", "Default/DawnGraphiteCache",
+        "Default/DawnWebGPUCache", "GraphiteDawnCache", "component_crx_cache"))
     expected.update(dict.fromkeys(package_caches | guarded_caches, 34))
     for path, size in expected.items():
         put(path if path.suffix == ".ips" or path in (sandbox / "cache.bin", group / "nested/payload") else path / "sample", b"x" * size)
@@ -80,6 +152,8 @@ def check_clean(home):
         partitions / "dev/IndexedDB/data", partitions / "test/Service Worker/CacheStorage/data",
         partitions / "keep/Cache/private", home / ".docker/buildx/instances/current",
         home / ".dartServer/plugins/code", home / "Library/Arduino15/packages/installed",
+        profile / "Default/Service Worker/CacheStorage/offline", profile / "Default/Local Storage/data",
+        profile / "extensions_crx_cache/kept", home / ".gemini/tmp/history", home / ".gemini/antigravity/settings",
         home / ".nuget/packages/installed", home / ".local/share/NuGet/plugin-cache/token",
         caches / "SiriEntityCache/entities.db", caches / "com.apple.mediaanalysisd/ocr.index",
         sandbox / "com.apple.e5rt.e5bundlecache/model", group / "session.db-wal",
@@ -131,6 +205,7 @@ def check_clean(home):
     (support / "Firefox/Profiles/linked").symlink_to(home / "unrelated")
     whitelist = home / ".config/mole/whitelist"
     put(whitelist, b"# mole_whitelist_format=2\nDS_STORE\nFINDER_METADATA\n"
+                   b"~/.gemini/antigravity-browser-profile/extensions_crx_cache/kept\n"
                    b"~/Library/Application Support/Postman/Partitions/keep/Cache/private\n"
                    b"~/Library/Caches/Keep/private\n$HOME/.npm/_cacache/*\n"
                    b"~/Library/Application Support/Dia/User Data/Profile 2/GPUCache/kept\n"
@@ -167,7 +242,8 @@ def check_clean(home):
         checked.update({support / "Slack/Cache", support / "obsidian/Cache",
                         support / "vesktop/sessionData/Code Cache", support / "Microsoft/Teams/GPUCache"})
     assert eligible == checked, eligible
-    for target in [partitions / "dev/IndexedDB", partitions / "test/Service Worker/CacheStorage",
+    for target in [profile / "Default/Service Worker/CacheStorage", profile / "Default/Local Storage",
+                   profile / "extensions_crx_cache", home / ".gemini/tmp", partitions / "dev/IndexedDB", partitions / "test/Service Worker/CacheStorage",
                    partitions / "keep/Cache", home / ".docker/buildx/instances", home / ".dartServer/plugins",
                    home / "Library/Arduino15/packages", home / ".nuget/packages", home / ".local/share/NuGet/plugin-cache",
                    support / "Slack/Local Storage", caches / "BrowserOS/Default/Cache", support / "Dia/User Data/GPUPersistentCache",
@@ -203,12 +279,16 @@ def check_clean(home):
     refused = subprocess.run([BIN, "quarantine", pip, "--apply"], env=guarded, capture_output=True)
     assert refused.returncode and b"developer tool home" in refused.stderr and pip.is_dir()
     alias.unlink()
+    profile_lock = profile / "SingletonLock"
+    profile_lock.symlink_to("missing")
     lock = support / "BrowserOS/SingletonLock"
     lock.symlink_to("missing")
     protected = snapshot(home)
     locked = json.loads(subprocess.check_output([BIN, "clean", "-n", "--json"], env=env))
     assert not locked["errors"] and not any("BrowserOS/" in row["path"] for row in locked["items"])
+    assert not any("antigravity-browser-profile/" in row["path"] for row in locked["items"])
     assert snapshot(home) == protected
+    profile_lock.unlink()
     lock.unlink()
     browser = support / "Chromium"
     browser.symlink_to(home)
@@ -303,6 +383,27 @@ def check_device_support(home):
         assert {Path(row["path"]): row["bytes"] for row in preview["items"]} == expected, preview
         assert all(row["review_only"] for row in preview["items"]) and preview["bytes"] == sum(expected.values())
     assert snapshot(home) == before
+
+    # Mole #2199 narrows only the imported Playwright preset and extends
+    # the old iOS symbol-cache preset to every DeviceSupport platform.
+    mcp = home / "Library/Caches/ms-playwright-mcp/mcp-abc/Default/Cache"
+    put(mcp / "data", b"sample")
+    put(home / "Library/Caches/ms-playwright/chromium-1200/data", b"kept")
+    whitelist.write_text("~/Library/Caches/ms-playwright*\n"
+                         "~/Library/Developer/Xcode/iOS DeviceSupport/*/Symbols/System/Library/Caches/*\n")
+    env = dict(HOME=str(home), MOLE_XCODE_DEVICE_SUPPORT_KEEP="0")
+    rules = json.loads(subprocess.check_output([BIN, "clean", "--whitelist", "--json"], env=env))
+    assert str(home / "Library/Caches/ms-playwright*") in rules and str(xcode) in rules, rules
+    for local in (False, True):
+        if local:
+            extra = home / ".config/sweep/whitelist"
+            put(extra, b"~/Library/Caches/ms-playwright*\n")
+            extra.chmod(0o600)
+        before = snapshot(home)
+        preview = json.loads(subprocess.check_output([BIN, "clean", "-n", "--json"], env=env))
+        expected = {xcode / "Products"} if local else {xcode / "Products", mcp}
+        assert {Path(row["path"]) for row in preview["items"]} == expected, preview
+        assert snapshot(home) == before
 
 
 def check_compat_report(home):
@@ -415,6 +516,8 @@ def check_project_hint(home):
 
 
 if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        check_agent_versions(Path(tmp).resolve())
     with tempfile.TemporaryDirectory() as tmp:
         check_project_hint(Path(tmp).resolve())
     with tempfile.TemporaryDirectory() as tmp:

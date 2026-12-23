@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+// As in Mole's parseSystemPowerFanSpeed, only use an actual speed field.
+// Some Macs report no reading. Never infer one from thermal or power data.
+priv fn fan_speed(report: str) -> u64 {
+    for line in report.lines() {
+        let split = try { line.find(":")? } catch { std.NotFound { .. } => { continue }, }
+        let field = folded(line[..split].trim())
+        if !field.contains("fan") || !field.contains("speed") { continue }
+        if field.contains("max") || field.contains("min") || field.contains("target") { continue }
+        let text = line[split+1..].trim()
+        if text.ends_with(",") { text = text[..text.len()-1].trim() }
+        if text.len() >= 2 && text.starts_with("\"") && text.ends_with("\"") { text = text[1..text.len()-1].trim() }
+        let value = if folded(text).ends_with(" rpm") { text[..text.len()-4].trim() } else { text.clone() }
+        if decimal_field(value) is .Some(rpm) { return rpm }
+    }
+    0
+}
+
+@derive(Copy)
+priv struct FanSample { speed: u64 = 0, refresh: u64 = 0 }
+
+priv fn sample_fan(streaming: bool, mut fan: FanSample) needs { Directory } {
+    if Directory.clock_ms() < fan.refresh { return }
+    let buf = std.bytes.Bytes.zeroed(65536)
+    let n = Directory.power_report(if streaming { 1 } else { 0 }, mut buf.slice_mut(0, 65536))
+    if n == -2 { return }
+    // Cache unavailable readings too. A missing fan must never start a
+    // fresh profiler process per frame.
+    fan.refresh = Directory.clock_ms() + 30000
+    fan.speed = 0
+    if n <= 0 { return }
+    let text = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+        std.Malformed { .. } => { return },
+    }
+    fan.speed = fan_speed(text)
+}
+
+test "power profile fan speed is separate from temperatures and unrelated numbers" {
+    assert fan_speed("Power:\n  Maximum Fan Speed: 6000 RPM\n  Temperature: 3100\n  Fan Speed: 2234 RPM\n") == 2234
+    assert fan_speed("\"fan_speed\": \"2025 rpm\",") == 2025
+    assert fan_speed("Fan Count: 2\n  fan speed: 1570") == 1570
+    assert fan_speed("Fan Speed: unavailable\n  Battery Power: 55\n  Fan Speed: -1 RPM") == 0
+}

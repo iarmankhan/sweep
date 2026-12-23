@@ -314,7 +314,15 @@ def verify_standalone(home):
     def confirm(reply, expected=0):
         verify_quarantine.interact(home, env, ["remove"], [(b"Type yes", reply)], expected, mo)
 
+    rc = home / ".bashrc"
+    rc.write_bytes(b"export BEFORE=yes")
+    verify_quarantine.interact(home, dict(env, SHELL="/bin/bash"), ["completion"],
+                               [(b"[y/N]", b"y\n")], binary=mo)
+    original_rc = rc.read_bytes()
+    assert b"~/.bashrc" in subprocess.check_output([mo, "remove", "-n"], env=env)
     confirm(b"no\n")
+    assert rc.read_bytes() == original_rc
+
     def replace_alias():
         mole.unlink()
         mole.symlink_to(other)
@@ -342,7 +350,10 @@ def verify_standalone(home):
     binary = root / "sweep"
     mo, mole = compat / "mo", compat / "mole"
     notes = compat / "personal"
-    confirm(b"yes\n")
+    assert rc.read_bytes() == original_rc
+    verify_quarantine.interact(home, env, ["remove"],
+                               [(b"Type yes", b"yes\n"), (b"blocks too?", b"no\n")], binary=mo)
+    assert rc.read_bytes() == original_rc
     assert not binary.exists() and not mo.is_symlink() and not mole.is_symlink()
     assert notes.read_bytes() == b"keep" and other.read_bytes() == b"unrelated"
     assert list(root.iterdir()) == [compat]
@@ -539,9 +550,30 @@ fi
         reason = "Please update to Xcode 27.0"
         verify_quarantine.interact(home, dict(env, UPGRADE_FAILURE=reason), ("update",),
                                    [(b"Type yes", b"yes\n"), (reason.encode(), b"")], expected=1)
-        for command in ("update", "remove"):
-            for reply in (b"no\n", b"yes\n"):
-                verify_quarantine.interact(home, env, (command,), [(b"Type yes", reply)])
+        for reply in (b"no\n", b"yes\n"):
+            verify_quarantine.interact(home, env, ("update",), [(b"Type yes", reply)])
+        verify_quarantine.interact(home, env, ("remove",), [(b"Type yes", b"no\n")])
+        # Only the exact installed suffix is eligible, never a marker alone.
+        verify_quarantine.interact(home, fish, ("completion",), [(b"[y/N]", b"y\n")])
+        body = login.read_bytes()
+        inode = login.stat().st_ino
+        bashrc.symlink_to(login)
+        zshrc = home / ".zshrc"
+        edited = zshrc.read_bytes() + b"# later user setting\n" if zshrc.exists() else b"# Sweep shell completion\n"
+        zshrc.write_bytes(edited)
+        preview = subprocess.check_output([binary, "remove", "-n"], env=env)
+        assert b"~/.bash_profile" in preview and b"sweep.fish" in preview
+        assert b"~/.bashrc" not in preview and b"~/.zshrc" not in preview and login.read_bytes() == body
+
+        def edit_fish():
+            target.write_bytes(b"# changed while confirming\n")
+            return b"yes\n"
+
+        verify_quarantine.interact(home, env, ("remove",),
+                                   [(b"Type yes", b"yes\n"), (b"blocks too?", edit_fish)], expected=1)
+        assert target.read_bytes() == b"# changed while confirming\n"
+        assert login.read_bytes() == b"export PREVIOUS=yes\n" and login.stat().st_ino == inode
+        assert bashrc.is_symlink() and zshrc.read_bytes() == edited
     finally:
         verify_quarantine.BINARY = original
     assert changes.read_text().splitlines() == ["upgrade iarmankhan/tap/sweep", "uninstall iarmankhan/tap/sweep"]

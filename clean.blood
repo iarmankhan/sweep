@@ -232,7 +232,10 @@ priv fn clean_inventory(base: str, protected_paths: Vec<str>, debug: bool, previ
     agent_browser_caches(base, keep, mut report)
     sandbox_preview(base, keep, mut report)
     system_preview(base, keep, mut report)
-    if preview { preview_home_trash(base, keep, mut report) }
+    if preview {
+        preview_home_trash(base, keep, mut report)
+        agent_versions_preview(base, keep, mut report)
+    }
     report.review_only = orphan_review(base, keep)
     rank(mut report)
     report
@@ -298,9 +301,17 @@ priv fn split_browser_caches(base: str, keep: Vec<str>, mut report: Report) need
     }
 }
 
-// Inspect only regenerable browser leaves. These tools can be running in the
-// background, so the profile paths stay outside the quarantine allowlist.
+// Inspect only regenerable browser leaves. Only Antigravity has a matching
+// runtime and lock guard for reversible moves. Other profiles are preview-only.
 priv fn agent_browser_caches(base: str, keep: Vec<str>, mut report: Report) needs { Directory, std.sys.Stdio } {
+    let profile = join(base, ANTIGRAVITY)
+    if Directory.probe(profile) == 1 &&
+       (Directory.login_home(base) != 1 || cache_processes_idle("Antigravity")) {
+        for leaf in antigravity_leaves() {
+            let path = join(profile, leaf)
+            if cache_unlocked(base, path, "Antigravity") { clean_folder(path, keep, mut report) }
+        }
+    }
     let codex = join(base, "Library/Caches/Codex")
     let web: Vec<str> = ["Cache", "Code Cache"]
     if Directory.probe(codex) == 1 {

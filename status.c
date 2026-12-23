@@ -44,7 +44,7 @@ enum { BUSY, TICKS, CPUS, TOTAL, AVAIL, UPTIME, RX, TX, NET_OK, READ_BYTES,
 enum { PHYSICAL = COUNTERS, PERFORMANCE, EFFICIENCY, LOAD_ONE, LOAD_FIVE, LOAD_FIFTEEN,
        SWAP_USED, SWAP_TOTAL, CACHED, PRESSURE, PROCESSES, BAT_STATE, CHARGE,
        MINUTES_LEFT, CYCLES, CAPACITY, BAT_TEMP, ADAPTER_W, SYSTEM_MW,
-       BAT_DISCHARGE_MW, BAT_CHARGE_MW, SAMPLED_CORES, TICK_HZ, GPU_SEEN, GPU_BUSY, GPU_CORES, GPU_BYTES,
+       BAT_DISCHARGE_MW, BAT_CHARGE_MW, SAMPLED_CORES, TICK_HZ,
        CORE_BASE = 40, MAX_CORES = 512, EXTENDED = CORE_BASE + 2 * MAX_CORES };
 
 // Read active modes only. A display name or a supported mode can advertise
@@ -388,16 +388,15 @@ static void battery(uint64_t *v, char *text) {
     CFRelease(d);
 }
 
-// Inspect only the first accelerator's public metrics. Missing load
-// remains distinguishable from a measured idle GPU via the +1 encoding.
-static void gpu(uint64_t *v, char *text) {
-    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOAccelerator"));
-    if (!service) return;
-    v[GPU_SEEN] = 1;
+// Keep each accelerator's name, load and memory together. The first
+// counter is utilization in hundredths of a percent plus one (zero means
+// unavailable), followed by core count and bytes in use.
+static void gpu_row(io_service_t service, uint64_t *v, char *name) {
+    enum { GPU_BUSY, GPU_CORES, GPU_BYTES };
     CFTypeRef model = IORegistryEntryCreateCFProperty(service, CFSTR("model"), NULL, 0);
     if (model) {
-        if (CFGetTypeID(model) == CFStringGetTypeID())
-            CFStringGetCString(model, text + 832, 128, kCFStringEncodingUTF8);
+        if (CFGetTypeID(model) == CFStringGetTypeID() &&
+            !CFStringGetCString(model, name, 128, kCFStringEncodingUTF8)) name[0] = 0;
         CFRelease(model);
     }
     CFNumberRef cores = IORegistryEntryCreateCFProperty(service, CFSTR("gpu-core-count"), NULL, 0);
@@ -408,13 +407,12 @@ static void gpu(uint64_t *v, char *text) {
         CFRelease(cores);
     }
     CFDictionaryRef stats = IORegistryEntryCreateCFProperty(service, CFSTR("PerformanceStatistics"), NULL, 0);
-    IOObjectRelease(service);
     if (stats && CFGetTypeID(stats) == CFDictionaryGetTypeID()) {
         CFNumberRef busy = CFDictionaryGetValue(stats, CFSTR("Device Utilization %"));
-        int32_t percent = 0;
+        double percent = 0;
         if (busy && CFGetTypeID(busy) == CFNumberGetTypeID() &&
-            CFNumberGetValue(busy, kCFNumberSInt32Type, &percent) && percent >= 0 && percent <= 100)
-            v[GPU_BUSY] = 1 + percent;
+            CFNumberGetValue(busy, kCFNumberDoubleType, &percent) && percent >= 0 && percent <= 100)
+            v[GPU_BUSY] = 1 + (uint64_t)(percent * 100 + 0.5);
         int64_t bytes = number(stats, CFSTR("In use system memory"));
         if (bytes > 0) v[GPU_BYTES] = bytes;
     }
@@ -464,7 +462,6 @@ static void details(uint64_t *v, char *text) {
     }
     mach_port_deallocate(mach_task_self(), host);
     battery(v, text);
-    gpu(v, text);
 }
 #else
 static void details(uint64_t *v, char *text) {
@@ -549,6 +546,31 @@ int32_t sweep_volume_info(uint64_t dir, uint64_t deadline, uint8_t *text, size_t
         break;
     }
     fclose(mounts);
+    return 0;
+#endif
+}
+
+// Sample once per displayed frame. The CPU baseline and diagnostics
+// never need GPU data. No profiler subprocess or privileged sampler.
+int32_t sweep_audit_gpus(uint64_t *rows, size_t count, uint8_t *names, size_t cap) {
+#ifdef __APPLE__
+    if (count != 8 * 3 || cap != 8 * 128) return -1;
+    CFMutableDictionaryRef match = IOServiceMatching("IOAccelerator");
+    io_iterator_t iter = IO_OBJECT_NULL;
+    if (!match || IOServiceGetMatchingServices(kIOMainPortDefault, match, &iter) != KERN_SUCCESS) return -1;
+    memset(rows, 0, count * sizeof *rows);
+    memset(names, 0, cap);
+    int n = 0;
+    for (; n < 8; n++) {
+        io_service_t service = IOIteratorNext(iter);
+        if (!service) break;
+        gpu_row(service, rows + n * 3, (char *)names + n * 128);
+        IOObjectRelease(service);
+    }
+    IOObjectRelease(iter);
+    return n;
+#else
+    (void)rows; (void)count; (void)names; (void)cap;
     return 0;
 #endif
 }
@@ -772,29 +794,37 @@ int32_t sweep_platform(uint8_t *buf, size_t cap) {
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
+#include <dispatch/dispatch.h>
 #include <sys/wait.h>
 
 // Drain while the child runs. A profiler report can exceed the pipe buffer.
 // Return only a complete result, never a partial list from a slow process.
 extern uint64_t sweep_clock_ms(void);
-static int64_t bluetooth_report(uint8_t *buf, size_t cap) {
-    char *args[] = {"/usr/sbin/system_profiler", "-timeout", "2", "SPBluetoothDataType", NULL};
+static int64_t profiler_report(char *section, uint8_t *buf, size_t cap, uint64_t budget) {
+    char *args[] = {"/usr/sbin/system_profiler", "-timeout", "2", section, NULL};
     char *env[] = {"PATH=/usr/bin:/bin", "LC_ALL=C", "LANG=C", NULL};
     int pipefd[2];
     if (pipe(pipefd)) return -1;
     int64_t result = -1;
     posix_spawn_file_actions_t actions;
     if (fcntl(pipefd[0], F_SETFL, O_NONBLOCK) || posix_spawn_file_actions_init(&actions)) goto done;
+    posix_spawnattr_t attr;
+    if (posix_spawnattr_init(&attr)) {
+        posix_spawn_file_actions_destroy(&actions);
+        goto done;
+    }
     pid_t pid;
-    int failure = posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO) ||
+    int failure = posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT) ||
+        posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO) ||
         posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) ||
         posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) ||
-        posix_spawn(&pid, args[0], &actions, NULL, args, env);
+        posix_spawn(&pid, args[0], &actions, &attr, args, env);
+    posix_spawnattr_destroy(&attr);
     posix_spawn_file_actions_destroy(&actions);
     if (failure) goto done;
     close(pipefd[1]);
     pipefd[1] = -1;
-    uint64_t deadline = sweep_clock_ms() + 2500;
+    uint64_t deadline = sweep_clock_ms() + budget;
     size_t used = 0;
     struct pollfd read_end = { .fd = pipefd[0], .events = POLLIN };
     for (;;) {
@@ -827,9 +857,46 @@ done:
 
 int64_t sweep_audit_bluetooth(uint8_t *buf, size_t cap) {
 #ifdef __APPLE__
-    return bluetooth_report(buf, cap);
+    return profiler_report("SPBluetoothDataType", buf, cap, 2500);
 #else
     (void)buf; (void)cap;
+    return -1;
+#endif
+}
+
+#ifdef __APPLE__
+// The serial status loop owns one job. A watch frame never waits for the
+// profiler. The worker borrows no caller memory, even if the dashboard exits.
+struct power_job {
+    dispatch_group_t group;
+    uint8_t data[65536];
+    int64_t len;
+};
+static void read_power(void *context) {
+    struct power_job *job = context;
+    job->len = profiler_report("SPPowerDataType", job->data, sizeof job->data, 1000);
+}
+#endif
+
+int64_t sweep_audit_power_report(int32_t streaming, uint8_t *buf, size_t cap) {
+#ifdef __APPLE__
+    static struct power_job job;
+    if (cap != sizeof job.data) return -1;
+    if (!streaming) return profiler_report("SPPowerDataType", buf, cap, 350);
+    if (!job.group) {
+        job.group = dispatch_group_create();
+        if (!job.group) return -1;
+        dispatch_group_async_f(job.group, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0),
+                               &job, read_power);
+    }
+    if (dispatch_group_wait(job.group, DISPATCH_TIME_NOW)) return -2;
+    dispatch_release(job.group);
+    job.group = NULL;
+    if (job.len > 0) memcpy(buf, job.data, (size_t)job.len);
+    memset(job.data, 0, sizeof job.data);
+    return job.len;
+#else
+    (void)streaming; (void)buf; (void)cap;
     return -1;
 #endif
 }

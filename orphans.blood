@@ -165,6 +165,15 @@ priv fn product_review(app: AppListing, owners: Map<str, str>, mut candidates: V
         "Caches/SentryCrash/@", "Caches/KSCrash/@"] {
         candidates.push(template.replace("@", name))
     }
+    if name.len() > 3 && name.contains(" ") {
+        for separator in ["", "_", "-"] {
+            let variant = name.replace(" ", separator)
+            if variant.len() >= 3 && !variant.starts_with(".") && !shared_product(variant) &&
+               (owners.lookup(folded(variant)) ?? "") == app.path {
+                candidates.push("Preferences/${variant}")
+            }
+        }
+    }
     for variant in [name.replace(" ", "-"), name.replace(" ", "")] {
         let lower = folded(variant)
         if lower.len() < 3 || shared_product(lower) || (owners.lookup(lower) ?? "") != app.path { continue }

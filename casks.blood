@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+// Mole's _mole_brew_info_token_is_storable. Validate after collecting
+// receipts so a malformed second token cannot resolve an ambiguous link.
+priv fn valid_cask_token(token: str) -> bool {
+    for i in 0..token.len() {
+        let c = token.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { continue }
+        if i == 0 || (c != '@' && c != '.' && c != '_' && c != '+' && c != '-') { return false }
+    }
+    !token.is_empty()
+}
+
+// Never open a path from a receipt. A relative target may climb only the
+// no-follow directory chain already scanned. Reject child/../ shortcuts
+// (the child could be a symlink) and compare only against inventoried paths.
+priv fn receipt_target(parent: str, raw: str) -> str {
+    if raw.starts_with("/") { return raw.clone() }
+    let end = parent.len()
+    let start = 0u64
+    while raw[start..].starts_with("../") || raw[start..].starts_with("./") {
+        if raw[start..].starts_with("./") { start += 2; continue }
+        // On Darwin, Directory.open anchors these aliases under /private.
+        // Climbing past one lexically would misidentify its physical parent.
+        if end == 0 || (std.os.macos() && end == 4 &&
+           (parent[..end] == "/tmp" || parent[..end] == "/var" || parent[..end] == "/etc")) { return "" }
+        end -= 1
+        while end > 0 && parent.byte(end) != '/' { end -= 1 }
+        start += 3
+    }
+    let target = join(parent[..end], raw[start..])
+    if physical(target) { target } else { "" }
+}
+
+priv struct CaskScan {
+    deadline: u64, remaining: u64 = 50000,
+    owners: Map<str, str> = Map.new<str, str>(),
+}
+
+// A partial scan cannot establish unique ownership. Keep the application
+// inventory available but discard all receipt-derived names on failure.
+priv fn cask_owners(prefix: str) -> Map<str, str> needs { Directory } {
+    if !physical(prefix) { return Map.new<str, str>() }
+    let path = join(prefix, "Caskroom")
+    let room = Directory.open(0, path)
+    if room == 0 { return Map.new<str, str>() }
+    defer Directory.close(room)
+    let scan = CaskScan { deadline: Directory.clock_ms()+2000 }
+    if !cask_links(room, path, 0, "", mut scan) { return Map.new<str, str>() }
+    move scan.owners
+}
+
+priv fn cask_links(dir: u64, path: str, depth: u64, token: str, mut scan: CaskScan) -> bool needs { Directory } {
+    let modified = Directory.modified(dir)
+    if modified == 0 { return false }
+    let buf = std.bytes.Bytes.zeroed(4096)
+    let meta: Vec<u64> = [0,0]
+    loop {
+        if scan.remaining == 0 || Directory.clock_ms() >= scan.deadline { return false }
+        scan.remaining -= 1
+        let n = Directory.next(dir, mut buf.slice_mut(0, 4096), mut meta.items.slice_mut(0, 2))
+        if n == 0 { return Directory.modified(dir) == modified }
+        if n < 0 { return false }
+        let name = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+            std.Malformed { .. } => { return false },
+        }
+        if name.starts_with(".") { continue }
+        if depth < 2 && meta[0] == 2 {
+            let child = Directory.open(dir, name)
+            if child == 0 { return false }
+            defer Directory.close(child)
+            let folder = join(path, name)
+            let owner = if depth == 0 { move name } else { token }
+            if !cask_links(child, folder, depth+1, owner, mut scan) { return false }
+        } else if depth == 2 && meta[0] == 0 && suffix_matches(name, ".app") {
+            let len = Directory.app_link(dir, name, mut buf.slice_mut(0, 4096))
+            if len <= 0 { return false }
+            let raw = try { std.text.from_utf8_slice(buf.view_range(0, len.to_u64()))? } catch {
+                std.Malformed { .. } => { return false },
+            }
+            if basename(raw) != name { continue }
+            let target = receipt_target(path, raw)
+            if target.is_empty() { continue }
+            remember_link(mut scan.owners, target, token)
+        }
+    }
+}

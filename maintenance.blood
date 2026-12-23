@@ -46,7 +46,10 @@ priv fn manage_package(command: str, preview: bool, force: bool) -> u8 needs { Q
     let fetch = if detected is .Some(keg) { command == "update" && keg.keg.starts_with("HEAD-") } else { false }
     let display = if fetch { "upgrade --fetch-HEAD" } else { action.clone() }
     std.sys.Stdio.write_out("Homebrew: brew ${display} ${formula}. Quarantine receipts are separate.\n")?
-    if preview { return 0 }
+    if preview {
+        if command == "remove" { return remove_completions(true)? }
+        return 0
+    }
     if Directory.terminal() == 0 { return refuse("interactive confirmation required. Use --dry-run to preview") }
     if (std.os.current_euid() ?? 0u32) == 0 { return refuse("Homebrew management requires a non-root account") }
     let .Some(install) = detected else { return refuse("expected a verified Sweep Homebrew installation receipt") }
@@ -79,6 +82,7 @@ priv fn manage_package(command: str, preview: bool, force: bool) -> u8 needs { Q
         return refuse("Homebrew ${action} failed")
     }
     std.sys.Stdio.write_out("Homebrew ${action} completed.\n")?
+    if command == "remove" { return remove_completions(false)? }
     0
 }
 

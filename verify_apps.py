@@ -35,6 +35,9 @@ def verify(home):
     link = home / "brew/Caskroom/fixture-stable/1.1/Fixture.app"
     link.parent.mkdir(parents=True)
     link.symlink_to(app)
+    invalid = home / "brew/Caskroom/--unsafe/1.1" / sibling.name
+    invalid.parent.mkdir(parents=True)
+    invalid.symlink_to(sibling)
     cache = data / "Caches/org.demo.fixture"
     prefs = data / "Preferences/org.demo.fixture.plist"
     support = data / "Application Support/Fixture & Co"
@@ -43,6 +46,8 @@ def verify(home):
     prefs.write_bytes(b"fixture")
     review = [
         data / "Preferences/ByHost/org.demo.fixture.08AB.plist",
+        data / "Preferences/Fixture&Co",
+        data / "Preferences/Fixture_&_Co",
         data / "HTTPStorages/org.demo.fixture.binarycookies",
         data / "Application Support/org.demo.fixture.stable",
         data / "Group Containers/group.org.demo.fixture",
@@ -72,6 +77,8 @@ def verify(home):
     (data / "Group Containers/group.org.demo.fixture.link").symlink_to(support)
     (data / "Preferences/ByHost/org.demo.fixturehelper.plist").touch()
     (data / "Application Support/org.demo.fixture.other").mkdir()
+    (data / "Preferences/Fixture-&-Co").symlink_to(support)
+    (data / "Preferences/Fixture&CoPlus").mkdir()
     (data / "Services/Fixture & Co Plus.workflow").mkdir()
     (data / "QuickLook/Fixture & Co Extra.qlgenerator").mkdir()
     (data / "Spotlight").mkdir()
@@ -130,6 +137,7 @@ def verify(home):
     assert row["source"] == "Homebrew" and row["uninstall_name"] == "fixture-stable", row
     [other] = invoke("--list", sibling)
     assert other["name"] == "Fíxture Beta" and other["bundle_id"] == "org.demo.fixture.beta", other
+    assert other["source"] == "App" and other["uninstall_name"] == other["name"], other
     assert invoke("--list", app, "~/Applications/Fixture Beta.app/", app) == [row, other]
     assert invoke("--list", apps / "Missing.app", "Fixture Beta") == [other]
     [kept] = invoke("-n", app, "--json", "--keep-data")
@@ -146,6 +154,44 @@ def verify(home):
                           env=env, capture_output=True).returncode == 2
     assert before == {p: p.lstat().st_mtime_ns for p in home.rglob("*")}
     assert prefs.read_bytes() == b"fixture" and (data / "Containers/org.demo.fixture").is_symlink()
+
+    # The receipt directory, never the caller's working directory, anchors
+    # a relative target. Mixed absolute and relative owners stay ambiguous.
+    relative = home / "brew/Caskroom/fixture@beta/2.0" / app.name
+    relative.parent.mkdir(parents=True)
+    target = os.path.relpath(app, relative.parent)
+    relative.symlink_to(target)
+    assert invoke("--list", app)[0]["source"] == "App"
+    if os.getuid() != 0:
+        relative.parent.chmod(0)
+        try:
+            assert invoke("--list", app)[0]["source"] == "App"
+        finally:
+            relative.parent.chmod(0o700)
+    link.unlink()
+    [managed] = invoke("-n", app, "--json", "--keep-data")
+    assert managed["app"] == dict(row, uninstall_name="fixture@beta")
+    # Keep discovery inside the fixture. The explicit sibling path selects
+    # one unrelated app even when the subsequent query is ambiguous.
+    companion = apps / "fixture@beta companion.app"
+    companion.mkdir()
+    (companion / "payload").write_bytes(b"fixture")
+    assert invoke("--list", sibling, "fixture@beta") == [other, managed["app"]]
+    collision = apps / "fixture@beta.app"
+    companion.rename(collision)
+    assert invoke("--list", sibling, "fixture@beta") == [other]
+    collision.rename(companion)
+    duplicate = relative.parent / companion.name
+    duplicate.symlink_to(companion)
+    assert invoke("--list", sibling, "fixture@beta") == [other]
+    duplicate.unlink()
+    (companion / "payload").unlink()
+    companion.rmdir()
+    relative.unlink()
+    relative.symlink_to(target.replace("Applications/", "Missing/../Applications/"))
+    assert invoke("--list", app)[0]["source"] == "App"
+    relative.unlink()
+    link.symlink_to(app)
 
     # Match the bundle ID, filename and display label independently. Broader
     # local safeguards must not claim a vendor match for an unrelated product.

@@ -4,7 +4,20 @@ Sweep is a standalone implementation. It does not execute Mole, its shell librar
 
 The current comparison target is [Mole at e1180cc](https://github.com/tw93/Mole/tree/e1180cc9e61de3461f4179e51d8da640848784bc). Run scripts in preview mode before switching. The two tools differ in cleanup policy and output. **Starting in RC 18, `mo purge --yes` and `mole purge --yes` permanently delete eligible project outputs.** Use `sweep purge --yes` for reversible quarantine. Permanent app removal still requires `--permanent`. Since RC 19, interactive `mo clean` and `mole clean` can permanently remove reviewed home Trash entries after two typed prompts. All service changes require confirmation.
 
-## RC 24 development changes
+## RC 25 development changes
+
+- On macOS, interactive `clean` can move a user-owned file older than seven days to private Trash after a separate confirmation. This covers direct `.cache`, `.tmp` and `.log` files in `/Library/Caches` and direct `.ips` and `.crash` files in `/Library/Logs/DiagnosticReports`. The user must already have permission to move it. Root-owned files, nested files and other system logs stay review-only. Restore by moving the file back to the original path printed during confirmation. No space is freed until Trash is emptied.
+- The analyzer opens the local Library folder from Home. Refreshing Top Files preserves the current filter and sort order and clears stale selections.
+- Status reports up to eight accelerators and distinguishes a missing utilization reading from zero load. The dashboard and watch mode check fan RPM in the background every 30 seconds. Set `SWEEP_FAN=0` to skip this or `SWEEP_FAN=1` to include a bounded profiler check in one-shot status. Missing RPM reports as zero.
+- After removal, a separate prompt lets you remove a matching Sweep completion block at the end of a shell profile. Backups are retained. Avoid editing the profile concurrently because another writer could race the final truncation.
+- On macOS, `clean` can quarantine eight Antigravity browser cache folders after checking for Gemini, Antigravity, browser processes and profile locks. Gemini history, sign-ins, offline data and service-worker storage stay in place.
+- The app inventory rejects invalid Homebrew cask tokens, resolves relative Caskroom links and previews additional preference files for apps with spaces in their names.
+- Preview older Claude, Cursor and Copilot versions. The active launcher target and the newest inactive version are kept by default. Set `MOLE_AI_AGENTS_KEEP` to change the inactive count. These entries are review-only.
+
+## RC 24 changes
+
+[RC 24](https://github.com/iarmankhan/sweep/releases/tag/v0.3.0-rc.24) passed 25 Blood tests, 134 selected upstream tests, nine Python suites, four native harnesses and a Go analyzer comparison on Apple silicon using disposable fixtures. Hosted Linux passed 133 upstream tests per architecture. The release includes 792 timing samples across three platforms. These checks cover a subset of Mole. Privileged live changes, replacement of real signed apps and recovery on physical external drives remain unverified.
+
 
 - Standalone updates announce their check and retry transient network failures up to twice. Every attempt starts with a fresh response. A failed digest check stops the update.
 - The main menu ignores bracketed pastes. Project cleanup checks running processes for paths in command arguments and checks working directories for selected project types. A relative argument outside the project can still evade detection.
@@ -184,7 +197,7 @@ For a default clean scan, `--debug` or `MO_DEBUG=1` appends an inventory summary
 
 A private regular `~/.config/mole/purge_paths` may contain local paths under HOME, one per line. Absolute paths and `~/` are accepted. Use non-overlapping roots. Avoid cloud-backed or mounted folders. A missing file selects defaults. For read-only previews an empty or comment-only imported file selects defaults without discovering new roots. Repeated paths and trailing slashes are normalized in previews. Changes require strict configuration. Malformed files, symlinks, unsupported roots and unsafe permissions stop the scan. Sweep never executes configuration as shell code.
 
-Cleanup and quarantine read protection paths from `~/.config/mole/whitelist`. Terminal wildcards and home shortcuts are supported. Other patterns block cleanup. Local protection rules supplement imported rules. Local purge roots override imported roots until cleared. The inventory may show protected items. Set `MOLE_DRY_RUN=1` or use `-n` to preview. A preview never overrides a safety refusal.
+Cleanup and quarantine read protection paths from `~/.config/mole/whitelist`. Terminal wildcards and home shortcuts are supported. The imported Mole preset `~/Library/Caches/ms-playwright*` protects the browser installation and allows MCP cache previews. Sweep-local wildcards and all mutation checks keep the original prefix protection. The legacy iOS and newer cross-platform DeviceSupport symbol-cache presets protect recognized DeviceSupport directories in previews and the whole Xcode tree during changes. Other patterns block cleanup. Local protection rules supplement imported rules. Local purge roots override imported roots until cleared. The inventory may show protected items. Set `MOLE_DRY_RUN=1` or use `-n` to preview. A preview never overrides a safety refusal.
 
 Use `sweep history --receipts` and then `sweep restore RECEIPT --apply` to restore quarantined items. For an external move, keep the printed receipt path. If the mount name changes, use the new path, for example `sweep restore "/Volumes/New Name/.sweep-quarantine/TICKET" --apply`. Sweep checks the volume UUID and file identities before restoring. App and installer moves go straight to Finder Trash, where they can be recovered manually.
 

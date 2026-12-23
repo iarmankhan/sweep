@@ -27,8 +27,10 @@ pub extern service Directory {
     fn app_link(dir: u64, name: [u8], mut buf: [u8]) -> i64 = "sweep_app_link"
     fn flush_allowed() -> i32 = "sweep_flush_allowed"
     fn device(dir: u64) -> u64 = "sweep_external_device"
+    fn system_stamp(parent: u64, name: [u8], size: u64, mut out: [u64]) -> i32 = "sweep_q_system_stamp"
     fn login_home(home: [u8]) -> i32 = "sweep_login_home"
     fn local(dir: u64) -> i32 = "sweep_external_local"
+    fn antigravity_idle() -> i32 = "sweep_q_antigravity_idle"
     fn editor_idle(owner: [u8]) -> i32 = "sweep_editor_idle"
     fn volume_list(primary: [u8], mut data: [u64], mut text: [u8]) -> i32 = "sweep_volume_list"
     fn volume_smart(device: [u8], deadline: u64, mut result: [u8]) = "sweep_volume_smart"
@@ -43,6 +45,7 @@ pub extern service Directory {
     fn fixture_root(home: [u8], root: [u8], mut buf: [u8]) -> i64 = "sweep_external_fixture_root"
     fn pam_admin() -> i32 = "sweep_pam_admin"
     fn pam_save(policy: [u8], old: [u8], data: [u8]) -> i32 = "sweep_pam_save"
+    fn remove_completion(home: u64, target: i32, script: [u8], mut reviewed: [u64], apply: i32) -> i32 = "sweep_completion_remove"
     fn install_completion(home: u64, shell: i32, script: [u8], mut reviewed: [u64]) -> i32 = "sweep_completion_install"
     fn optimize_log(home: u64, items: u64, failed: u64, preview: i32) -> i32 = "sweep_optimize_log"
     fn purge_alias() -> i32 = "sweep_menu_purge_alias"
@@ -67,9 +70,11 @@ pub extern service Directory {
     fn interfaces(mut counters: [u64], mut text: [u8]) -> i32 = "sweep_interfaces"
     fn processes(mut rows: [u64], mut names: [u8]) -> i32 = "sweep_processes"
     fn platform(mut data: [u8]) -> i32 = "sweep_platform"
+    fn power_report(streaming: i32, mut data: [u8]) -> i64 = "sweep_audit_power_report"
     fn bluetooth_hid(mut data: [u8]) -> i32 = "sweep_audit_bluetooth_hid"
     fn bluetooth(mut data: [u8]) -> i64 = "sweep_audit_bluetooth"
     fn refresh_rate() -> u64 = "sweep_refresh_rate"
+    fn gpus(mut counters: [u64], mut names: [u8]) -> i32 = "sweep_audit_gpus"
     fn metrics(mut counters: [u64], mut text: [u8]) -> i32 = "sweep_metrics"
     fn pause_ms(ms: u64) -> i32 = "sweep_pause_ms"
     fn slim_reset() = "sweep_slim_reset"
@@ -108,6 +113,7 @@ priv struct Item { path: str, bytes: u64, is_dir: bool = false, partial: bool = 
 priv struct Report {
     // Internal identities are never serialized to an inventory.
     app_dates: Vec<AppDate> = [],
+    system_files: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>(),
     identities: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>(),
     review_only: Vec<str> = [],
     incomplete_review: bool = false,

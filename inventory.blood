@@ -35,11 +35,21 @@ priv fn installer(name: str) -> bool {
     suffix_matches(name, ".appimage")
 }
 
+// Only regenerated Chromium cache leaves. The rest of the profile can hold
+// accounts, offline data and service workers. Gemini also stores chats in tmp.
+priv const ANTIGRAVITY: str = ".gemini/antigravity-browser-profile"
+priv fn antigravity_leaves() -> Vec<str> {
+    ["Default/Cache", "Default/Code Cache", "Default/GPUCache", "Default/DawnGraphiteCache",
+     "Default/DawnWebGPUCache", "GraphiteDawnCache", "component_crx_cache", "extensions_crx_cache"]
+}
+
 // Only these application/leaf pairs may move. Discovery also lists other
 // rebuildable paths for review, including browser caches.
 priv fn cache_owner(home: str, path: str) -> str {
     let base = join(home, "")
     if !path.starts_with(base) { return "" }
+    let profile = join(home, "${ANTIGRAVITY}/")
+    if path.starts_with(profile) && antigravity_leaves().contains(path[profile.len()..]) { return "Antigravity" }
     match path[base.len()..] {
         ".dartServer/.analysis-driver" => { return "dart" },
         ".local/share/NuGet/http-cache" | ".local/share/NuGet/v3-cache" => { return "dotnet" },
@@ -86,6 +96,7 @@ priv fn cache_owner(home: str, path: str) -> str {
 }
 
 priv fn cache_processes_idle(owner: str) -> bool needs { Directory } {
+    if owner == "Antigravity" { return Directory.antigravity_idle() == 1 }
     // A restore, download or build may own the cache between file opens.
     let helpers: Vec<str> = match owner {
         "dart" => ["dartvm", "dartaotruntime", "dart_aot_runtime", "analysis_server"],
@@ -106,6 +117,8 @@ priv fn cache_owner_idle(home: str, path: str) -> bool needs { Directory } {
 }
 
 priv fn cache_unlocked(home: str, path: str, owner: str) -> bool needs { Directory } {
+    if owner == "Antigravity" && path.starts_with(join(home, "${ANTIGRAVITY}/Default/")) &&
+       Directory.probe(join(home, "${ANTIGRAVITY}/SingletonLock")) != 0 { return false }
     if owner == "Postman" && Directory.probe(join(home, "Library/Application Support/Postman/SingletonLock")) != 0 { return false }
     let root = picker_parent(path)
     if Directory.probe(join(root, "SingletonLock")) != 0 { return false }

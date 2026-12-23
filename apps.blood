@@ -146,40 +146,10 @@ priv fn metadata_plist(buf: std.bytes.Bytes, n: u64) -> AppInfo {
     xml_app(text)
 }
 
-// Resolve only unambiguous absolute symlink receipts. A matching filename
-// in another version's directory is insufficient evidence of cask ownership.
+// A second, distinct owner permanently marks the key as ambiguous.
 priv fn remember_link(mut links: Map<str, str>, target: str, token: str) {
     let old = links.lookup(target) ?? token.clone()
     links.insert(target.clone(), if token == old { token.clone() } else { "" })
-}
-
-priv fn cask_links(dir: u64, depth: u64, token: str, mut links: Map<str, str>) needs { Directory } {
-    let buf = std.bytes.Bytes.zeroed(4096)
-    let meta: Vec<u64> = [0,0]
-    loop {
-        let n = Directory.next(dir, mut buf.slice_mut(0, 4096), mut meta.items.slice_mut(0, 2))
-        if n == 0 || n == -2 { break }
-        if n < 0 { continue }
-        let name = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
-            std.Malformed { .. } => { continue },
-        }
-        if name.starts_with(".") { continue }
-        if depth < 2 && meta[0] == 2 {
-            let child = Directory.open(dir, name)
-            if child == 0 { continue }
-            defer Directory.close(child)
-            if depth == 0 { cask_links(child, 1, name, mut links) }
-            else { cask_links(child, 2, token, mut links) }
-        } else if depth == 2 && meta[0] == 0 && suffix_matches(name, ".app") {
-            let len = Directory.app_link(dir, name, mut buf.slice_mut(0, 4096))
-            if len <= 0 { continue }
-            let target = try { std.text.from_utf8_slice(buf.view_range(0, len.to_u64()))? } catch {
-                std.Malformed { .. } => { continue },
-            }
-            if !target.starts_with("/") || basename(target) != name { continue }
-            remember_link(mut links, target, token)
-        }
-    }
 }
 
 priv fn app_filename(path: str) -> str {
@@ -188,12 +158,8 @@ priv fn app_filename(path: str) -> str {
 }
 
 priv fn app_inventory(report: Report, opts: Options, mut prefixes: Map<str, str>) -> Vec<AppListing> needs { Directory, std.sys.Env } {
-    let links = Map.new<str, str>()
     let prefix = try { std.os.env("HOMEBREW_PREFIX")? } catch { std.NotFound { .. } => "/opt/homebrew", }
-    if physical(prefix) {
-        let room = Directory.open(0, join(prefix, "Caskroom"))
-        if room != 0 { cask_links(room, 0, "", mut links); Directory.close(room) }
-    }
+    let links = cask_owners(prefix)
     let apps: Vec<AppListing> = []
     let diagnostics = opts.preview && opts.with_data && !opts.list && !opts.permanent && report.items.len() <= 4096
     let buf = std.bytes.Bytes.zeroed(262144)
@@ -203,9 +169,10 @@ priv fn app_inventory(report: Report, opts: Options, mut prefixes: Map<str, str>
         let name = if info.name.is_empty() || info.name == "<invalid>" { file.clone() } else { info.name.clone() }
         if diagnostics { remember_diagnostics(mut prefixes, item.path, name, info.executable) }
         let cask = links.lookup(item.path) ?? ""
+        let managed = valid_cask_token(cask)
         apps.push(AppListing { name: name.clone(), path: item.path.clone(),
-            uninstall_name: if cask.is_empty() { name.clone() } else { cask.clone() },
-            source: if cask.is_empty() { "App" } else { "Homebrew" }, bundle_id: info.id.clone(),
+            uninstall_name: if managed { cask.clone() } else { name.clone() },
+            source: if managed { "Homebrew" } else { "App" }, bundle_id: info.id.clone(),
             size: if item.bytes == 0 { "N/A" } else { display_size(item.bytes) } })
     }
     apps
@@ -216,7 +183,6 @@ priv fn app_inventory(report: Report, opts: Options, mut prefixes: Map<str, str>
 priv fn app_matches(apps: Vec<AppListing>, query: str, partial: bool) -> Option<Vec<u64>> {
     let exact: Vec<u64> = []
     let fuzzy: Vec<u64> = []
-    let casks: Vec<u64> = []
     let term = folded(query)
     for i in 0..apps.len() {
         let app = apps[i]
@@ -226,16 +192,16 @@ priv fn app_matches(apps: Vec<AppListing>, query: str, partial: bool) -> Option<
         }
         let name = folded(app.name)
         let file = folded(app_filename(app.path))
-        if term == name || term == file || term == folded(basename(app.path)) {
+        // An exact token competes with exact app names, never with partial
+        // matches. Count an app matching both criteria only once.
+        if term == name || term == file || term == folded(basename(app.path)) ||
+           (app.source == "Homebrew" && term == folded(app.uninstall_name)) {
             exact.push(i)
         } else if partial && (name.contains(term) || file.contains(term)) { fuzzy.push(i) }
-        else if app.source == "Homebrew" && term == folded(app.uninstall_name) { casks.push(i) }
     }
     if exact.len() > 1 { return .None }
     if !exact.is_empty() { return .Some(move exact) }
-    if !fuzzy.is_empty() { return .Some(move fuzzy) }
-    if casks.len() > 1 { return .None }
-    .Some(move casks)
+    .Some(move fuzzy)
 }
 
 priv fn app_query(word: str) -> str needs { std.sys.Env, std.sys.Fs, Directory } {

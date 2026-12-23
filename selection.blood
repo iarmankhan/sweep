@@ -23,7 +23,7 @@ priv fn select_cleanup(report: Report, base: str, yes: bool, permanent: bool, pr
         std.sys.Stdio.write_out("Permanent purge. Eligible artifacts will be deleted without a restore copy.\n")?
     }
     if report.mode == "clean" {
-        std.sys.Stdio.write_out("Only verified app and developer cache directories can be quarantined. Other entries are informational.\n")?
+        std.sys.Stdio.write_out("Verified cache directories go to quarantine. Eligible user-owned system files require separate confirmation to move to Trash.\n")?
     }
     let choices = Set.new<u64>()
     if !yes && Directory.menu_screen() != 0 {
@@ -55,6 +55,14 @@ priv fn select_cleanup(report: Report, base: str, yes: bool, permanent: bool, pr
         if item.review_only {
             protected_count += 1
             if !yes { std.sys.Stdio.eprintln("sweep: review only, kept ${terminal_path(item.path)}") }
+            continue
+        }
+        if report.mode == "clean" && !item.is_dir {
+            if yes || permanent || report.incomplete_review { return refuse("interactive system file review required") }
+            let scanned = report.system_files.lookup(item.path) ?? []
+            let result = system_file_selected(item, base, scanned)?
+            if result == 2 { return code }
+            if result != 0 { return result }
             continue
         }
         if !item.path.starts_with(join(base, "")) { return refuse("candidate outside home") }

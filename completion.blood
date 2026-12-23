@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 namespace sweep
 
-priv fn completion(shell: str, install: bool, preview: bool) -> u8 needs { std.sys.Stdio, std.sys.Env, Directory } fails { std.sys.IoError } {
-    let lines: Vec<str> = match shell {
+priv fn completion_lines(shell: str) -> Vec<str> {
+    match shell {
         "bash" => [
         "_mole_completions() {",
         "    local word=\"$${COMP_WORDS[COMP_CWORD]}\" cmd=\"$${COMP_WORDS[1]}\" choices=\"\" literal=0 i item",
@@ -86,8 +86,18 @@ priv fn completion(shell: str, install: bool, preview: bool) -> u8 needs { std.s
         "if (( $$+functions[compdef] )); then compdef _mole mole mo sweep; fi",
         ],
         "fish" => fish_completion(),
-        _ => { return refuse("Usage: mo completion [bash|zsh|fish]") },
+        _ => [],
     }
+}
+
+priv fn completion_block(lines: Vec<str>) -> str {
+    let code = std.text.join(lines, "\n")
+    "\n# Sweep shell completion\n${code}\n# End Sweep shell completion\n"
+}
+
+priv fn completion(shell: str, install: bool, preview: bool) -> u8 needs { std.sys.Stdio, std.sys.Env, Directory } fails { std.sys.IoError } {
+    let lines = completion_lines(shell)
+    if lines.is_empty() { return refuse("Usage: mo completion [bash|zsh|fish]") }
     if install {
         let .Some(base) = home_path() else { return refuse("invalid HOME") }
         let home = Directory.open(0, base)
@@ -113,8 +123,7 @@ priv fn completion(shell: str, install: bool, preview: bool) -> u8 needs { std.s
             if Directory.terminal() == 0 { return refuse("Cancelled. Use sweep completion SHELL to print a script") }
             let reply = folded(answer("Install Sweep completion for sweep, mo and mole in ~/${target}? [y/N] ")?)
             if reply != "y" && reply != "yes" { return refuse("Cancelled") }
-            let code = std.text.join(lines, "\n")
-            let script = "\n# Sweep shell completion\n${code}\n# End Sweep shell completion\n"
+            let script = completion_block(lines)
             let current = Directory.open(0, base)
             if current == 0 { return refuse("cannot reopen HOME") }
             defer Directory.close(current)
@@ -155,4 +164,44 @@ priv fn fish_completion() -> Vec<str> {
         }
     }
     lines
+}
+
+priv struct CompletionTarget { id: i32, path: str, shell: str }
+priv struct CompletionRemoval { target: i32, path: str, script: str, stamp: Vec<u64> }
+
+priv fn remove_completions(preview: bool) -> u8 needs { Directory, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(base) = home_path() else { return 0 }
+    let home = Directory.open(0, base)
+    if home == 0 { return 0 }
+    defer Directory.close(home)
+    if Directory.local(home) != 1 { return 0 }
+    let targets = [
+        CompletionTarget { id: 0, path: ".bashrc", shell: "bash" },
+        CompletionTarget { id: 1, path: ".bash_profile", shell: "bash" },
+        CompletionTarget { id: 2, path: ".zshrc", shell: "zsh" },
+        CompletionTarget { id: 3, path: ".config/fish/conf.d/sweep.fish", shell: "fish" },
+    ]
+    let plans: Vec<CompletionRemoval> = []
+    for target in targets {
+        let stamp: Vec<u64> = [0,0,0,0,0,0,0,0]
+        let script = completion_block(completion_lines(target.shell))
+        if Directory.remove_completion(home, target.id, script, mut stamp.items.slice_mut(0, 8), 0) != 1 { continue }
+        std.sys.Stdio.write_out("  Optional removal: Sweep completion block in ~/${target.path}\n")?
+        plans.push(CompletionRemoval { target: target.id, path: target.path.clone(), script: move script, stamp: move stamp })
+    }
+    if preview || plans.is_empty() || Directory.terminal() == 0 { return 0 }
+    if Directory.browse_prepare() != 1 { return refuse("cannot confirm completion cleanup") }
+    if answer("Remove these Sweep completion blocks too? Type yes > ")? != "yes" { return 0 }
+    let current = Directory.open(0, base)
+    if current == 0 { return refuse("cannot reopen HOME for completion cleanup") }
+    defer Directory.close(current)
+    if Directory.local(current) != 1 { return refuse("cannot verify local HOME") }
+    let status: u8 = 0
+    for item in plans {
+        let stamp = item.stamp.clone()
+        if Directory.remove_completion(current, item.target, item.script, mut stamp.items.slice_mut(0, 8), 1) != 1 {
+            status = refuse("cannot verify completion cleanup in ~/${item.path}. Check this file")
+        } else { std.sys.Stdio.write_out("Removed Sweep completion from ~/${item.path}\n")? }
+    }
+    status
 }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 namespace sweep
 
-// Read-only subset of Mole's clean_deep_system at e1180cc. Inspect file
+// Bounded inventory subset of Mole's clean_deep_system at e1180cc. Inspect file
 // metadata on the current user's behalf, never ask for an administrator.
 @derive(Copy)
 priv enum SystemFiles { Caches, Logs, Reports, AdobeGC, Sandbox, Power, Memory, DarwinOwners, DarwinOwner, Temp, Wallpaper }
@@ -103,6 +103,9 @@ priv fn system_tree(dir: u64, path: str, device: u64, group: SystemFiles, depth:
                 continue
             }
             if !system_stale(group, meta[9]) { continue }
+            if system_identity(dir, path, name, meta[1]) is .Some(id) && id[0] == device && id[1] == meta[7] {
+                report.system_files.insert(target.clone(), move id)
+            }
             clean_add(target, meta[1], false, mut report)
             budget.matches -= 1
         }
@@ -138,7 +141,7 @@ priv fn system_preview(home: str, keep: Vec<str>, mut report: Report) needs { Di
         if device == 0 || Directory.local(dir) != 1 { continue }
         if !system_tree(dir, path, device, policy.group, policy.depth, keep, mut budget, mut report) {
             report.incomplete_review = true
-            std.sys.Stdio.eprintln("sweep: system preview incomplete. All system entries are review only.")
+            std.sys.Stdio.eprintln("sweep: system preview incomplete. System files will remain in place.")
             return
         }
     }

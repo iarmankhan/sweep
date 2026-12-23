@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+// Mole lib/clean/dev.sh keeps the launcher target in addition to the newest
+// N versions by mtime. A newer release may just be a staged download.
+priv struct AgentVersion { path: str, modified: u64, directory: bool, bytes: u64 }
+
+// Empty means no launcher. A broken, indirect or out-of-tree link leaves the
+// active version unknown, so omit the family. Never execute a launcher.
+priv fn agent_pin(root: str, launcher: str) -> Option<str> needs { Directory } {
+    let bin = picker_parent(launcher)
+    let parent = Directory.open(0, bin)
+    if parent == 0 { return if Directory.probe(bin) == 0 { .Some("") } else { .None } }
+    defer Directory.close(parent)
+    let buf = std.bytes.Bytes.zeroed(4096)
+    let n = Directory.app_link(parent, basename(launcher), mut buf.slice_mut(0, 4096))
+    if n <= 0 { return if Directory.probe(launcher) == 0 { .Some("") } else { .None } }
+    let raw = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+        std.Malformed { .. } => { return .None },
+    }
+    // Permit leading ../ from the verified bin directory. Never collapse
+    // an unverified component (possibly a symlink) followed by /../.
+    let rest = raw.clone()
+    while rest.starts_with("../") { rest = rest[3..].clone() }
+    // A terminal /. requires a directory. Normalizing file/. would turn
+    // a broken link into an apparently valid pin to the regular file.
+    if rest.split("/").contains("..") || raw.ends_with("/") || raw.ends_with("/.") { return .None }
+    let target = std.path.normalize(if raw.starts_with("/") { raw.clone() } else { join(bin, raw) })
+    if !target.starts_with(join(root, "")) || !physical(target) { return .None }
+    let dir = Directory.open(0, picker_parent(target))
+    if dir == 0 { return .None }
+    defer Directory.close(dir)
+    let meta: Vec<u64> = [0,0,0]
+    if Directory.app_entry(dir, basename(target), mut meta.items.slice_mut(0, 3)) == 0 { return .None }
+    let relative = target[root.len()+1..].clone()
+    .Some(join(root, relative.split("/")[0]))
+}
+
+priv fn agent_versions(root: str, launcher: str, retain: u64, keep: Vec<str>, deadline: u64,
+                       mut report: Report) needs { Directory, std.sys.Stdio } {
+    let dir = Directory.open(0, root)
+    if dir == 0 { return }
+    defer Directory.close(dir)
+    let device = Directory.device(dir)
+    let modified = Directory.modified(dir)
+    if device == 0 || modified == 0 || Directory.local(dir) != 1 { return }
+    let .Some(active) = agent_pin(root, launcher) else { return }
+    let pinned = active.is_empty()
+    let versions: Vec<AgentVersion> = []
+    let buf = std.bytes.Bytes.zeroed(1024)
+    let meta: Vec<u64> = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+    loop {
+        if Directory.clock_ms() >= deadline || versions.len() >= 4096 { return }
+        let n = Directory.next(dir, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, 15))
+        if n == 0 { break }
+        if n < 0 { return }
+        if meta[0] == 0 || buf.view_of()[0] < 48 || buf.view_of()[0] > 57 { continue }
+        if meta[8] != device || meta[9] == 0 || meta[13] != 1 || meta[14] != 1 { return }
+        let name = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+            std.Malformed { .. } => { return },
+        }
+        let path = join(root, name)
+        if path == active { pinned = true; continue }
+        if protected(name, true) { continue }
+        versions.push(AgentVersion { path: move path, modified: meta[9], directory: meta[0] == 2, bytes: meta[1] })
+    }
+    if !pinned || versions.len() <= retain { return }
+    versions.sort_by { (a: AgentVersion, b: AgentVersion) -> Ordering => b.modified.cmp(a.modified) }
+    let scan = AnalysisScan { home: "", deadline: deadline, remaining: 100000 }
+    let preview = Report { mode: "clean" }
+    for i in retain..versions.len() {
+        let version = versions[i]
+        // A tie at the retention boundary is ambiguous. Keep both versions.
+        if (retain > 0 && version.modified == versions[retain-1].modified) || excluded(version.path, keep) { continue }
+        if Directory.clock_ms() >= deadline { return }
+        let size = version.bytes
+        if version.directory {
+            let child = Directory.open(dir, basename(version.path))
+            if child == 0 { return }
+            defer Directory.close(child)
+            if Directory.device(child) != device { return }
+            // Reject the whole version without charging its partial counts.
+            // Reuse the family-wide entry budget and deadline across trees.
+            let tree = Report { mode: "agent_version" }
+            size = analysis_walk(child, version.path, device, 0, false, mut scan, mut tree)
+            if tree.errors > 0 { return }
+            if tree.incomplete_review { continue }
+            preview.files += tree.files
+        }
+        clean_add(version.path, size, version.directory, mut preview)
+        if preview.errors > 0 { return }
+    }
+    if Directory.modified(dir) != modified || agent_pin(root, launcher) != .Some(active) ||
+        preview.bytes > 18446744073709551615u64 - report.bytes { return }
+    report.bytes += preview.bytes
+    report.files += preview.files
+    for item in move preview.items {
+        item.review_only = true
+        report.items.push(move item)
+    }
+}
+
+priv fn agent_versions_preview(base: str, keep: Vec<str>, mut report: Report) needs { Directory, std.sys.Stdio, std.sys.Env } {
+    let retain = version_retention("MOLE_AI_AGENTS_KEEP", 1)
+    let .Some(limit) = installer_deadline() else { return }
+    let deadline = std.num.min(limit, Directory.clock_ms()+2000)
+    let embedded = join(base, "Library/Application Support/Cursor/User/globalStorage/anysphere.cursor-agent-worker/agent-cli")
+    for agent in ["claude", "cursor-agent", "copilot"] {
+        let relative = if agent == "copilot" { ".copilot/pkg/universal" } else { ".local/share/${agent}/versions" }
+        let launcher = ".local/bin/${agent}"
+        agent_versions(join(base, relative), join(base, launcher), retain, keep, deadline, mut report)
+        if agent == "cursor-agent" { agent_versions(join(embedded, relative), join(embedded, launcher), retain, keep, deadline, mut report) }
+    }
+}

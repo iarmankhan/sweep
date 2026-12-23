@@ -7,7 +7,7 @@ priv fn record_move(base: str, operation: str) needs { Directory, Quarantine, st
     if (std.sys.Env.var("MO_NO_OPLOG") ?? "") == "1" { return }
     let event: i32 = match operation {
         "clean" => 1, "purge" => 2, "uninstall" => 3, "permanent" => 4,
-        "installer" => 5, "restore" => 6, "trash" => 7, "quarantine" => 8, "analyze" => 9,
+        "installer" => 5, "restore" => 6, "trash" => 7, "quarantine" => 8, "analyze" => 9, "system-trash" => 10,
         _ => { return },
     }
     let home = Directory.open(0, base)

@@ -423,6 +423,13 @@ def interactive_analyzer(root):
                 assert b"Cancelled" in frame(b"n")
             else:
                 assert b"File actions require macOS" in frame(key)
+        # Refresh the top-file view after the selected file disappears.
+        # Keep the query, discard marks and never act on the old selection.
+        (root / "Fresh/archive.bin").rename(root / "Beta/archive.bin")
+        refreshed = frame(b"r")
+        assert b"Top files" in refreshed and b"No matches" in refreshed and b"selected," not in refreshed
+        assert b'"~/Beta/archive.bin"' in frame(b"\x1b")
+        (root / "Beta/archive.bin").rename(root / "Fresh/archive.bin")
         assert b'"Fresh"/' in frame(b"t")
         frame(b"3", b"Enter open")
         assert b'"added"' in frame(b"\r")
@@ -431,6 +438,13 @@ def interactive_analyzer(root):
             frame(b"b")
             assert b"Disk overview" in frame(b"b")
             assert b"Filter:" not in frame(b"/")
+            # Library is counted separately on the overview. Entering Home
+            # must still show its local contents, including top files.
+            put(root / "Library/local.bin", os.urandom(1048576))
+            put(root / "Library/CloudStorage/remote.bin", os.urandom(1048576))
+            assert b'"Library"/' in frame(b"\r")
+            files = frame(b"t")
+            assert b'"~/Library/local.bin"' in files and b"remote.bin" not in files
         os.write(master, b"q")
         assert proc.wait(timeout=5) == 0
         restored = termios.tcgetattr(slave)

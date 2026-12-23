@@ -141,6 +141,7 @@ priv fn skip_analysis_dir(path: str, name: str) -> bool {
 priv fn analysis_walk(dir: u64, path: str, device: u64, depth: u64, track_large: bool, mut scan: AnalysisScan, mut report: Report) -> u64 needs { Directory } {
     let buf = std.bytes.Bytes.zeroed(1024)
     let meta: Vec<u64> = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+    let agent_version = report.mode == "agent_version"
     let preview_trash = report.mode == "trash_preview"
     let trash = preview_trash || report.mode == "trash_size"
     let browser_files = depth == 0 && report.mode == "browse" && scan.details && scan.browser_files
@@ -148,7 +149,7 @@ priv fn analysis_walk(dir: u64, path: str, device: u64, depth: u64, track_large:
     let cutoff = if downloads { Directory.download_cutoff() } else { 0u64 }
     if downloads && cutoff == 0 { report.errors += 1 }
     let fields = if browser_files || downloads { 16u64 } else if scan.details { 11u64 }
-        else if scan.old_tree { 9u64 } else { 2u64 }
+        else if agent_version { 15u64 } else if scan.old_tree { 9u64 } else { 2u64 }
     // Every recursive walk owns its cursor. Keep the top-level and
     // actionable browser metadata on the individual stat path.
     let bulk = scan.batch_enabled && depth > 0 && fields == 11
@@ -168,9 +169,17 @@ priv fn analysis_walk(dir: u64, path: str, device: u64, depth: u64, track_large:
         if n == 0 { break }
         if !scan.explicit { scan.remaining -= 1 }
         if n < 0 { report.errors += 1; if n == -2 { break }; continue }
+        if agent_version && (meta[8] != device || meta[13] != 1 || meta[14] != 1) {
+            report.incomplete_review = true
+            return 0
+        }
         if meta[0] == 0 || (downloads && meta[0] == 3) || (trash && (meta[0] == 3 || meta[8] != device)) { continue }
         let name = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
             std.Malformed { .. } => { report.errors += 1; continue },
+        }
+        if agent_version && protected(name, depth == 0) {
+            report.incomplete_review = true
+            return 0
         }
         if preview_trash && depth == 0 && !trash_reviewable(path, name, meta[0] == 2) { continue }
         // Keep logical Sweep sizes separate from Mole’s allocated, deduplicated bytes.
@@ -182,7 +191,12 @@ priv fn analysis_walk(dir: u64, path: str, device: u64, depth: u64, track_large:
         let size = meta[1]
         if meta[0] == 2 {
             if scan.explicit && skip_analysis_dir(path, name) { continue }
-            if !trash && !scan.explicit && ((path == scan.home && name == "Library") || overview_skip(scan.home, path, name)) { continue }
+            // The overview counts Library as its own root. Opening Home
+            // should still include Library while keeping cloud exclusions.
+            if !trash && !scan.explicit {
+                if report.mode != "browse" && path == scan.home && name == "Library" { continue }
+                if overview_skip(scan.home, path, name) { continue }
+            }
             if depth >= 128 { report.errors += 1; continue }
             let child = Directory.open(dir, name)
             if child == 0 {
@@ -209,6 +223,7 @@ priv fn analysis_walk(dir: u64, path: str, device: u64, depth: u64, track_large:
             if aged { scan.old_tree = true }
             if scan.old_tree { add_aged_bytes(meta[5], mut scan.aged_folders, mut report) }
             size = analysis_walk(child, target, device, depth+1, track_large && !folded_directory(path, name), mut scan, mut report)
+            if agent_version && report.incomplete_review { return 0 }
             if aged { scan.old_tree = false }
             if !scan.explicit && report.mode == "analyze" && target.starts_with(join(scan.home, "")) {
                 overview_insight(child, target, name, size, errors != report.errors, mut scan, mut report)

@@ -54,6 +54,31 @@ static void stamp(const struct stat *st, uint64_t *out) {
 #endif
 }
 
+// Metadata only. No path traversal, command execution or privilege changes.
+// The caller restricts the parent paths, extensions and retention windows.
+int32_t sweep_q_system_stamp(uint64_t parent, const uint8_t *name, size_t n,
+                             uint64_t size, uint64_t *out, size_t count) {
+    char child[NAME_MAX + 1];
+    struct stat folder, st;
+    if (!parent || !geteuid() || getuid() != geteuid() || count != 8 || !leaf(child, name, n)) return 0;
+    int fd = fdof(parent);
+    if (fstat(fd, &folder) || (folder.st_uid && folder.st_uid != geteuid()) ||
+        ((folder.st_mode & 0022) && !(folder.st_mode & S_ISVTX)) ||
+        faccessat(fd, ".", W_OK | X_OK, 0) ||
+        fstatat(fd, child, &st, AT_SYMLINK_NOFOLLOW) || !S_ISREG(st.st_mode) ||
+        st.st_dev != folder.st_dev || !owner(&st) || (st.st_mode & 07111) ||
+        st.st_nlink != 1 || !size || (uint64_t)st.st_size != size) return 0;
+#ifdef __APPLE__
+    if (st.st_flags & (SF_DATALESS | UF_IMMUTABLE | SF_IMMUTABLE | UF_APPEND | SF_APPEND)) return 0;
+#endif
+    time_t now = time(NULL);
+    if (st.st_mtime <= 0 || st.st_mtime >= now) return 0;
+    stamp(&st, out);
+    out[6] = folder.st_ino;
+    out[7] = now - st.st_mtime;
+    return 1;
+}
+
 int32_t sweep_q_stamp(uint64_t dir, int32_t private, uint64_t *out, size_t cap) {
     struct stat st;
     if (cap < 6 || fstat(fdof(dir), &st) || !owner(&st) ||
@@ -184,6 +209,22 @@ static int probe(char *const argv[], const char *expected) {
     // lsof +D may exit 1 if some files are not open. Require our own PID.
     return (status == 0 || (*expected && status == 1)) &&
         used == strlen(expected) && !memcmp(result, expected, used);
+}
+
+// Gemini can run under Node, and the browser under a generic Chromium
+// executable. Match the profile argument too. A direct quarantine command
+// can match its own path, so accept only no matches or exactly our PID.
+int32_t sweep_q_antigravity_idle(void) {
+    if (!geteuid() || geteuid() != getuid()) return 0;
+    char user[32], self[32], result[64];
+    snprintf(user, sizeof user, "%lu", (unsigned long)geteuid());
+    snprintf(self, sizeof self, "%ld\n", (long)getpid());
+    char *argv[] = {"/usr/bin/pgrep", "-if", "-u", user,
+        "antigravity-browser-profile|/Antigravity[.]app/|(^|[ /])(gemini|antigravity)( |$|[.])", NULL};
+    size_t n = 0;
+    int status = capture(argv, result, sizeof result, &n, 1000, 0);
+    return (status == 1 && !n) ||
+           (status == 0 && n == strlen(self) && !memcmp(result, self, n));
 }
 
 struct cwd_entry { pid_t pid, parent; int shell, inside; };

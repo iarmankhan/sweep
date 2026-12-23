@@ -432,6 +432,72 @@ static void profile_identity(uint64_t *stamp, const struct stat *st) {
 #endif
 }
 
+static int resident_profile(const struct stat *st, dev_t device) {
+#ifdef __APPLE__
+    if (st->st_flags & SF_DATALESS) return 0;
+#endif
+    return st->st_dev == device;
+}
+
+// The installer appends exactly one generated block. Undo only that append
+// on the same file, preserving the prefix, inode, ACLs and mode. Never
+// rewrite a mixed profile or unlink a file that might have started empty.
+int32_t sweep_completion_remove(uint64_t home, int32_t target, const uint8_t *script, size_t size,
+                               uint64_t *reviewed, size_t count, int32_t apply) {
+    const char *names[] = {".bashrc", ".bash_profile", ".zshrc", "sweep.fish"};
+    if (!home || !geteuid() || getuid() != geteuid() || target < 0 || target > 3 ||
+        !script || !size || size > 65536 || !reviewed || count != 8) return 0;
+    int parent = dup(dirfd((DIR *)(uintptr_t)home));
+    if (parent < 0) return 0;
+    int fd = -1, ok = 0;
+    char *text = NULL;
+    struct stat folder, st, after;
+    if (fstat(parent, &folder) || folder.st_uid != geteuid() || (folder.st_mode & 0022)) goto done;
+    dev_t device = folder.st_dev;
+    if (target == 3) {
+        const char *dirs[] = {".config", "fish", "conf.d"};
+        for (size_t i = 0; i < 3; i++) {
+            if (fstatat(parent, dirs[i], &st, AT_SYMLINK_NOFOLLOW) || !S_ISDIR(st.st_mode) ||
+                !resident_profile(&st, device)) goto done;
+            int child = open_owned_child(parent, dirs[i]);
+            if (child < 0) goto done;
+            close(parent);
+            parent = child;
+            if (fstat(parent, &folder) || !resident_profile(&folder, device) || folder.st_ino != st.st_ino) goto done;
+        }
+    }
+    const char *name = names[target];
+    if (fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW) || !S_ISREG(st.st_mode) ||
+        !resident_profile(&st, device)) goto done;
+    ino_t original = st.st_ino;
+    fd = openat(parent, name, (apply ? O_RDWR : O_RDONLY) | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0 || flock(fd, (apply ? LOCK_EX : LOCK_SH) | LOCK_NB) || fstat(fd, &st) ||
+        !resident_profile(&st, device) || st.st_ino != original ||
+        !S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1 ||
+        (st.st_mode & 07022) || !(st.st_mode & S_IWUSR) ||
+        st.st_size < (off_t)size || st.st_size > 1048576 + (off_t)size) goto done;
+    off_t prefix = st.st_size - (off_t)size;
+    if (target == 3 && prefix) goto done;
+    uint64_t stamp[8] = {target, folder.st_dev, folder.st_ino, st.st_size};
+    profile_identity(stamp, &st);
+    if (apply && memcmp(stamp, reviewed, sizeof stamp)) goto done;
+    text = malloc(st.st_size);
+    if (!text || pread(fd, text, st.st_size, 0) != st.st_size || memchr(text, 0, st.st_size) ||
+        memcmp(text + prefix, script, size)) goto done;
+    text[prefix] = 0;
+    if (strstr(text, "# Sweep shell completion") || strstr(text, "# End Sweep shell completion")) goto done;
+    if (!still_named(parent, name, fd) || fstat(fd, &after) || after.st_nlink != 1 ||
+        !resident_profile(&after, device) || after.st_size != st.st_size) goto done;
+    profile_identity(stamp, &after);
+    if (!apply) { memcpy(reviewed, stamp, sizeof stamp); ok = 1; }
+    else if (!memcmp(stamp, reviewed, sizeof stamp)) ok = !ftruncate(fd, prefix) && !fsync(fd);
+done:
+    free(text);
+    if (fd >= 0) close(fd);
+    close(parent);
+    return ok;
+}
+
 int32_t sweep_completion_install(uint64_t home, int32_t shell, const uint8_t *script, size_t size,
                                  uint64_t *reviewed, size_t count) {
     if (!geteuid() || shell < 0 || shell > 2 || size > 65536 || count != 8) return UNSAFE;
@@ -554,6 +620,7 @@ int32_t sweep_q_event(uint64_t home, int32_t event) {
         case 7: command = "trash"; action = "TRASHED"; break;
         case 8: command = "quarantine"; action = "QUARANTINED"; break;
         case 9: command = "analyze"; action = "TRASHED"; break;
+        case 10: command = "clean"; action = "TRASHED"; break;
         default: return 0;
     }
     struct timespec now;
