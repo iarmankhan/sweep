@@ -27,6 +27,14 @@ def check_clean(home):
         support / "Qoder/Cache": 11,
         support / "Claude/logs": 12,
         support / "Code/CachedExtensionVSIXs": 13,
+        support / "Firefox/Profiles/alpha.default/cache2": 14,
+        support / "Figma/DesktopProfile/1/DawnGraphiteCache": 15,
+        support / "Arc/User Data/Profile 2/GPUCache": 16,
+        support / "Slack/Cache": 17,
+        home / ".cpan/build": 18,
+        home / ".kube/cache/http": 19,
+        caches / "pdm/wheels": 20,
+        home / ".turbo/cache": 21,
     }
     for path, size in expected.items():
         put(path if path.suffix == ".ips" else path / "sample", b"x" * size)
@@ -44,9 +52,17 @@ def check_clean(home):
         home / "Library/Application Support/Google/Chrome/Profile 1/Cookies",
         home / "Library/Application Support/Google/Chrome/Other/GPUCache/private",
         caches / "Microsoft Edge/Default/Bookmarks",
+        support / "Firefox/Profiles/alpha.default/logins.json",
+        support / "Figma/DesktopProfile/1/IndexedDB/db",
+        support / "Arc/User Data/Profile 2/Service Worker/ScriptCache/extension",
+        support / "Slack/Local Storage/db", home / ".cpan/sources/package",
+        home / ".kube/config", caches / "pdm/packages/env/bin/python",
+        home / ".cache/poetry/virtualenvs/env/bin/python",
     ]:
         put(path, b"private")
     (caches / "shortcut").symlink_to(home)
+    put(home / "unrelated/cache2/document", b"private")
+    (support / "Firefox/Profiles/linked").symlink_to(home / "unrelated")
     whitelist = home / ".config/mole/whitelist"
     put(whitelist, b"# mole_whitelist_format=2\nDS_STORE\nFINDER_METADATA\n"
                    b"~/Library/Caches/Keep/private\n$HOME/.npm/_cacache/*\n"
@@ -80,6 +96,11 @@ def check_clean(home):
         assert not any(row["path"] == str(pip) for row in preview["items"])
         refused = subprocess.run([BIN, "quarantine", pip, "--apply"], env=guarded, capture_output=True)
         assert refused.returncode and b"protected" in refused.stderr and pip.is_dir()
+    if sys.platform == "darwin" and str(home).startswith(("/private/var/", "/private/tmp/")):
+        short_home = str(home)[len("/private"):]
+        guarded = dict(env, HOME=short_home, DENO_DIR=str(alias))
+        preview = json.loads(subprocess.check_output([BIN, "clean", "-n", "--json"], env=guarded))
+        assert not any(Path(row["path"]).resolve() == pip for row in preview["items"])
     alias.unlink()
     alias.symlink_to(pip / "missing")
     guarded = dict(env, DENO_DIR=str(alias))

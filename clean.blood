@@ -97,6 +97,13 @@ priv fn tool_protections(protected_paths: Vec<str>) -> Option<Vec<str>> needs { 
         let target = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
             std.Malformed { .. } => { return .None },
         }
+        // Directory.open maps these macOS aliases onto /private. A
+        // symlinked tool home may resolve there even when HOME uses /var.
+        if std.os.macos() && (target.starts_with("/private/var/") || target.starts_with("/private/tmp/") ||
+                              target.starts_with("/private/etc/") || target == "/private/var" ||
+                              target == "/private/tmp" || target == "/private/etc") {
+            keep.push(target[8..].clone())
+        }
         if target != value { keep.push(target.clone()) }
         keep.push(value)
     }
@@ -117,7 +124,11 @@ priv fn clean_inventory(base: str, protected_paths: Vec<str>, debug: bool) -> Re
     // support, .cache or browser profile trees to find files by name.
     for relative in [
         "Library/Caches/Homebrew/downloads", "Library/Caches/pypoetry/artifacts",
-        "Library/Caches/pypoetry/cache", "Library/Caches/pdm/http",
+        "Library/Caches/pypoetry/cache", "Library/Caches/pdm/http", "Library/Caches/pdm/hashes",
+        "Library/Caches/pdm/wheels", "Library/Caches/pdm/metadata", ".pyenv/cache", ".pytest_cache",
+        ".cache/poetry/artifacts", ".cache/poetry/cache", ".rbenv/cache", ".gem/specs", ".cpan/build",
+        ".node-gyp", ".turbo/cache", ".vite/cache", ".parcel-cache", ".azure/logs",
+        ".kube/cache/discovery", ".kube/cache/http",
         "Library/Developer/CoreSimulator/Caches", "Library/Developer/Xcode/DerivedData",
         "Library/Developer/Xcode/ModuleCache.noindex", ".npm/_logs", ".npm/_cacache",
         ".cache/pip", ".cache/uv", ".cache/yarn", ".cache/go-build", ".cache/ruff",
@@ -135,6 +146,16 @@ priv fn clean_inventory(base: str, protected_paths: Vec<str>, debug: bool) -> Re
             clean_folder(join(support, leaf), keep, mut report)
         }
     }
+    let support = join(base, "Library/Application Support")
+    for relative in ["discord/Cache", "legcord/Cache", "vesktop/sessionData/Cache", "vesktop/sessionData/Code Cache",
+                     "Slack/Cache", "obsidian/Cache", "obsidian/Code Cache", "Quark/Cache/videoCache",
+                     "Microsoft/Teams/Cache", "Microsoft/Teams/Application Cache", "Microsoft/Teams/Code Cache",
+                     "Microsoft/Teams/GPUCache", "Microsoft/Teams/logs", "Microsoft/Teams/tmp"] {
+        clean_folder(join(support, relative), keep, mut report)
+    }
+    profile_caches(join(support, "Firefox/Profiles"), ["cache2"], false, keep, mut report)
+    profile_caches(join(support, "Figma/DesktopProfile"),
+                   ["Cache", "Code Cache", "GPUCache", "DawnGraphiteCache", "DawnWebGPUCache"], false, keep, mut report)
     browser_caches(base, keep, mut report)
     report.review_only = orphan_review(base, keep)
     rank(mut report)
@@ -152,31 +173,42 @@ priv fn editor_cache_names() -> Vec<str> {
 // Inspect only cache leaves inside recognized profiles. Bookmarks, cookies,
 // sessions, offline data and extensions never enter the candidate inventory.
 priv fn browser_caches(base: str, keep: Vec<str>, mut report: Report) needs { Directory, std.sys.Stdio } {
-    for browser in ["Google/Chrome", "BraveSoftware/Brave-Browser", "Microsoft Edge", "Chromium"] {
-        for parent in ["Library/Application Support", "Library/Caches"] {
-            let path = join(join(base, parent), browser)
-            let dir = Directory.open(0, path)
-            if dir == 0 {
-                if Directory.probe(path) < 0 { problem(path, mut report) }
-                continue
-            }
-            defer Directory.close(dir)
-            let buf = std.bytes.Bytes.zeroed(1024)
-            let meta: Vec<u64> = [0,0]
-            loop {
-                let n = Directory.next(dir, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, 2))
-                if n == 0 { break }
-                if n < 0 { problem(path, mut report); if n == -2 { break }; continue }
-                if meta[0] != 2 { continue }
-                let profile = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
-                    std.Malformed { .. } => { problem(path, mut report); continue },
-                }
-                if profile != "Default" && !(profile.starts_with("Profile ") && positive(profile[8..]) > 0) { continue }
-                let root = join(path, profile)
-                for leaf in ["Cache", "Code Cache", "GPUCache", "DawnCache", "GrShaderCache", "GraphiteDawnCache"] {
-                    clean_folder(join(root, leaf), keep, mut report)
-                }
-            }
+    let leaves: Vec<str> = ["Cache", "Code Cache", "GPUCache", "DawnCache", "GrShaderCache", "GraphiteDawnCache"]
+    for browser in ["Google/Chrome", "BraveSoftware/Brave-Browser", "Microsoft Edge", "Chromium", "Arc/User Data"] {
+        let path = join(join(base, "Library/Application Support"), browser)
+        profile_caches(path, leaves, true, keep, mut report)
+        if browser != "Arc/User Data" {
+            profile_caches(join(join(base, "Library/Caches"), browser), leaves, true, keep, mut report)
+        }
+        if browser == "Chromium" || browser == "Microsoft Edge" { continue }
+        for leaf in ["ShaderCache", "GrShaderCache", "GraphiteDawnCache", "component_crx_cache", "Crashpad/completed"] {
+            clean_folder(join(path, leaf), keep, mut report)
+        }
+    }
+}
+
+priv fn profile_caches(path: str, leaves: Vec<str>, chromium: bool, keep: Vec<str>, mut report: Report) needs { Directory, std.sys.Stdio } {
+    let dir = Directory.open(0, path)
+    if dir == 0 {
+        if Directory.probe(path) < 0 { problem(path, mut report) }
+        return
+    }
+    defer Directory.close(dir)
+    let buf = std.bytes.Bytes.zeroed(1024)
+    let meta: Vec<u64> = [0,0]
+    loop {
+        let n = Directory.next(dir, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, 2))
+        if n == 0 { break }
+        if n < 0 { problem(path, mut report); if n == -2 { break }; continue }
+        if meta[0] != 2 { continue }
+        let profile = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+            std.Malformed { .. } => { problem(path, mut report); continue },
+        }
+        if profile.starts_with(".") || protected(profile, true) { continue }
+        if chromium && profile != "Default" && !(profile.starts_with("Profile ") && positive(profile[8..]) > 0) { continue }
+        let root = join(path, profile)
+        for leaf in leaves {
+            clean_folder(join(root, leaf), keep, mut report)
         }
     }
 }

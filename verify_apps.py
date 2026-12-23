@@ -40,6 +40,28 @@ def verify(home):
     for folder in (cache, prefs.parent, support, data / "Containers", data / "Caches/org.demo.fixture.beta"):
         folder.mkdir(parents=True)
     prefs.write_bytes(b"fixture")
+    review = [
+        data / "Preferences/ByHost/org.demo.fixture.08AB.plist",
+        data / "HTTPStorages/org.demo.fixture.binarycookies",
+        data / "Application Support/org.demo.fixture.stable",
+        data / "Group Containers/group.org.demo.fixture",
+        data / "Containers/org.demo.fixture.share",
+        data / "Caches/org.demo.fixture.ShipIt",
+        data / "Caches/com.crashlytics.data/org.demo.fixture",
+    ]
+    for item in review:
+        if item.suffix in (".plist", ".binarycookies"):
+            item.parent.mkdir(parents=True, exist_ok=True)
+            item.touch()
+        else:
+            item.mkdir(parents=True)
+    (data / "Group Containers/group.org.demo.fixture2").mkdir()
+    (data / "Group Containers/group.org.demo.fixture.beta").mkdir()
+    (data / "Preferences/ByHost/org.demo.fixture.beta.08AB.plist").touch()
+    (data / "Caches/fixture_&_co").mkdir()
+    (data / "Group Containers/group.org.demo.fixture.link").symlink_to(support)
+    (data / "Preferences/ByHost/org.demo.fixturehelper.plist").touch()
+    (data / "Application Support/org.demo.fixture.other").mkdir()
     (data / "Containers/org.demo.fixture").symlink_to(support)
     (apps / "Alias.app").symlink_to(app)
 
@@ -54,9 +76,10 @@ def verify(home):
     [other] = invoke("--list", sibling)
     assert other["name"] == "Fíxture Beta" and other["bundle_id"] == "org.demo.fixture.beta", other
     [kept] = invoke("-n", app, "--json", "--keep-data")
-    assert kept["disposable"] == [str(cache)] and not kept["personal"], kept
+    assert kept["disposable"] == [str(cache)] and not kept["personal"] and kept["review_only"] == [str(data / "Caches/fixture_&_co")], kept
     [full] = invoke(app, "--with-data", "--dry-run", "--json")
-    assert full["disposable"] == [str(cache)] and set(full["personal"]) == {str(prefs), str(support)}, full
+    assert full["disposable"] == [str(cache)] and full["personal"] == [str(prefs)], full
+    assert set(full["review_only"]) == set(map(str, review + [support, data / "Caches/fixture_&_co"])), full
     [preview] = invoke(app, "--permanent", "-n", "--json")
     assert not preview["disposable"] and not preview["personal"]
     assert subprocess.run([BIN, "uninstall", app, "--permanent", "--with-data", "-n", "--json"],
@@ -91,6 +114,7 @@ def verify(home):
     assert not cache.exists() and (trash / f"Sweep - Caches - {cache.name}").is_dir()
     assert not prefs.exists() and (trash / f"Sweep - Preferences - {prefs.name}").read_bytes() == b"fixture"
     assert protected.is_dir() and support.is_dir() and sibling.is_dir()
+    assert all(item.exists() for item in review)
     (trash / app.name).rename(app)
     keep_cache = data / "Caches/org.demo.fixture"
     keep_cache.mkdir()  # Existing destination in Trash must not be overwritten.
