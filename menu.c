@@ -105,3 +105,78 @@ int32_t sweep_menu_browse_size(void) {
     int cols = size.ws_col ? size.ws_col : 80;
     return ((rows < 500 ? rows : 500) << 16) | cols;
 }
+
+// A pasted key sequence must not confirm an action by itself.
+int32_t sweep_menu_prepare(void) {
+    return tcflush(STDIN_FILENO, TCIFLUSH) == 0;
+}
+
+#ifdef __APPLE__
+#include <fcntl.h>
+#include <limits.h>
+#include <spawn.h>
+#include <sys/wait.h>
+
+static int run_action(char *const argv[], int input) {
+    posix_spawn_file_actions_t actions;
+    if (posix_spawn_file_actions_init(&actions)) return 0;
+    pid_t pid;
+    char *env[] = {"PATH=/usr/bin:/bin", "LC_ALL=en_US.UTF-8", NULL};
+    int failed = (input < 0
+        ? posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0)
+        : posix_spawn_file_actions_adddup2(&actions, input, 0)) ||
+        posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_WRONLY, 0) ||
+        posix_spawn_file_actions_adddup2(&actions, 1, 2) ||
+        posix_spawn(&pid, argv[0], &actions, NULL, argv, env);
+    posix_spawn_file_actions_destroy(&actions);
+    if (failed) return 0;
+    // Quick Look holds its child until the user closes the preview.
+    int preview = !strcmp(argv[0], "/usr/bin/qlmanage");
+    for (int tries = 0; tries < 500; ++tries) {
+        int status;
+        pid_t rc = waitpid(pid, &status, preview ? 0 : WNOHANG);
+        if (rc == pid) return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+        if (rc < 0 && errno != EINTR) return 0;
+        usleep(10000);
+    }
+    kill(pid, SIGKILL);
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+    return 0;
+}
+#endif
+
+int32_t sweep_menu_action(int32_t key, const uint8_t *paths, size_t n) {
+#ifdef __APPLE__
+    if (!n || !isatty(0) || !isatty(1) || !getuid() || getuid() != geteuid() ||
+        paths[0] != '/' || memchr(paths, 0, n)) return 0;
+    if (key == 'c') {
+        // Stage the entire input before spawning pbcopy. No temporary file,
+        // SIGPIPE or partial clipboard if the list exceeds the pipe capacity.
+        int fd[2];
+        if (n > 16384 || pipe(fd)) return 0;
+        int ready = !fcntl(fd[1], F_SETFL, O_NONBLOCK) && write(fd[1], paths, n) == (ssize_t)n;
+        close(fd[1]);
+        char *argv[] = {"/usr/bin/pbcopy", NULL};
+        int ok = ready && run_action(argv, fd[0]);
+        close(fd[0]);
+        return ok;
+    }
+    if ((key != 'o' && key != 'f' && key != 'p') || n >= 20 * PATH_MAX) return 0;
+    char text[20 * PATH_MAX], *argv[23] = {"/usr/bin/open"};
+    memcpy(text, paths, n);
+    text[n] = 0;
+    int argc = 1;
+    if (key == 'f') argv[argc++] = "-R";
+    if (key == 'p') { argv[0] = "/usr/bin/qlmanage"; argv[argc++] = "-p"; }
+    int start = argc;
+    char *next = text;
+    while (next) {
+        if (argc - start >= (key == 'p' ? 1 : 20) || *next != '/') return 0;
+        argv[argc++] = strsep(&next, "\n");
+    }
+    return run_action(argv, -1);
+#else
+    (void)key; (void)paths; (void)n;
+    return 0;
+#endif
+}

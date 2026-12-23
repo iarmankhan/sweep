@@ -196,6 +196,10 @@ def purge_discovery(home):
     for path in projects + ignored:
         put(home / path / "package.json", b"{}")
         put(home / path / ".next/data", b"x")
+    for folder in ["Library", "Applications", ".Trash"]:
+        nested = home / "dev" / folder / "tool"
+        put(nested / "Cargo.toml")
+        put(nested / "target/private", b"keep")
     (home / "linked").symlink_to(home / "Solo")
     env = dict(os.environ, HOME=str(home))
     before = snapshot(home)
@@ -245,6 +249,37 @@ def purge_build_outputs(home):
     subprocess.run([BIN, "purge", "--yes"], env=env, check=True, capture_output=True)
     assert snapshot(home) == before
 
+    # Recover generated directories whose project manifest is elsewhere.
+    # These signatures are sufficient for review but never authorize a move.
+    hints = home / "dev/generated"
+    for artifact, marker in [
+        ("rust/target", ".rustc_info.json"), ("swift/.build", "build.db"),
+        ("cmake/build", "CMakeCache.txt"), ("web/.next", "build-manifest.json"),
+        ("python/__pycache__", "app.cpython-313.pyc"),
+    ]:
+        put(hints / artifact / marker, b"output")
+    put(hints / "python/.pytest_cache/CACHEDIR.TAG", tag)
+    put(hints / "python/.mypy_cache/CACHEDIR.TAG", b"personal")
+    put(hints / "go/go.mod")
+    put(hints / "go/vendor/code.go", b"keep")
+    put(hints / "rust/Makefile")
+    roots = home / ".config/mole/purge_paths"
+    put(roots, b"~/dev/generated/rust\n")
+    roots.chmod(0o600)
+    direct = json.loads(subprocess.check_output([BIN, "purge", "-n", "--json"], env=env))
+    assert [(row["path"], row["review_only"]) for row in direct["items"]] == [(str(hints / "rust/target"), True)]
+    roots.unlink()
+    put(hints / "manual/build/CMakeCache.txt", b"output")
+    put(hints / "manual/build/.git/config", b"keep")
+    data = json.loads(subprocess.check_output([BIN, "purge", "-n", "--json"], env=env))
+    rows = [row for row in data["items"] if Path(row["path"]).is_relative_to(hints)]
+    assert {Path(row["path"]).relative_to(hints).as_posix() for row in rows} == {
+        "rust/target", "swift/.build", "cmake/build", "web/.next", "python/__pycache__", "python/.pytest_cache"}
+    assert all(row["review_only"] for row in rows)
+    before = snapshot(hints)
+    subprocess.run([BIN, "purge", "--yes"], env=env, check=True, capture_output=True)
+    assert snapshot(hints) == before
+
     # A configured search root can overlap a normally movable user cache.
     roots = home / ".config/mole/purge_paths"
     put(roots, b"~/.cache\n")
@@ -285,22 +320,42 @@ def interactive_analyzer(root):
         assert b'> 2.' in frame(b"\x1b[D")
         assert b'".hidden"' not in frame(b".")
         assert b'> 1.' in frame(b"s")  # keep Alpha highlighted in name order
+        assert b"1 selected, 5 B" in frame(b" ")
+        frame(b"j")
+        assert b"2 selected, 15 B" in frame(b" ")
+        assert b"Quick Look needs a file" in frame(b"p")
         frame(b"/", b"Esc clear")
         for key in (b"B", b"e", b"t", b"a"):
             frame(key, b"Esc clear")
-        assert b'"Alpha"' not in frame(b"\r")
+        filtered = frame(b"\r")
+        assert b'"Alpha"' not in filtered and b"1 selected, 10 B" in filtered
+        assert b"selected," not in frame(b"\x1b")
         assert b'"other"' in frame(b"\r")
         assert b'"Alpha"' in frame(b"b")
         put(root / "Fresh/added", b"new")
         put(root / "Fresh/archive.bin", os.urandom(1048576))
         assert b'"Fresh"' in frame(b"r")
         assert b'"Fresh/archive.bin"' in frame(b"t")
+        assert b"1 selected" in frame(b" ")
+        for key in (b"o", b"f", b"p", b"c"):
+            if sys.platform == "darwin":
+                frame(key, b"any other key cancels")
+                assert b"Cancelled" in frame(b"n")
+            else:
+                assert b"File actions require macOS" in frame(key)
         assert b'"Fresh"/' in frame(b"t")
         frame(b"3", b"Enter open")
         assert b'"added"' in frame(b"\r")
         os.write(master, b"q")
         assert proc.wait(timeout=5) == 0
-        assert termios.tcgetattr(slave) == initial
+        restored = termios.tcgetattr(slave)
+        if sys.platform == "darwin":
+            # Darwin marks pending input for reprocessing when ICANON is
+            # restored. The kernel sets PENDIN even on an empty pseudo-tty.
+            pending = getattr(termios, "PENDIN", 0x20000000)
+            restored[3] &= ~pending
+            initial[3] &= ~pending
+        assert restored == initial
     finally:
         if proc.poll() is None:
             proc.kill()

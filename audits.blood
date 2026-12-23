@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+// EnabledPreferenceRules mixes bundle identifiers and Spotlight switches.
+// The first label must be lowercase ASCII, with no punctuation.
+priv fn spotlight_bundle(id: str) -> bool {
+    if id.len() > 255 || id.starts_with("com.apple.") || id.starts_with("System.") { return false }
+    let first = true
+    let start = true
+    for ch in id.chars() {
+        if ch == '.' {
+            if start { return false }
+            first = false
+            start = true
+            continue
+        }
+        if !(ch >= 'a' && ch <= 'z') && !(ch >= '0' && ch <= '9') &&
+            (first || (!(ch >= 'A' && ch <= 'Z') && (start || ch != '-'))) { return false }
+        start = false
+    }
+    !first && !start
+}
+
+priv fn audit_spotlight() -> str needs { Directory } {
+    let buf = std.bytes.Bytes.zeroed(65536)
+    let n = Directory.audit_rules(mut buf.slice_mut(0, 65536))
+    if n < 0 { return "snapshot unavailable" }
+    if n == 0 { return "no visible rules" }
+    let snapshot = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+        std.Malformed { .. } => { return "invalid snapshot" },
+    }
+    let checked = 0u64
+    let unresolved = 0u64
+    let start = Directory.clock_ms()
+    for entry in snapshot.split("\n") {
+        if !spotlight_bundle(entry) { continue }
+        if Directory.clock_ms() - start >= 3000 { return "incomplete" }
+        checked += 1
+        let absent = Directory.app_absent(entry)
+        if absent < 0 { return "incomplete, Launch Services unavailable" }
+        if absent == 1 { unresolved += 1 }
+    }
+    "${checked} app rules, ${unresolved} without a Launch Services match"
+}
+
+priv fn network_audit_result(route: i32, dns: i32) -> str {
+    if route < 0 || dns == -1 { return "probe unavailable or timed out" }
+    let status = if route == 1 { "default route present" } else { "no default route detected" }
+    if dns == -2 { return "${status}, DNS skipped (opt in with SWEEP_NETWORK_PROBE=1)" }
+    if dns == 0 { return "${status}, example.com lookup failed" }
+    "${status}, example.com resolved"
+}
+
+priv fn maintenance_audits(base: str, rules: Vec<str>, protections: Vec<str>) needs { Directory, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    if !std.os.macos() || Directory.login_home(base) != 1 || (std.sys.Env.var("MOLE_TEST_NO_AUTH") ?? "") == "1" { return }
+    if !disabled(rules, "login_items_audit") && protections.is_empty() {
+        let counts: Vec<u64> = [0,0]
+        let summary = if Directory.audit_login(mut counts.items.slice_mut(0, 2)) == 0 {
+            "${counts[0]} listed, ${counts[1]} unresolved"
+        } else { "snapshot unavailable" }
+        std.sys.Stdio.write_out("  [read-only] Legacy session login items: ${summary}. Background helpers excluded.\n")?
+    }
+    if !disabled(rules, "spotlight_orphan_rules_cleanup") &&
+        !excluded(join(base, "Library/Preferences/com.apple.Spotlight.plist"), protections) {
+        let summary = audit_spotlight()
+        std.sys.Stdio.write_out("  [read-only] Spotlight search rules: ${summary}.\n")?
+    }
+    if disabled(rules, "network_stack_optimize") { return }
+    let vpn = folded(std.sys.Env.var("MOLE_ASSUME_VPN_ACTIVE") ?? "")
+    let summary = if vpn == "yes" || vpn == "true" || vpn == "1" || Directory.flush_allowed() == 0 {
+        "skipped, possible VPN or unknown tunnel state"
+    } else {
+        let route = Directory.audit_network(0)
+        let dns = if (std.sys.Env.var("SWEEP_NETWORK_PROBE") ?? "") == "1" && Directory.flush_allowed() == 1 {
+            Directory.audit_network(1)
+        } else { -2 }
+        network_audit_result(route, dns)
+    }
+    std.sys.Stdio.write_out("  [read-only] Network stack: ${summary}.\n")?
+}
+
+test "Spotlight switches and invalid preference rules never count as missing apps" {
+    for id in ["System.iphoneApps", "Custom.relatedContents", "com.apple.mail", "org..App",
+               "com.-bad", "com.example.", "bad-label.App", "com.bad\nrule", "single"] {
+        assert !spotlight_bundle(id)
+    }
+    assert spotlight_bundle("io.example.My-App") && spotlight_bundle("org.example")
+}

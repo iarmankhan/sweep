@@ -2,6 +2,9 @@
 namespace sweep
 
 pub extern service Directory {
+    fn audit_login(mut counts: [u64]) -> i32 = "sweep_audit_login"
+    fn audit_rules(mut text: [u8]) -> i64 = "sweep_audit_rules"
+    fn audit_network(dns: i32) -> i32 = "sweep_audit_network"
     fn database(dir: u64, path: [u8], mut info: [u64], apply: i32) -> i32 = "sweep_database"
     fn app_plan(trash: u64) -> u64 = "sweep_app_plan"
     fn app_add(plan: u64, source: u64, name: [u8], dest: [u8], stamp: [u64]) -> i32 = "sweep_app_add"
@@ -30,12 +33,15 @@ pub extern service Directory {
     fn pam_admin() -> i32 = "sweep_pam_admin"
     fn pam_save(policy: [u8], old: [u8], data: [u8]) -> i32 = "sweep_pam_save"
     fn install_completion(home: u64, shell: i32, script: [u8], mut reviewed: [u64]) -> i32 = "sweep_completion_install"
+    fn optimize_log(home: u64, items: u64, failed: u64, preview: i32) -> i32 = "sweep_optimize_log"
     fn debug_log(home: u64, items: u64, bytes: u64, errors: u64, preview: i32) -> i32 = "sweep_debug_log"
     fn cwd_valid() -> i32 = "sweep_cwd_valid"
     fn clock_ms() -> u64 = "sweep_clock_ms"
     fn menu_state(state: i32) = "sweep_menu_state"
     fn menu_key() -> i32 = "sweep_menu_key"
     fn browse_key() -> i32 = "sweep_menu_browse_key"
+    fn browse_prepare() -> i32 = "sweep_menu_prepare"
+    fn browse_action(key: i32, paths: [u8]) -> i32 = "sweep_menu_action"
     fn browse_size() -> i32 = "sweep_menu_browse_size"
     fn menu_screen() -> i32 = "sweep_menu_screen"
     fn ipv6(raw: [u8]) -> i32 = "sweep_ipv6"
@@ -250,6 +256,8 @@ priv fn walk(dir: u64, path: str, task: Task, depth: u64, mut report: Report) ->
         problem(path, mut report)
         return .None
     }
+    let project_scope = depth > 0 || (report.mode == "purge" && task is .Discover &&
+        (project_container(dir, ".", device, Directory.clock_ms()+1000, true) ?? false))
     let fields = if installed != 0 { 12u64 } else if report.mode == "purge" && task is .Discover { 9u64 } else if report.mode == "inactive" { 3u64 } else { 2u64 }
     let total: u64 = 0
     loop {
@@ -280,6 +288,10 @@ priv fn walk(dir: u64, path: str, task: Task, depth: u64, mut report: Report) ->
         let size = meta[1]
         if meta[0] == 2 {
             if task is .Discover | .Apps | .Installer(_) | .Large(_) && (git_entry(name) || name == ".sweep-quarantine") { continue }
+            // Match Mole's purge prune list. Continue inspecting protected
+            // descendants once a candidate has been selected.
+            if report.mode == "purge" && task is .Discover &&
+                (name == "Library" || name == "Applications" || name == ".Trash") { continue }
             if task is .Installer(limit) { if depth + 1 >= limit { continue } }
             let child_path = join(path, name)
             if task is .Discover && name == "DerivedData" &&
@@ -306,7 +318,9 @@ priv fn walk(dir: u64, path: str, task: Task, depth: u64, mut report: Report) ->
             let review = false
             if report.mode == "purge" && task is .Discover {
                 let tag = build_tag(child)
-                if (name == ".build" && Directory.file(dir, "Package.swift") == 1) || tag is .SwiftPM {
+                let swift = name == ".build" && (Directory.file(dir, "Package.swift") == 1 ||
+                    (project_scope && (Directory.file(child, "workspace-state.json") == 1 || Directory.file(child, "build.db") == 1)))
+                if swift || tag is .SwiftPM {
                     if swift_dependencies(child) {
                         swift_outputs(child, child_path, depth + 1, false, mut report)
                         continue
@@ -323,8 +337,11 @@ priv fn walk(dir: u64, path: str, task: Task, depth: u64, mut report: Report) ->
                             continue
                         },
                     }
-                    let .Some(choice) = candidate else { continue }
-                    choice
+                    if candidate is .Some(choice) { choice }
+                    else if report.mode == "purge" && project_scope && review_artifact(dir, child, name) {
+                        review = true
+                        Task.Candidate
+                    } else { continue }
                 },
                 .Size => .Size,
                 .Caches(_) => planned,

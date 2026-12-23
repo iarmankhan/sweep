@@ -375,7 +375,7 @@ priv fn purge_output(home: u64, base: str, a: Artifact, path: str, parent: u64, 
     let result = Directory.app_purge(plan, trash, ticket, stage)
     if result == 0 { return refuse("staged files changed. Recover from Trash") }
     if result != 1 { return refuse("interrupted deletion may be partial. Check staging in Trash") }
-    if Quarantine.audit(home, ticket, total) != 1 {
+    if (std.sys.Env.var("MO_NO_OPLOG") ?? "") != "1" && Quarantine.audit(home, ticket, total) != 1 {
         std.sys.Stdio.eprintln("sweep: removed output but could not append private operation history")
     }
     std.sys.Stdio.write_out("Permanently removed ${terminal_path(path)}\n")?

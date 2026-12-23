@@ -31,7 +31,7 @@ def check(home):
     put(home / ".config/mole/whitelist",
         b"~/Library/Saved Application State/io.protected.editor.savedState\n")
     (home / ".config/mole/whitelist").chmod(0o600)
-    env = {"HOME": str(home)}
+    env = {"HOME": str(home), "MO_NO_OPLOG": "1"}
     before = snapshot(home)
     args = [BIN, "clean", "-n", "--json"]
     report = json.loads(subprocess.check_output(args, env=env))

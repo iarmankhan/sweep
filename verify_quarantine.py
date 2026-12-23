@@ -108,7 +108,7 @@ def verify(home):
         return result.stdout
 
     def history():
-        return json.loads(cli("history", "--json"))
+        return json.loads(cli("history", "--receipts", "--json"))
 
     store = home / ".sweep-quarantine"
     nested_target = home / "bin/app/target"
@@ -173,7 +173,7 @@ def verify(home):
     altered = json.loads(original)
     altered["path"] = str(project / ".next")
     metadata.write_text(json.dumps(altered))
-    cli("history", "--json", ok=False)
+    cli("history", "--receipts", "--json", ok=False)
     cli("restore", receipt, "--apply", ok=False)
     assert payload.is_dir() and not (project / ".next").exists()
     metadata.write_bytes(original)
@@ -283,7 +283,7 @@ def verify(home):
     summary = cli("purge", "--yes")
     assert "Purge complete" in summary and "Quarantined: 1" in summary and "1 recent" in summary
     assert (sibling / "fresh").read_bytes() == b"recent"
-    [entry] = json.loads(cli("history", "--json", "--limit", "1"))
+    [entry] = json.loads(cli("history", "--receipts", "--json", "--limit", "1"))
     assert not target.exists() and entry["path"] == str(target)
     cli("restore", entry["receipt"], "--apply")
     assert target.stat().st_ino == before and data.read_bytes() == b"fixture"

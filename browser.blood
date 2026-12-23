@@ -7,6 +7,8 @@ priv struct BrowseLevel { path: str, focus: str = "" }
 priv struct BrowseView {
     rows: Vec<u64> = [], cursor: u64 = 0, page: u64 = 1,
     by_name: bool = false, hidden: bool = true, editing: bool = false,
+    // Keys index the immutable report, never the sorted/filtered viewport.
+    selected: Set<u64> = Set.new<u64>(), selected_bytes: u64 = 0,
     filter: Vec<u8> = [], number: str = "", notice: str = "",
 }
 
@@ -24,6 +26,17 @@ priv fn browse_rows(report: Report, focus: str, mut view: BrowseView) {
         if !view.hidden && name.starts_with(".") { continue }
         if !query.is_empty() && !folded(name).contains(query) && !folded(path).contains(query) { continue }
         view.rows.push(i)
+    }
+    if view.selected.len() > 0 {
+        let visible = Set.new<u64>()
+        view.selected_bytes = 0
+        for row in view.rows {
+            if view.selected.contains(row) {
+                let _ = visible.insert(row)
+                view.selected_bytes += report.items[row].bytes
+            }
+        }
+        view.selected = move visible
     }
     if view.by_name {
         view.rows.sort_by { (a: u64, b: u64) -> Ordering => report.items[a].path.cmp(report.items[b].path) }
@@ -60,6 +73,7 @@ priv fn browse_draw(path: str, report: Report, mut view: BrowseView) needs { Dir
     let count = view.rows.len()
     let hidden = if view.hidden { "" } else { "  dotfiles hidden" }
     let status = if report.errors == 0 { "" } else { "  partial scan" }
+    if view.selected.len() > 0 { status.push("  ${view.selected.len()} selected, ${display_size(view.selected_bytes)}") }
     out.push("${display_size(report.bytes)}  /  ${count} entries  /  ${order}${hidden}${status}\n\n")
     view.page = if height > 7 { height-7 } else { 1 }
     let start = view.cursor / view.page * view.page
@@ -69,15 +83,17 @@ priv fn browse_draw(path: str, report: Report, mut view: BrowseView) needs { Dir
         let item = report.items[view.rows[i]]
         let size = display_size(item.bytes)
         let marker = if i == view.cursor { "${accent}> " } else { "  " }
-        let lead = "${i+1}. ${"           "[size.len()..]}${size}  "
+        let checked = if view.selected.contains(view.rows[i]) { "*" } else { "" }
+        let lead = "${checked}${i+1}. ${"           "[size.len()..]}${size}  "
         let label = if path.is_empty() { item.path.clone() }
             else if files { item.path[join(path, "").len()..].clone() } else { basename(item.path) }
         let room = if width > lead.len()+6 { width-lead.len()-6 } else { 8u64 }
         let suffix = if item.is_dir { "/" } else { "" }
         out.push("${marker}${lead}${browse_label(label, room)}${suffix}${reset}\n")
     }
-    out.push("\n")
-    if view.editing || !view.filter.is_empty() {
+    out.push("Space mark  o open  f reveal  p Quick Look  c copy paths\n")
+    if !view.editing && !view.notice.is_empty() { out.push("${view.notice}\n") }
+    else if view.editing || !view.filter.is_empty() {
         out.push("Filter: ${browse_label(browse_query(view), if width > 12 { width-12 } else { 8 })}\n")
     } else { out.push("${view.notice}\n") }
     if view.editing { out.push("Enter apply  Esc clear") }
@@ -123,6 +139,11 @@ priv fn browse_input(path: str, report: Report, mut view: BrowseView) -> BrowseA
         let count = view.rows.len()
         let current = if count == 0 { "" } else { report.items[view.rows[view.cursor]].path.clone() }
         if key == 27 && !number.is_empty() { continue }
+        if key == 27 && view.selected.len() > 0 {
+            view.selected = Set.new<u64>()
+            view.selected_bytes = 0
+            continue
+        }
         if key == 27 && !view.filter.is_empty() { view.filter = []; browse_rows(report, current, mut view); continue }
         if key == 27 || key == 259 || key == 'b' || key == 'B' || key == 'h' || key == 'H' { return .Back }
         if key == 'r' || key == 'R' { return .Refresh }
@@ -134,6 +155,22 @@ priv fn browse_input(path: str, report: Report, mut view: BrowseView) -> BrowseA
             continue
         }
         if count == 0 { continue }
+        if key == ' ' && !path.is_empty() {
+            let row = view.rows[view.cursor]
+            let item = report.items[row]
+            if view.selected.remove(row) { view.selected_bytes -= item.bytes }
+            else if item.partial { view.notice = "Cannot mark an incomplete entry" }
+            else {
+                let _ = view.selected.insert(row)
+                view.selected_bytes += item.bytes
+            }
+            continue
+        }
+        let action = if key >= 'A' && key <= 'Z' { key+32 } else { key }
+        if action == 'o' || action == 'f' || action == 'p' || action == 'c' {
+            view.notice = browse_files(action, report, view)?
+            continue
+        }
         let half = if view.page > 1 { view.page/2 } else { 1u64 }
         if key == 260 { view.cursor = if view.cursor > half { view.cursor-half } else { 0 } }
         if key == 261 { view.cursor = if view.cursor+half < count { view.cursor+half } else { count-1 } }
@@ -198,6 +235,8 @@ priv fn browser(root: str, home: str, top: Report) -> u8 needs { Directory, std.
             rank(mut report)
         }
         first = false
+        view.selected = Set.new<u64>()
+        view.selected_bytes = 0
         browse_rows(report, stack[index].focus, mut view)
         let action = browse_directory(path, report, scan.large, mut view)?
         match action {
@@ -218,4 +257,90 @@ priv fn browser(root: str, home: str, top: Report) -> u8 needs { Directory, std.
         view.filter = []
         view.notice = ""
     }
+}
+
+// Resolve only visible rows, in display order. Quick Look always uses the
+// highlighted file, even when other rows are marked.
+priv fn browse_targets(key: i32, report: Report, view: BrowseView) -> Vec<str> {
+    let paths: Vec<str> = []
+    if view.rows.is_empty() { return paths }
+    if key == 'p' || view.selected.len() == 0 {
+        let item = report.items[view.rows[view.cursor]]
+        if key != 'p' || !item.is_dir { paths.push(item.path.clone()) }
+    } else {
+        for row in view.rows {
+            if view.selected.contains(row) { paths.push(report.items[row].path.clone()) }
+        }
+    }
+    paths
+}
+
+// Bind launch consent to the same ordinary files or directories. A link
+// substituted anywhere along a path must not redirect a Finder action.
+priv fn browse_ids(paths: Vec<str>, report: Report) -> Vec<u64> needs { Directory } {
+    let ids: Vec<u64> = []
+    let meta: Vec<u64> = [0,0,0]
+    for path in paths {
+        let leaf = basename(path)
+        let dir = Directory.open(0, path[..path.len()-leaf.len()])
+        if dir == 0 { return [] }
+        defer Directory.close(dir)
+        let kind = Directory.app_entry(dir, leaf, mut meta.items.slice_mut(0, 3))
+        let expected = for item in report.items {
+            if item.path == path && !item.partial { break if item.is_dir { 2 } else { 1 } }
+        } else { 0 }
+        if kind == 0 || kind != expected { return [] }
+        ids.push(meta[0])
+        ids.push(meta[1])
+    }
+    ids
+}
+
+priv fn browse_files(key: i32, report: Report, view: BrowseView) -> str needs { Directory, std.sys.Stdio } fails { std.sys.IoError } {
+    let paths = browse_targets(key, report, view)
+    if paths.is_empty() { return "Quick Look needs a file" }
+    if key != 'c' && paths.len() > 20 { return "Select at most 20 items" }
+    for path in paths {
+        if !path.starts_with("/") || path.contains("\x00") || path.contains("\n") ||
+           path.contains("\r") || path.split("/").contains("..") { return "Unsafe path, action cancelled" }
+    }
+    let payload = std.text.join(paths, "\n")
+    if payload.len() > 16384 && key == 'c' { return "Clipboard limit 16 KiB, select fewer paths" }
+    if !std.os.macos() { return "File actions require macOS" }
+    let ids: Vec<u64> = []
+    if key != 'c' { ids = browse_ids(paths, report) }
+    if key != 'c' && ids.is_empty() { return "File unavailable or linked" }
+    let prompt = match key {
+        'p' => "Quick Look",
+        'f' => "Reveal in Finder",
+        'c' => "Copy paths to clipboard",
+        _ => "Open (may launch apps)",
+    }
+    let target = if paths.len() == 1 { terminal_path(paths[0]) } else { "${paths.len()} marked items" }
+    if key != 'c' && paths.len() > 1 {
+        for path in paths { std.sys.Stdio.write_out("\n  ${terminal_path(path)}")? }
+    }
+    if Directory.browse_prepare() != 1 { return "Cancelled" }
+    std.sys.Stdio.write_out("\n${prompt}  ${target}?  y confirm / any other key cancels")?
+    if Directory.browse_key() != 'y' { return "Cancelled" }
+    if key != 'c' && browse_ids(paths, report) != ids { return "Selection changed, refresh first" }
+    if Directory.browse_action(key, payload) != 1 { return "Action failed or file changed" }
+    if key == 'c' { "Copied ${paths.len()} paths" } else { "Done" }
+}
+
+test "clipboard follows visible sort order and Quick Look ignores marks" {
+    let report = Report { mode: "browse", items: [
+        Item { path: "/dir/b", bytes: 5 }, Item { path: "/dir/.hidden", bytes: 4 },
+        Item { path: "/dir/a", bytes: 3 }, Item { path: "/dir/c", bytes: 2 },
+    ] }
+    let view = BrowseView { hidden: false, by_name: true }
+    for i in 0..3 { let _ = view.selected.insert(i) }
+    browse_rows(report, "/dir/c", mut view)
+    let visible: Vec<str> = ["/dir/a", "/dir/b"]
+    assert browse_targets('c', report, view) == visible
+    let preview: Vec<str> = ["/dir/c"]
+    assert browse_targets('p', report, view) == preview
+    view.hidden = true
+    browse_rows(report, "/dir/c", mut view)
+    assert browse_targets('o', report, view) == visible
 }

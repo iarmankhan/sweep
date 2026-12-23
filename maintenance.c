@@ -115,11 +115,7 @@ int64_t sweep_agent_xml(const uint8_t *input, size_t n, uint8_t *output, size_t 
 
 // Keep the probes bounded and never forward search results to the caller.
 #ifdef __APPLE__
-static int32_t run_probe(int mode, int *out) {
-    char *query[] = {"/usr/bin/mdfind", "-count", "kMDItemFSName == 'Applications'", NULL};
-    char *indexing[] = {"/usr/bin/mdutil", "-s", "/", NULL};
-    char *power[] = {"/usr/bin/pmset", "-g", "batt", NULL};
-    char **args = mode == 1 ? indexing : mode == 2 ? power : query;
+static int32_t run_probe(char **args, int *out, uint64_t timeout_ms) {
     char *env[] = {"PATH=/usr/bin:/bin", "LC_ALL=C", NULL};
     posix_spawn_file_actions_t actions;
     if (posix_spawn_file_actions_init(&actions)) return -1;
@@ -136,12 +132,77 @@ static int32_t run_probe(int mode, int *out) {
         uint64_t elapsed = (clock_gettime_nsec_np(CLOCK_MONOTONIC) - start) / 1000000;
         if (rc == pid) return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? (int32_t)elapsed : -1;
         if (rc < 0 && errno != EINTR) return -1;
-        if (elapsed >= 5000) {
+        if (elapsed >= timeout_ms) {
             kill(pid, SIGKILL);
             while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
-            return -1;
+            return -2;
         }
         usleep(20000);
+    }
+}
+
+// Accept only diskutil's top-level SMART field. Never pass
+// volume labels, paths, or arbitrary CLI arguments to the child process.
+static int disk_smart(char *device, char *result, size_t cap, int plist_mode) {
+    char *args[] = {"/usr/sbin/diskutil", "info", "-plist", device, NULL};
+    if (!plist_mode) { args[2] = device; args[3] = NULL; }
+    int out[2];
+    if (pipe(out)) return 0;
+    int32_t elapsed = run_probe(args, out, 1000);
+    close(out[1]);
+    uint8_t bytes[16384];
+    ssize_t n = elapsed >= 0 && !fcntl(out[0], F_SETFL, O_NONBLOCK)
+        ? read(out[0], bytes, sizeof bytes) : -1;
+    close(out[0]);
+    if (n <= 0 || (size_t)n == sizeof bytes) return 0;
+    // Some enclosures omit SMARTStatus in the plist. Like Mole, retry
+    // the whole disk in text mode, matching only a complete field.
+    if (!plist_mode) {
+        bytes[n] = 0;
+        char *rest = (char *)bytes, *line, *field = NULL;
+        while ((line = strsep(&rest, "\n"))) {
+            line += strspn(line, " \t");
+            if (strncmp(line, "SMART Status:", 13)) continue;
+            line += 13;
+            line += strspn(line, " \t");
+            if (field || !*line || strlen(line) >= cap) return 0;
+            field = line;
+        }
+        if (!field) return 0;
+        memcpy(result, field, strlen(field) + 1);
+        return 1;
+    }
+    CFDataRef data = CFDataCreate(NULL, bytes, n);
+    if (!data) return 0;
+    CFPropertyListRef plist = CFPropertyListCreateWithData(NULL, data, kCFPropertyListImmutable, NULL, NULL);
+    CFRelease(data);
+    if (!plist) return 0;
+    CFTypeRef value = CFGetTypeID(plist) == CFDictionaryGetTypeID()
+        ? CFDictionaryGetValue(plist, CFSTR("SMARTStatus")) : NULL;
+    int ok = value && CFGetTypeID(value) == CFStringGetTypeID() &&
+        CFStringGetLength(value) > 0 && CFStringGetCString(value, result, cap, kCFStringEncodingASCII);
+    CFRelease(plist);
+    if (!ok) result[0] = 0;
+    return ok;
+}
+
+void sweep_smart_status(const char *source, char *result, size_t cap) {
+    if (strncmp(source, "/dev/disk", 9)) return;
+    char device[64];
+    if (strlcpy(device, source + 5, sizeof device) >= sizeof device) return;
+    char *p = device + 4, *partition = NULL;
+    for (;;) {
+        size_t digits = strspn(p, "0123456789");
+        if (!digits) return;
+        p += digits;
+        if (!*p) break;
+        if (*p != 's') return;
+        if (!partition) partition = p;
+        p++;
+    }
+    if (!disk_smart(device, result, cap, 1)) {
+        if (partition) *partition = 0;
+        disk_smart(device, result, cap, 0);
     }
 }
 #endif
@@ -150,7 +211,12 @@ int32_t sweep_spotlight_probe(int32_t mode) {
 #ifdef __APPLE__
     int out[2];
     if (pipe(out)) return -1;
-    int32_t result = run_probe(mode, out);
+    char *query[] = {"/usr/bin/mdfind", "-count", "kMDItemFSName == 'Applications'", NULL};
+    char *indexing[] = {"/usr/bin/mdutil", "-s", "/", NULL};
+    char *power[] = {"/usr/bin/pmset", "-g", "batt", NULL};
+    char **args = mode == 1 ? indexing : mode == 2 ? power : query;
+    int32_t result = run_probe(args, out, 5000);
+    if (!mode && result == -2) result = 5000;
     close(out[1]);
     if (result >= 0 && mode) {
         char buf[4096];

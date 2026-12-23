@@ -78,6 +78,7 @@ int32_t sweep_app_absent(const uint8_t *id, size_t len) {
     CFRelease(key);
     int absent = apps ? (!error && CFArrayGetCount(apps) == 0) :
         (error && CFErrorGetCode(error) == kLSApplicationNotFoundErr);
+    if (!absent && (error || !apps)) absent = -1;
     if (error) CFRelease(error);
     if (apps) CFRelease(apps);
     return absent;

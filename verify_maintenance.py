@@ -171,6 +171,8 @@ def verify(home):
     put(protections, b"~/Library/Preferences/com.apple.frameworks.diskimages.plist\n")
     protections.chmod(0o600)
     plan = subprocess.check_output([BIN, "optimise", "-n"], env=env)
+    preview = json.loads(subprocess.check_output([BIN, "history", "--json"], env=env))["sessions"]
+    assert len(preview) == 1 and preview[0]["command"] == "optimize-dry-run", preview
     assert b"[protected] Reset Quick Look" in plan and b"[protected] Remove legacy override skip-verify" in plan
     verify_quarantine.interact(home, env, ("optimize", "--whitelist"), [
         (b"q to cancel", b"legacy_overrides_audit\n"), (b"q to cancel", b"s\n")])

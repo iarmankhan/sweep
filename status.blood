@@ -80,11 +80,21 @@ priv fn gauge(pct: u64, color: bool) -> str {
     "\x1b[38;5;203m${fill}\x1b[38;5;240m${rest}\x1b[0m  ${pad}${pct}%"
 }
 
+priv fn smart_status(raw: str) -> str {
+    match folded(raw.trim()) {
+        "verified" => "verified",
+        "failing" | "failed" => "failing",
+        "not supported" | "unsupported" => "unsupported",
+        _ => "unknown",
+    }
+}
+
 priv fn dashboard(m: Metrics, screen: i32, partial: bool) -> str {
     let color = screen == 2 || screen == 4
     let title = if color { "\x1b[1;38;5;203m◆  SWEEP\x1b[0m" } else { "SWEEP" }
+    let warning = if m.disks[0].smart_status == "failing" { "\nSMART Failing · Back up now" } else { "" }
     if screen < 3 {
-        return "${title}  /  ${m.health_score}/100\nCPU     ${m.cpu.usage.to_u64()}%\nMemory  ${m.memory.used_percent.to_u64()}%\nDisk    ${m.disks[0].used_percent.to_u64()}%\nEnter to exit"
+        return "${title}  /  ${m.health_score}/100\nCPU     ${m.cpu.usage.to_u64()}%\nMemory  ${m.memory.used_percent.to_u64()}%\nDisk    ${m.disks[0].used_percent.to_u64()}%${warning}\nEnter to exit"
     }
     let used = display_size(m.memory.used)
     let ram = display_size(m.memory.total)
@@ -111,7 +121,7 @@ priv fn dashboard(m: Metrics, screen: i32, partial: bool) -> str {
     let cpu = gauge(m.cpu.usage.to_u64(), color)
     let mem = gauge(m.memory.used_percent.to_u64(), color)
     let disk = gauge(m.disks[0].used_percent.to_u64(), color)
-    "${title}   ${name}   up ${m.uptime}\n\nCPU     ${cpu}   ${m.cpu.logical_cpu} logical CPUs${graphics}\nMemory  ${mem}   ${used} / ${ram}${pressure}\nDisk    ${disk}   ${free} available\n${throughput}${traffic}${power}${process_card(m.top_processes, partial)}\n\nHealth  ${m.health_score}/100    ${m.health_score_msg}\n\nEnter to exit"
+    "${title}   ${name}   up ${m.uptime}\n\nCPU     ${cpu}   ${m.cpu.logical_cpu} logical CPUs${graphics}\nMemory  ${mem}   ${used} / ${ram}${pressure}\nDisk    ${disk}   ${free} available${warning}\n${throughput}${traffic}${power}${process_card(m.top_processes, partial)}\n\nHealth  ${m.health_score}/100    ${m.health_score_msg}\n\nEnter to exit"
 }
 
 priv fn delta(now: u64, before: u64) -> u64 {
@@ -171,7 +181,7 @@ priv struct Health { score: u64, message: str }
 
 // Keep thresholds and issue ordering aligned with Mole cmd/status/metrics_health.go.
 priv fn health(cpu: f64, ram: f64, pressure: str, disk: f64, free: u64, io: f64,
-               batteries: Vec<BatteryInfo>, uptime: u64) -> Health {
+               batteries: Vec<BatteryInfo>, uptime: u64, smart: str) -> Health {
     let score = 100.0 - load_penalty(cpu, 50.0, 85.0, 30.0) - load_penalty(ram, 70.0, 88.0, 25.0)
     let issues: Vec<str> = []
     if cpu > 85.0 { issues.push("High CPU") }
@@ -180,6 +190,10 @@ priv fn health(cpu: f64, ram: f64, pressure: str, disk: f64, free: u64, io: f64,
     if pressure == "critical" { score -= 15.0; issues.push("Critical Memory") }
     score -= load_penalty(disk, 80.0, 93.0, 20.0)
     if disk >= 90.0 && free < 30000000000 { issues.push("Disk Almost Full") }
+    if smart == "failing" {
+        if score > 44.0 { score = 44.0 }
+        issues.push("Disk SMART Failing")
+    }
     if io > 150.0 { score -= 10.0; issues.push("Heavy Disk IO") }
     else if io > 50.0 { score -= 10.0 * (io - 50.0) / 100.0 }
     let wear = 0u64
@@ -239,8 +253,9 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
     if debug { std.sys.Stdio.eprintln("sweep: sampling system metrics for ${terminal_path(path)}") }
     let sizes: Vec<u64> = [0, 0]
     let text = std.bytes.Bytes.zeroed(960)
-    let volume = std.bytes.Bytes.zeroed(2176)
-    let external = Directory.volume_info(dir, mut volume.slice_mut(0, 2176))
+    let volume = std.bytes.Bytes.zeroed(2240)
+    let external = Directory.volume_info(dir, mut volume.slice_mut(0, 2240))
+    let refresh_volume = Directory.clock_ms() + 120000
     let history = TrafficHistory {}
     let proxy = proxy_status()
     let trash = trash_sample(Directory.clock_ms())
@@ -279,7 +294,12 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
         } else { .None }
         let io_rate = match io { .Some(t) => t.read_rate + t.write_rate, .None => 0.0, }
         let batteries = sample_batteries(v, sample_text(text, 704, 128))
-        let condition = health(cpu.usage, ram, pressure, disk, sizes[1], io_rate, batteries, v[5])
+        if now >= refresh_volume {
+            external = Directory.volume_info(dir, mut volume.slice_mut(0, 2240))
+            refresh_volume = now + 120000
+        }
+        let smart = smart_status(sample_text(volume, 2176, 64))
+        let condition = health(cpu.usage, ram, pressure, disk, sizes[1], io_rate, batteries, v[5], smart)
         let version = sample_text(text, 320, 128)
         let platform = if std.os.macos() { "darwin ${version}" } else { "linux ${version}" }
         let os = if std.os.macos() { "macOS ${version}" } else { "Linux ${version}" }
@@ -306,7 +326,7 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
                 swap_used: v[19], swap_total: v[20], cached: v[21], pressure: pressure.clone() },
             disks: [DiskInfo { path: path.clone(), total: sizes[0], used: disk_used, used_percent: disk,
                 mount: sample_text(volume, 0, 1024), device: sample_text(volume, 1024, 1024), fstype: sample_text(volume, 2048, 128),
-                external: external == 1 }],
+                external: external == 1, smart_status: smart.clone() }],
             health_score: condition.score, health_score_msg: condition.message,
             thermal: ThermalInfo { battery_temp: v[29].to_f64()/100.0,
                 adapter_power: v[30].to_f64(), system_power: v[31].to_f64()/1000.0,
@@ -333,12 +353,16 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
 }
 
 test "Mole health thresholds separate normal use from pressure, low space and service warnings" {
-    let normal = health(50.0, 70.0, "normal", 80.0, 120000000000, 50.0, [], 604800)
+    let normal = health(50.0, 70.0, "normal", 80.0, 120000000000, 50.0, [], 604800, "unknown")
     assert normal.score == 100 && normal.message == "Excellent"
-    let roomy = health(50.0, 70.0, "normal", 90.0, 30000000000, 50.0, [], 604800)
+    let roomy = health(50.0, 70.0, "normal", 90.0, 30000000000, 50.0, [], 604800, "unsupported")
     assert roomy.score == 92 && roomy.message == "Excellent"
+    assert smart_status(" Verified ") == "verified" && smart_status("Not Supported") == "unsupported"
+    assert smart_status("Unavailable") == "unknown" && smart_status("FAILED") == "failing"
+    let damaged = health(10.0, 20.0, "normal", 30.0, 120000000000, 10.0, [], 0, smart_status("Failing"))
+    assert damaged.score == 44 && damaged.message.contains("Disk SMART Failing")
     let failing = BatteryInfo { percent: 99, status: "charging", time_left: "", health: "Check Battery", cycle_count: 21, capacity: 96 }
-    let busy = health(95.0, 95.0, "critical", 98.0, 1000000000, 200.0, [failing], 1209601)
+    let busy = health(95.0, 95.0, "critical", 98.0, 1000000000, 200.0, [failing], 1209601, "verified")
     assert busy.score == 1
     assert busy.message == "Needs Attention: High CPU, High Memory, Critical Memory, Disk Almost Full, Heavy Disk IO, Battery Service Soon, Restart Recommended"
 }

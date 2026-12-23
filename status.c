@@ -334,14 +334,14 @@ static void battery(uint64_t *v, char *text) {
     if (sources) CFRelease(sources);
     if (info) CFRelease(info);
     CFDictionaryRef d = properties("AppleSmartBattery");
-    if (!d) return;
     int64_t temp = number(d, CFSTR("Temperature"));
-    if (!temp && v[BAT_STATE]) {
+    if (temp <= 0 || temp >= 10000) {
         CFDictionaryRef pack = properties("AppleSmartBatteryPack");
         temp = number(pack, CFSTR("Temperature"));
         if (pack) CFRelease(pack);
     }
     if (temp > 0 && temp < 10000) v[BAT_TEMP] = temp;
+    if (!d) return;
     int64_t cycles = number(d, CFSTR("CycleCount"));
     if (cycles > 0) v[CYCLES] = cycles;
     int64_t design = number(d, CFSTR("DesignCapacity"));
@@ -493,6 +493,9 @@ static void details(uint64_t *v, char *text) {
 #endif
 
 extern int32_t sweep_external_mounted(uint64_t dir);
+#ifdef __APPLE__
+extern void sweep_smart_status(const char *source, char *result, size_t cap);
+#endif
 
 int32_t sweep_volume_info(uint64_t dir, uint8_t *text, size_t cap) {
     if (cap < 2176) return -1;
@@ -505,6 +508,8 @@ int32_t sweep_volume_info(uint64_t dir, uint8_t *text, size_t cap) {
     if (!strncmp(fs.f_mntfromname, "/dev/", 5))
         snprintf((char *)text + 1024, 1024, "%s", fs.f_mntfromname);
     snprintf((char *)text + 2048, 128, "%s", fs.f_fstypename);
+    if (cap >= 2240 && (fs.f_flags & MNT_LOCAL))
+        sweep_smart_status(fs.f_mntfromname, (char *)text + 2176, 64);
     return sweep_external_mounted(dir);
 #else
     struct stat st;

@@ -339,3 +339,26 @@ done:
     close(parent);
     return result;
 }
+
+// The command suffix distinguishes previews from confirmed operations in history.
+// Store only counters, never preference names, database paths or command output.
+int32_t sweep_optimize_log(uint64_t home, uint64_t items, uint64_t failed, int32_t preview) {
+    struct timespec now;
+    struct tm tm;
+    char stamp[32], line[512];
+    if (clock_gettime(CLOCK_REALTIME, &now) || !localtime_r(&now.tv_sec, &tm) ||
+        !strftime(stamp, sizeof stamp, "%Y-%m-%d %H:%M:%S", &tm)) return 0;
+    int n = snprintf(line, sizeof line,
+        "# ========== optimize%s run=%lld-%09ld-%ld session ended at %s, %llu items, 0B ==========\n",
+        preview ? "-dry-run" : "", (long long)now.tv_sec, now.tv_nsec, (long)getpid(),
+        stamp, (unsigned long long)items);
+    if (n <= 0 || (size_t)n >= sizeof line) return 0;
+    if (failed) {
+        int added = snprintf(line+n, sizeof line-(size_t)n,
+            "[%s] [optimize run=%lld-%09ld-%ld] FAILED_COUNT %llu\n",
+            stamp, (long long)now.tv_sec, now.tv_nsec, (long)getpid(), (unsigned long long)failed);
+        if (added <= 0 || (size_t)added >= sizeof line-(size_t)n) return 0;
+        n += added;
+    }
+    return append_summary(home, "sweep", "operations.log", line, (size_t)n);
+}

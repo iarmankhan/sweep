@@ -86,7 +86,11 @@ priv fn record(mut runs: Runs, field: str, at: str, kind: LogRecord, tail: str) 
         let row = Session { command: identity[0].clone(), run_id: move id, attribution: move attribution, started_at: at.clone() }
         runs.rows.push(Run { row: move row, seq: index, marked: kind is .Start, generation: runs.generation })
     }
-    if kind is .Action { count_operation(mut runs.rows[index].row, tail) }
+    if kind is .Action {
+        if tail.starts_with("FAILED_COUNT ") && identity[0] == "optimize" {
+            runs.rows[index].row.failed_tasks = decimal_field(tail[13..]) ?? 0
+        } else { count_operation(mut runs.rows[index].row, tail) }
+    }
     if kind is .End {
         runs.rows[index].row.ended_at = at.clone()
         let summary = tail.split(" items, ")
@@ -116,6 +120,7 @@ priv fn log_line(mut runs: Runs, line: str) {
         let end = try { right.find("] ")? } catch { std.NotFound { .. } => { return }, }
         let text = right[end+2..]
         let stop = try { text.find(" ")? } catch { std.NotFound { .. } => text.len(), }
+        if text.starts_with("FAILED_COUNT ") { stop = text.len() }
         if stop > 0 { record(mut runs, right[..end].clone(), line[1..cut].clone(), .Action, text[..stop].clone()) }
     }
 }
@@ -136,8 +141,8 @@ priv fn read_log(path: str) -> Option<str> needs { Directory } {
     .Some(std.text.from_utf8_lossy(bytes))
 }
 
-priv fn log_history(json: bool, limit: u64) -> Option<u8> needs { std.sys.Env, Directory, std.sys.Stdio } fails { std.sys.IoError } {
-    let .Some(base) = home_path() else { return .None }
+priv fn log_history(json: bool, limit: u64) -> u8 needs { std.sys.Env, Directory, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(base) = home_path() else { return refuse("invalid HOME") }
     let root = join(base, "Library/Logs/mole")
     let ops = std.sys.Env.var("OPERATIONS_LOG_FILE") ?? ""
     let del = std.sys.Env.var("MOLE_DELETE_LOG") ?? ""
@@ -161,7 +166,6 @@ priv fn log_history(json: bool, limit: u64) -> Option<u8> needs { std.sys.Env, D
     for path in [logs.deletions.clone(), "${logs.deletions}.old"] {
         if audit.deletions.len() == audit.limit { break }
         let .Some(contents) = read_log(path) else { continue }
-        present = true
         let lines = contents.split("\n")
         let i = lines.len()
         while i > 0 && audit.deletions.len() < audit.limit {
@@ -173,7 +177,6 @@ priv fn log_history(json: bool, limit: u64) -> Option<u8> needs { std.sys.Env, D
                 size_kb: decimal_field(parts[2]), status: parts[3].clone(), path: move name })
         }
     }
-    if !present { return .None }
     runs.rows.sort_by { (a: Run, b: Run) -> Ordering =>
         if a.row.started_at != b.row.started_at { b.row.started_at.cmp(a.row.started_at) }
         else if a.seq > b.seq { .Less } else if a.seq < b.seq { .Greater } else { .Equal }
@@ -182,8 +185,8 @@ priv fn log_history(json: bool, limit: u64) -> Option<u8> needs { std.sys.Env, D
         if audit.sessions.len() >= audit.limit { break }
         audit.sessions.push(move run.row)
     }
-    if json { std.sys.Stdio.write_out("${std.json.encode(audit)}\n")? } else { render_audit(audit)? }
-    .Some(0)
+    if json { std.sys.Stdio.write_out("${std.json.encode_pretty(audit)}\n")? } else { render_audit(audit)? }
+    0
 }
 
 priv fn log_text(value: str, width: u64) -> str {
@@ -228,6 +231,7 @@ priv fn log_counts(row: Session) -> str {
     if a.rebuilt > 0 { counts.push("rebuilt ${a.rebuilt}") }
     if a.other > 0 { counts.push("other ${a.other}") }
     if counts.is_empty() { counts.push("no file actions") }
+    if row.command.ends_with("-dry-run") { counts.push("preview only") }
     if row.failed_tasks > 0 { counts.push("${row.failed_tasks} optimize tasks failed") }
     if row.attribution == "ambiguous" { counts.push("legacy run attribution uncertain") }
     std.text.join(counts, ", ")

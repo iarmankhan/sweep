@@ -37,7 +37,8 @@ def check_history(home):
     (home / "linked").symlink_to(home)
     hidden = dict(env, OPERATIONS_LOG_FILE=str(home / "linked/my operations"),
                   MOLE_DELETE_LOG=str(home / "linked/my deletions"))
-    assert json.loads(subprocess.check_output([BIN, "history", "--json"], env=hidden)) == []
+    empty = json.loads(subprocess.check_output([BIN, "history", "--json"], env=hidden))
+    assert empty["sessions"] == [] and empty["deletions"] == []
 
     # Ignore non-regular inputs without following a link or blocking on a pipe.
     ops.rename(home / "target")

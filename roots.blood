@@ -106,6 +106,7 @@ priv fn project_container(parent: u64, name: str, device: u64, deadline: u64, ne
         if leaf == ".git" { return .Some(true) }
         if meta[0] == 1 {
             match leaf {
+                "lerna.json" | "pnpm-workspace.yaml" | "nx.json" | "rush.json" |
                 "package.json" | "Cargo.toml" | "go.mod" | "pyproject.toml" | "requirements.txt" |
                 "pom.xml" | "build.gradle" | "terragrunt.hcl" | "Gemfile" | "composer.json" |
                 "pubspec.yaml" | "Package.swift" | "Makefile" | "build.zig" | "build.zig.zon" => { return .Some(true) },

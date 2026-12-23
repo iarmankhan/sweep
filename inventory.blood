@@ -79,15 +79,20 @@ pub fn cache_path(home: str, path: str) -> bool {
 @derive(Copy)
 priv enum BuildTag { Unknown, SwiftPM, Cargo }
 
-priv fn build_tag(dir: u64) -> BuildTag needs { Directory } {
+priv fn cache_tag_text(dir: u64) -> str needs { Directory } {
     let fd = Directory.slim_open(dir, "CACHEDIR.TAG")
-    if fd < 0 { return .Unknown }
+    if fd < 0 { return "" }
     defer Directory.slim_close(fd)
     let buf = std.bytes.Bytes.zeroed(1024)
     let n = Directory.slim_read(fd, 0, mut buf.slice_mut(0, 1024))
-    if n <= 0 { return .Unknown }
-    let text = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch { std.Malformed { .. } => { return .Unknown }, }
-    if !text.starts_with("Signature: 8a477f597d28d172789f06886806bc55") { return .Unknown }
+    if n <= 0 { return "" }
+    let text = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch { std.Malformed { .. } => { return "" }, }
+    if !text.starts_with("Signature: 8a477f597d28d172789f06886806bc55") { return "" }
+    text
+}
+
+priv fn build_tag(dir: u64) -> BuildTag needs { Directory } {
+    let text = cache_tag_text(dir)
     if text.contains("Swift Package Manager") { return .SwiftPM }
     if text.contains("created by cargo") { return .Cargo }
     .Unknown
@@ -214,5 +219,42 @@ priv fn node_install_time(dir: u64) -> Option<u64> needs { Directory } {
         if name != marker { continue }
         if meta[0] != 1 || meta[11] == 0 || meta[11] == 18446744073709551615u64 { return .None }
         return .Some(meta[11])
+    }
+}
+
+// A generated-file signature can justify review when a colocated project
+// manifest is absent. Never use these hints to authorize a move.
+priv fn review_artifact(parent: u64, dir: u64, name: str) -> bool needs { Directory } {
+    match name {
+        "target" => Directory.file(dir, ".rustc_info.json") == 1,
+        ".next" => Directory.file(dir, "build-manifest.json") == 1 || Directory.file(dir, "BUILD_ID") == 1,
+        ".output" => Directory.file(dir, "nitro.json") == 1,
+        ".nuxt" => Directory.file(dir, "nuxt.json") == 1,
+        ".pytest_cache" | ".mypy_cache" | ".ruff_cache" => !cache_tag_text(dir).is_empty(),
+        "__pycache__" => python_bytecode(dir),
+        "vendor" => Directory.file(parent, "composer.json") == 1 && Directory.file(dir, "autoload.php") == 1,
+        ".gradle" => Directory.file(parent, "settings.gradle") == 1 || Directory.file(parent, "settings.gradle.kts") == 1,
+        "build" => Directory.file(dir, "CMakeCache.txt") == 1 || Directory.file(dir, "build.ninja") == 1 ||
+            Directory.file(parent, "pubspec.yaml") == 1,
+        ".dart_tool" => Directory.file(dir, "package_config.json") == 1,
+        ".zig-cache" | "zig-out" => Directory.file(parent, "build.zig.zon") == 1,
+        _ => false,
+    }
+}
+
+priv fn python_bytecode(dir: u64) -> bool needs { Directory } {
+    let stream = Directory.open(dir, ".")
+    if stream == 0 { return false }
+    defer Directory.close(stream)
+    let buf = std.bytes.Bytes.zeroed(1024)
+    let meta: Vec<u64> = [0,0]
+    loop {
+        let n = Directory.next(stream, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, 2))
+        if n <= 0 { return false }
+        if meta[0] != 1 { continue }
+        let name = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+            std.Malformed { .. } => { return false },
+        }
+        if name.ends_with(".pyc") && (name.contains(".cpython-") || name.contains(".pypy")) { return true }
     }
 }

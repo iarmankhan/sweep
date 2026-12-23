@@ -135,10 +135,8 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, Direc
     }
     if Directory.cwd_valid() == 0 { return refuse("Cannot access the current directory. Run cd ~ and retry") }
     if command == "history" && count == 0 && !opts.preview {
-        if !opts.receipts {
-            if log_history(opts.json, opts.limit)? is .Some(code) { return code }
-        }
-        return history(opts.json, opts.limit)?
+        if opts.receipts { return history(opts.json, opts.limit)? }
+        return log_history(opts.json, opts.limit)?
     }
     if command == "completion" && (count > 1 || opts.json) { return refuse("Usage: mo completion [bash|zsh|fish]") }
     if command == "completion" && count <= 1 && !opts.json {

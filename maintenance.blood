@@ -100,6 +100,8 @@ priv fn action_state(action: Action, rules: Vec<str>, protected_paths: Vec<str>,
             if excluded(join(base, "Library/Caches/${name}"), protected_paths) { return "protected" }
         }
     }
+    let isolated = Directory.login_home(base) != 1 || (std.sys.Env.var("MOLE_TEST_NO_AUTH") ?? "") == "1"
+    if isolated && action.command[0] != "/usr/bin/defaults" { return "skipped" }
     if action.key == "periodic_maintenance" && !periodic_due() { return "skipped" }
     if action.key == "network_optimization" {
         let vpn = folded(std.sys.Env.var("MOLE_ASSUME_VPN_ACTIVE") ?? "")
@@ -110,6 +112,7 @@ priv fn action_state(action: Action, rules: Vec<str>, protected_paths: Vec<str>,
         let file = if domain == "-g" { ".GlobalPreferences" } else { domain.clone() }
         if excluded(join(base, "Library/Preferences/${file}.plist"), protected_paths) { return "protected" }
         if !std.os.macos() { return "macOS only" }
+        if isolated { return "skipped" }
         let value = invoke(["/usr/bin/defaults", "read", domain.clone(), action.command[3].clone()]) ?? ""
         let active = value == "1" || folded(value) == "true" || folded(value) == "yes"
         if active == (action.command[1] == "write") { return "unchanged" }
@@ -314,6 +317,16 @@ priv fn repair_one(base: str, item: Repair, protections: Vec<str>) -> i32 needs 
     1
 }
 
+priv fn maintenance_log(base: str, items: u64, failures: u64, preview: bool) needs { Directory, std.sys.Env, std.sys.Stdio } {
+    if (std.sys.Env.var("MO_NO_OPLOG") ?? "") == "1" { return }
+    let dir = Directory.open(0, base)
+    if dir == 0 { return }
+    defer Directory.close(dir)
+    if Directory.optimize_log(dir, items, failures, if preview { 1 } else { 0 }) != 1 {
+        std.sys.Stdio.eprintln("sweep: unable to append private maintenance summary")
+    }
+}
+
 priv fn maintenance(command: str, opts: Options) -> u8 needs { std.sys.Env, std.sys.Stdio, Directory, Quarantine, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     if (opts.json && !opts.whitelist) || !opts.words.is_empty() { return usage_error("unexpected maintenance argument") }
     if command == "update" || command == "remove" { return manage_package(command, opts.preview)? }
@@ -328,11 +341,12 @@ priv fn maintenance(command: str, opts: Options) -> u8 needs { std.sys.Env, std.
     let .Some(protections) = configured_paths(base, true) else { return refuse("cannot verify path protections") }
     let plan = maintenance_plan((std.sys.Env.var("MOLE_ENABLE_DISK_VERIFY") ?? "0") == "1")
     std.sys.Stdio.write_out("Maintenance plan for macOS\n")?
-    if opts.preview { std.sys.Stdio.write_out("DRY RUN MODE, No files will be modified\n")? }
+    if opts.preview { std.sys.Stdio.write_out("DRY RUN MODE, No maintenance actions will run\n")? }
     if !rules.is_empty() && rules.len() <= 3 {
         std.sys.Stdio.write_out("Active Whitelist: ${terminal_path(std.text.join(rules, ", "))}\n")?
     }
     optimize_diagnostics(base)?
+    maintenance_audits(base, rules, protections)?
     let databases = database_plan(base, rules, protections)?
     let repairs = inspect_repairs(base, rules, protections)
     for repair in repairs.items {
@@ -348,14 +362,22 @@ priv fn maintenance(command: str, opts: Options) -> u8 needs { std.sys.Env, std.
         if !disabled(rules, "launch_agents_cleanup") { inspect_agents(base, protections)? }
         if !disabled(rules, "disk_permissions_repair") { permission_audit(base)? }
     }
+    let unchanged = 0u64
     let ready: Vec<u64> = []
     for i in 0..plan.len() {
         let action = plan[i]
         let marker = action_state(action, rules, protections, base)
         if marker == "ready" { ready.push(i) }
+        if marker == "unchanged" { unchanged += 1 }
         std.sys.Stdio.write_out("  [${marker}] ${action.title}\n")?
     }
-    if opts.preview { std.sys.Stdio.write_out("Preview only. No changes made.\n")?; return 0 }
+    if opts.preview {
+        let changes = ready.len()+repairs.items.len()+databases.len()
+        let skipped = plan.len()-ready.len()-unchanged
+        std.sys.Stdio.write_out("Would apply ${changes} optimizations after review, ${unchanged} unchanged, ${skipped} skipped\n")?
+        maintenance_log(base, changes, 0, true)
+        return 0
+    }
     if !std.os.macos() { return refuse("these maintenance tools require macOS") }
     if Directory.terminal() == 0 { return refuse("interactive confirmation required. Use --dry-run to preview") }
     let completed = 0u64
@@ -376,13 +398,13 @@ priv fn maintenance(command: str, opts: Options) -> u8 needs { std.sys.Env, std.
     for i in ready {
         let action = plan[i]
         if answer("${action.title}? Type yes to run, Enter to skip > ")? != "yes" { continue }
-        let .Some(current) = optimization_rules(base) else { return refuse("cannot verify optimization rules") }
-        let .Some(paths) = configured_paths(base, true) else { return refuse("cannot verify path protections") }
+        let .Some(current) = optimization_rules(base) else { std.sys.Stdio.eprintln("sweep: cannot verify optimization rules"); failed += 1; break }
+        let .Some(paths) = configured_paths(base, true) else { std.sys.Stdio.eprintln("sweep: cannot verify path protections"); failed += 1; break }
         if action_state(action, current, paths, base) != "ready" { continue }
         if action.key == "spotlight_index_optimize" {
             if Directory.spotlight_probe(1) != 1 || Directory.spotlight_probe(2) != 1 { continue }
-            let .Some(latest) = optimization_rules(base) else { return refuse("cannot verify optimization rules") }
-            let .Some(protected) = configured_paths(base, true) else { return refuse("cannot verify path protections") }
+            let .Some(latest) = optimization_rules(base) else { std.sys.Stdio.eprintln("sweep: cannot verify optimization rules"); failed += 1; break }
+            let .Some(protected) = configured_paths(base, true) else { std.sys.Stdio.eprintln("sweep: cannot verify path protections"); failed += 1; break }
             if disabled(latest, action.key) || !protected.is_empty() { continue }
         }
         if opts.debug { std.sys.Stdio.eprintln("sweep: running ${action.command[0]}") }
@@ -391,6 +413,7 @@ priv fn maintenance(command: str, opts: Options) -> u8 needs { std.sys.Env, std.
             std.sys.Stdio.eprintln("sweep: ${action.title} failed")
         } else { completed += 1 }
     }
+    maintenance_log(base, completed, failed, false)
     std.sys.Stdio.write_out("Completed ${completed}, skipped or unchanged ${plan.len()+repairs.items.len()+databases.len()-completed-failed}, failed ${failed}\n")?
     if failed == 0 { 0 } else { 1 }
 }

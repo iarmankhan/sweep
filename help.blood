@@ -10,7 +10,7 @@ priv fn help(command: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError
         "status" => "status [PATH] [--json | --watch [--interval 1s]]  Show system metrics.",
         "history" => "history [--limit N] [--json]  Read Mole history or use --receipts for Sweep moves. Limit is 1 to 200.",
         "uninstall" => "uninstall [--list | --dry-run] [NAME ...] [--keep-data] [--permanent]  Permanent deletion requires extra confirmation and only removes a bundle in ~/Applications. It cannot be combined with --with-data. Use --with-data to preselect eligible personal files. Review each selection before moving to Trash. If the app is already gone, use mo clean to review leftovers.",
-        "slim" => "slim [-n] [ROOT]  Estimate Intel slices. On Apple silicon, confirm a verified app swap with the original kept in Trash.",
+        "slim" => "slim [-n] [ROOT]  Estimate Intel slices. On Apple silicon, confirm a verified app swap with the original kept in Trash.\nUsage: mo slim [-n] [ROOT]",
         "optimize" => "optimize [--dry-run]  Review macOS maintenance or use --whitelist to protect actions. Alias: optimise.",
         "completion" => "completion [bash|zsh|fish]  Print a script.\nUsage: mole completion [bash|zsh|fish]\n  Auto-install after confirmation when the shell is omitted. Use -n to preview.",
         "touchid" => "touchid [status | enable | disable] [-n]  Review Touch ID for sudo. Changing the standard local rule requires administrator confirmation.",
