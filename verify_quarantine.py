@@ -772,7 +772,15 @@ def verify_permanent_purge(home, binary, reversible=False):
         rules = home / ".config/mole/whitelist"
         rules.parent.mkdir(parents=True, exist_ok=True)
         rules.write_text("~/dev/client/target/build/artifact\n")
+        preview = json.loads(run("-n", "--json"))
+        assert preview["items"] == [] and preview["bytes"] == 0
         assert b"1 protected" in run("--yes")
+        rules.write_text("~/dev/client/target\n")
+        target.chmod(0)
+        try:
+            assert json.loads(run("-n", "--json"))["items"] == []
+        finally:
+            target.chmod(0o700)
         rules.unlink()
         os.utime(data, None)
         assert b"1 recent" in run("--yes")

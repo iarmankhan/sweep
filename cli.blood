@@ -14,8 +14,12 @@ priv fn inventory_directory(parent: u64, path: str, task: Task) -> Option<u64> n
     if dir == 0 { .None } else { .Some(dir) }
 }
 
-priv fn collect(root: str, mode: str, task: Task) -> Report needs { std.sys.Stdio, Directory } {
-    let report = Report { mode: mode.clone(), show_ages: mode == "purge" && Directory.terminal() == 1 && Directory.menu_screen() != 0 }
+priv fn collect(root: str, mode: str, task: Task, exclusions: Vec<str> = []) -> Report needs { std.sys.Stdio, Directory } {
+    let report = Report { mode: mode.clone(), purge_exclusions: exclusions.clone(), show_ages: mode == "purge" && Directory.terminal() == 1 && Directory.menu_screen() != 0 }
+    if task is .Discover && (inside_model_cache(root) || (!exclusions.is_empty() && excluded(root, exclusions, false))) {
+        report.skipped_paths = 1
+        return report
+    }
     let .Some(dir) = inventory_directory(0, root, task) else {
         problem(root, mut report)
         return report
@@ -217,7 +221,11 @@ priv fn inventory(command: str, opts: Options) -> u8 needs { std.sys.Env, std.sy
     }
     let report = if command == "clean" && defaults {
         clean_inventory(roots[0], protected_paths, debug, opts.preview || json)
-    } else { combined(roots, command, defaults, debug, include_empty, installer_depth, deadline) }
+    } else {
+        let skip = command == "purge" && defaults && Directory.mole_alias() == 1
+        combined(roots, command, defaults, debug, include_empty, installer_depth, deadline,
+                 if skip { protected_paths.clone() } else { [] })
+    }
     if command == "uninstall" {
         let prefixes = Map.new<str, str>()
         let apps = app_inventory(report, opts, mut prefixes)

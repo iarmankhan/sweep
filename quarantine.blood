@@ -122,7 +122,7 @@ priv fn runtime_clear(a: Artifact, path: str) -> bool needs { Quarantine } {
 priv fn place(home: u64, command: str, permanent: bool, base: str, path: str, apply: bool, unattended: bool, selected: Vec<u64>) -> u8 needs { Directory, Quarantine, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     let .Some(rules) = configured_paths(base, true) else { return refuse("cannot verify protection rules") }
     let .Some(keep) = tool_protections(rules) else { return refuse("invalid developer tool home") }
-    if agent_store(path) || excluded(path, keep) { return refuse("protected by agent storage, whitelist or developer tool home") }
+    if inside_model_cache(path) || agent_store(path) || excluded(path, keep) { return refuse("protected by agent storage, whitelist or developer tool home") }
     let .Some(a) = artifact(base, path) else { return refuse("expected an absolute path to a supported artifact") }
     if base == path || base.starts_with("${path}/") { return refuse("artifact contains the home directory") }
     let parent = Directory.open(0, a.parent)

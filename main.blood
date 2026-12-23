@@ -136,6 +136,8 @@ priv struct Item { path: str, bytes: u64, is_dir: bool = false, partial: bool = 
 
 priv struct Report {
     // Internal identities are never serialized to an inventory.
+    purge_exclusions: Vec<str> = [],
+    skipped_paths: u64 = 0,
     show_ages: bool = false,
     purge_ages: Map<str, str> = Map.new<str, str>(),
     recent_files: u64 = 0,
@@ -278,8 +280,21 @@ priv fn git_entry(name: str) -> bool {
     name.len() == 4 && suffix_matches(name, ".git")
 }
 
+priv fn model_cache(name: str) -> bool {
+    let model = "com.apple.e5rt.e5bundlecache"
+    name.len() == model.len() && suffix_matches(name, model)
+}
+
+priv fn inside_model_cache(path: str) -> bool {
+    for name in path.split("/") { if model_cache(name) { return true } }
+    false
+}
+
 priv fn protected(name: str, top: bool) -> bool {
     if git_entry(name) || suffix_matches(name, "-keypair.json") { return true }
+    // A running app can keep using compiled models even with no open files.
+    // Reject the whole candidate before reporting its size or approving a move.
+    if model_cache(name) { return true }
     if name.starts_with(".") {
         match folded(name) {
             ".claude" | ".codex" | ".gemini" | ".grok" => { return true },
@@ -319,6 +334,12 @@ priv fn join(path: str, name: str) -> str {
 priv fn walk(dir: u64, path: str, task: Task, depth: u64, mut report: Report) -> Option<u64> needs { Directory, std.sys.Stdio } {
     let buf = std.bytes.Bytes.zeroed(1024)
     let meta: Vec<u64> = [0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+    // Mole #1427. Skip protected outputs before inspecting their contents.
+    // This also covers nested SwiftPM and Lake review candidates.
+    if task is .Candidate && !report.purge_exclusions.is_empty() && excluded(path, report.purge_exclusions) {
+        report.skipped_paths += 1
+        return .None
+    }
     if task is .Discover && agent_store(path) { return .Some(0) }
     let installed = if task is .Nested(stamp) { stamp }
         else if task is .Candidate && (path == "node_modules" || path.ends_with("/node_modules")) {
@@ -386,6 +407,13 @@ priv fn walk(dir: u64, path: str, task: Task, depth: u64, mut report: Report) ->
                 if depth + 1 >= limit || (device != 0 && meta[8] != device) { continue }
             }
             let child_path = join(path, name)
+            if task is .Discover {
+                if model_cache(name) { continue }
+                if !report.purge_exclusions.is_empty() && excluded(child_path, report.purge_exclusions, false) {
+                    report.skipped_paths += 1
+                    continue
+                }
+            }
             if task is .Discover && name == "DerivedData" &&
                 (child_path == "Library/Developer/Xcode/DerivedData" ||
                  child_path.ends_with("/Library/Developer/Xcode/DerivedData")) { continue }

@@ -299,6 +299,13 @@ def purge_build_outputs(home):
     # Recover generated directories whose project manifest is elsewhere.
     # These signatures are sufficient for review but never authorize a move.
     hints = home / "dev/generated"
+    model = hints / "com.apple.e5rt.E5bundlecache/project"
+    put(model / "Cargo.toml")
+    put(model / "target/data", b"keep")
+    assert report(model, "purge") == {}
+    refused = subprocess.run([BIN, "quarantine", model / "target", "--apply"], env=env, capture_output=True)
+    assert refused.returncode and b"protected" in refused.stderr and (model / "target/data").exists()
+
     for artifact, marker in [
         ("rust/target", ".rustc_info.json"), ("swift/.build", "build.db"),
         ("cmake/build", "CMakeCache.txt"), ("web/.next", "build-manifest.json"),

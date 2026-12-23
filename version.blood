@@ -9,10 +9,21 @@ priv fn brew_label(keg: str) -> str {
     "Homebrew (HEAD ${keg[5..]})"
 }
 
+// A drop-in executable can occupy Mole's libexec layout. This is a
+// display hint only. Package changes still require a Sweep keg receipt.
+priv fn mole_install_label() -> str needs { std.sys.Process } {
+    let binary = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => { return "Manual" }, }
+    let parts = binary.split("/Cellar/mole/")
+    if parts.len() != 2 || !physical(parts[0]) { return "Manual" }
+    let keg = parts[1].split("/")
+    if keg.len() != 3 || keg[0].is_empty() || keg[1] != "libexec" || keg[2] != "mole" { return "Manual" }
+    brew_label(keg[0])
+}
+
 priv fn version_info(version: str) needs { Directory, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     let install = match brew_install() {
         .Some(info) => brew_label(info.keg),
-        .None => "Manual",
+        .None => if Directory.mole_alias() == 1 { mole_install_label() } else { "Manual" },
     }
     let text = std.bytes.Bytes.zeroed(384)
     let _ = Directory.platform(mut text.slice_mut(0, 384))

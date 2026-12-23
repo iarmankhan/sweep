@@ -234,6 +234,8 @@ def check_clean(home):
         support / "pyinstaller/config.json", home / ".nuget/packages/installed", home / ".local/share/NuGet/plugin-cache/token",
         caches / "SiriEntityCache/entities.db", caches / "com.apple.mediaanalysisd/ocr.index",
         sandbox / "com.apple.e5rt.e5bundlecache/model", group / "session.db-wal",
+        caches / "com.example.ocr/com.apple.e5rt.e5bundlecache/model.e5", caches / "com.example.ocr/other",
+        home / ".cache/ruff/nested/com.apple.E5RT.e5bundlecache/model.e5",
         group / "Cookies/index", sandbox / "data.sqlite/store",
         group / "keep", home / "Library/Containers/com.apple.Safari/Data/Library/Caches/private",
         home / "Library/Group Containers/group.com.apple.Maps/Caches/state",
@@ -301,6 +303,8 @@ def check_clean(home):
     for label in ("com.apple.ignore", "com.example.fixture"):
         put(agents / f"{label}.plist", (f'<plist version="1.0"><dict><key>Label</key><string>{label}</string>'
                                        f'<key>Program</key><string>{program}</string></dict></plist>').encode())
+    (home / ".cache").chmod(0o700)
+    (home / ".cache/ruff").chmod(0o700)
     before = snapshot(home)
     preview = subprocess.check_output([BIN, "clean", "-n"], env=env)
     assert preview.count(b"Stale login item") == 1 and b"com.example.fixture.plist" in preview
@@ -340,6 +344,10 @@ def check_clean(home):
                    support / "Google/Chrome/Profile 1/GPUCache", caches / "Microsoft Edge/Default/Cache"]:
         refused = subprocess.run([BIN, "quarantine", target, "--apply"], env=env, capture_output=True)
         assert refused.returncode != 0 and snapshot(home) == before, refused
+    # An otherwise eligible tool cache must also be refused by direct quarantine.
+    result = subprocess.run([BIN, "quarantine", home / ".cache/ruff", "--apply"], env=env, capture_output=True)
+    assert result.returncode and b"protected, unreadable or unverified artifact" in result.stderr, result
+    assert snapshot(home) == before
     # A direct quarantine must honor relocated tool homes as well as clean.
     pip = home / ".cache/pip"
     refused = subprocess.run([BIN, "quarantine", pip, "--apply"], env=dict(env, DENO_DIR=str(pip / "private")),

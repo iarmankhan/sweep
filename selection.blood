@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 namespace sweep
 
-priv fn excluded(path: str, protected_paths: Vec<str>) -> bool {
+priv fn excluded(path: str, protected_paths: Vec<str>, include_children: bool = true) -> bool {
     let candidate = folded(join(path, ""))
     for entry in protected_paths {
         // A terminal glob matches a prefix. For dir/* this also shields
         // dir itself, since moving it would take every protected child.
         let other = if entry.ends_with("*") { folded(entry[..entry.len()-1]) }
             else { folded(join(entry, "")) }
-        if other.starts_with(candidate) || candidate.starts_with(other) { return true }
+        if (include_children && other.starts_with(candidate)) || candidate.starts_with(other) { return true }
     }
     false
 }
@@ -18,7 +18,9 @@ priv fn select_cleanup(report: Report, base: str, opts: Options, interactive: bo
     let permanent = opts.permanent
     if report.errors > 0 { return refuse("incomplete scan. No items moved") }
     if report.items.is_empty() {
-        if yes { std.sys.Stdio.write_out("No artifacts found to purge\n")? }
+        if yes && report.skipped_paths > 0 {
+            std.sys.Stdio.write_out("No items selected\nSkipped: ${report.skipped_paths} protected paths\n")?
+        } else if yes { std.sys.Stdio.write_out("No artifacts found to purge\n")? }
         return 0
     }
     if yes && permanent {
@@ -124,9 +126,10 @@ priv fn select_cleanup(report: Report, base: str, opts: Options, interactive: bo
     if yes {
         let selected = if interactive { choices.len() } else { report.items.len() }
         let failed = selected - completed - recent - protected_count
+        protected_count += report.skipped_paths
         let heading = if code != 0 { "Purge incomplete" } else if completed == 0 { "No items selected" } else { "Purge complete" }
         let action = if permanent { "Permanently removed" } else { "Quarantined" }
-        std.sys.Stdio.write_out("\n${heading}\n${action}: ${completed} (${display_size(bytes)} logical)\nSkipped: ${recent} recent, ${protected_count} protected or review-only, ${failed} failed\n")?
+        std.sys.Stdio.write_out("\n${heading}\n${action}: ${completed} (${display_size(bytes)} logical)\nSkipped: ${recent} recent, ${protected_count} protected or review-only paths, ${failed} failed\n")?
         if completed > 0 && !permanent { std.sys.Stdio.write_out("Quarantined files still use disk space. Keep the restore receipts.\n")? }
     }
     code

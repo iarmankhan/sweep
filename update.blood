@@ -79,7 +79,7 @@ priv struct MainCommit { sha: str, type: str }
 @derive(std.Json)
 priv struct GitReference { object: MainCommit }
 
-priv fn commit_ref(endpoint: str) -> Option<str> needs { Directory, std.sys.Process } {
+priv fn commit_ref(endpoint: str) -> Option<str> needs { Directory, std.sys.Process, std.sys.Stdio } {
     let .Some(data) = release_metadata("git/ref/${endpoint}") else { return .None }
     let reference = try { std.json.decode<GitReference>(data)? } catch { std.json.Bad { .. } => { return .None }, }
     if reference.object.type != "commit" || !nightly_version("nightly-${reference.object.sha}") { return .None }
@@ -100,29 +100,46 @@ priv fn release_target() -> str needs { Directory } {
     match arch { "x86_64" => "linux-x86_64", "aarch64" => "linux-arm64", _ => "" }
 }
 
-priv fn release_metadata(endpoint: str) -> Option<str> needs { Directory, std.sys.Process } {
+// curl -f groups temporary outages and missing releases under exit 22.
+// Keep its HTTP code on stderr so only the JSON body reaches the decoder.
+priv fn retry_metadata(code: u8, status: str) -> bool {
+    match code {
+        6 | 7 | 18 | 28 | 35 | 52 | 55 | 56 => true,
+        22 => match status { "408" | "500" | "502" | "503" | "504" => true, _ => false, },
+        _ => false,
+    }
+}
+
+test "retry transient update outages but stop on missing releases, rate limits and certificate errors" {
+    assert retry_metadata(28, "000") && retry_metadata(22, "503")
+    assert !retry_metadata(22, "404") && !retry_metadata(22, "429")
+    assert !retry_metadata(60, "000") && !retry_metadata(22, "503 unexpected")
+}
+
+priv fn release_metadata(endpoint: str) -> Option<str> needs { Directory, std.sys.Process, std.sys.Stdio } {
     let args: Vec<str> = ["/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "LC_ALL=C",
-        "/usr/bin/curl", "-q", "--proto", "=https", "-fsS", "--connect-timeout", "5", "--max-time", "10",
+        "/usr/bin/curl", "-q", "--proto", "=https", "-fs", "--write-out", "%{stderr}%{http_code}",
+        "--connect-timeout", "5", "--max-time", "10",
         "--max-filesize", "4194304", "https://api.github.com/repos/iarmankhan/sweep/${endpoint}"]
     // Never concatenate bytes from a partial response with the next one.
     let text = for attempt in 0..3 {
-        if attempt > 0 && Directory.pause_ms(1000) != 0 { return .None }
+        if attempt > 0 {
+            std.sys.Stdio.eprintln("Update check temporarily unavailable. Retrying in 1s (attempt ${attempt+1}/3)...")
+            if Directory.pause_ms(1000) != 0 { return .None }
+        }
         let cmd = std.sys.command(args[0])
         for i in 1..args.len() { std.sys.arg(mut cmd, args[i]) }
         let result = try { std.sys.Process.run_status(cmd)? } catch {
             std.sys.IoError { .. } => { return .None },
         }
         let .Code { code } = result.status else { return .None }
-        match code {
-            0 => { break result.stdout.trim() },
-            6 | 7 | 18 | 28 | 35 | 52 | 55 | 56 => {},
-            _ => { return .None },
-        }
+        if code == 0 { break result.stdout.trim() }
+        if !retry_metadata(code, result.stderr) { return .None }
     } else { return .None }
     .Some(move text)
 }
 
-priv fn available_upgrade(nightly: bool) -> Option<Upgrade> needs { Directory, std.sys.Process } {
+priv fn available_upgrade(nightly: bool) -> Option<Upgrade> needs { Directory, std.sys.Process, std.sys.Stdio } {
     let target = release_target()
     if target.is_empty() { return .None }
     if nightly {
@@ -175,8 +192,9 @@ priv fn standalone_update(path: str, root: u64, compat: u64, id: Vec<u64>, alias
     if (std.os.current_euid() ?? 0u32) == 0 { return refuse("update requires a non-root account") }
     std.sys.Stdio.write_out("Checking for updates...\n")?
     let .Some(release) = available_upgrade(nightly) else {
-        if nightly { return refuse("no verified nightly for the current main commit and platform. No update installed") }
-        return refuse("cannot verify GitHub release information for this platform")
+        let reason = if nightly { "No verified nightly for the current main commit and platform" }
+            else { "Could not verify the release for this platform" }
+        return refuse("Unable to check for updates. ${reason}. Check https://github.com/iarmankhan/sweep/releases and retry. No update installed")
     }
     let latest = release_rank(release.version)
     let current = release_rank(SWEEP_VERSION)

@@ -20,6 +20,10 @@ The [command map](#command-map) covers accepted arguments and defaults. The [tes
 
 ## Latest development changes
 
+- During default project discovery, `mo purge` and `mole purge` skip whitelisted outputs before counting bytes. Direct `sweep purge` still shows them for review. All three commands refuse moves inside compiled model caches and protect candidates containing them.
+- Version output recognizes the Mole Homebrew libexec layout for both stable and HEAD installations. Package changes still require a verified Sweep installation.
+- Update checks retry temporary HTTP failures up to three attempts per endpoint. Missing releases, rate limits and certificate errors end the check immediately.
+
 - Uninstall previews identify embedded login helpers and matching user LaunchAgent filenames. An embedded helper does not establish registration or running state. Sweep leaves these matches in place.
 - Selected PyInstaller binary caches can move to quarantine on macOS. Quit PyInstaller, Python and PyPy before moving or restoring them. The process check uses executable names and can block unrelated Python jobs. Hook and configuration directories stay in place.
 - The status dashboard ignores pasted shortcuts and modified keys. Use `q` or Escape to exit.
