@@ -146,27 +146,29 @@ Use `sweep history --receipts` and then `sweep restore RECEIPT --apply` to resto
 
 ## Evidence
 
+RC 17 passed 130 selected unchanged Mole CLI tests, 13 Blood tests, nine integration suites and the native Go analyzer comparison on Apple silicon running macOS 27.2.1. The application activity check prevented interactive SQLite compaction. A separate disposable fixture shrank from 139,264 to 8,192 bytes, retained the expected row and passed the integrity check. [All 308 timings from that Mac](../README.md#project-discovery-and-analysis-on-apple-silicon) are available as CSV.
+
 [RC 12 verification](https://github.com/iarmankhan/sweep/actions/runs/51381595339) passed 113 selected upstream CLI tests on hosted Apple silicon and 114 on each Linux runner. Local Linux passed 117 with an isolated /tmp. The integrated macOS database write was skipped by the application activity check. [Release assets](https://github.com/iarmankhan/sweep/releases/tag/v0.3.0-rc.12) include 627 timing samples. The native Go analyzer was faster on the 6,000-file case. No full-machine cleanup speedup is implied.
 
-[The upstream test runner](../scripts/verify-mole.sh) extracts unchanged CLI tests from the pinned Git commit, replaces the launcher with Sweep and gives its analyzer and status entry points the command names they need. [RC 7](https://github.com/iarmankhan/sweep/commit/87d63776d882d5124c0f296d2a29538a874a3f1f) passed the following selected cases in [hosted verification](https://github.com/iarmankhan/sweep/actions/runs/51372144347). Both Linux architectures passed the same set.
+[The upstream test runner](../scripts/verify-mole.sh) extracts unchanged CLI tests from Mole e1180cc and replaces the launcher with Sweep. The table shows Linux results for [RC 17](https://github.com/iarmankhan/sweep/commit/cf52b121c184ad76f0837eef5690819ab203d4c4). Both hosted Linux architectures ran the same cases. Local Linux ran three more with bubblewrap isolating /tmp.
 
-| Pinned Mole suite | Cases declared | Passed on Apple silicon | Passed on Linux x86-64 |
+| Pinned Mole suite | Cases declared | Hosted Linux | Local Linux x86-64 |
 | --- | ---: | ---: | ---: |
-| CLI | 80 | 34 | 33 |
-| History | 47 | 29 | 29 |
-| Cleanup core | 91 | 6 | 6 |
-| Purge | 153 | 3 | 5 |
+| CLI | 80 | 33 | 36 |
+| History | 47 | 33 | 33 |
+| Cleanup core | 91 | 12 | 12 |
+| Purge | 153 | 5 | 5 |
 | Completion | 33 | 23 | 23 |
 | Installer | 31 | 5 | 5 |
 | Slim | 41 | 1 | 1 |
 | Purge guards | 62 | 1 | 1 |
-| Purge paths | 23 | 1 | 1 |
+| Purge paths | 23 | 4 | 4 |
+| Purge editor | 9 | 9 | 9 |
+| Whitelist | 73 | 2 | 2 |
 | Optimize summary | 5 | 1 | 1 |
-| Total across these ten suites | 566 | 104 | 105 |
+| Total across these twelve suites | 648 | 129 | 132 |
 
-These counts describe the selected executable tests. They cannot establish a percentage of feature parity. Selection depends on macOS, Zsh and timeout availability. On Linux, three additional analyzer cases run when bubblewrap can isolate /tmp. All 108 cases passed on the local Linux host. Many other tests exercise Mole’s internal Bash functions. The separate reference workflow tests Mole itself.
-
-The same revision passed 106 selected upstream cases on a separate Apple silicon Mac with timeout installed. The hosted Mac run also passed ten Blood tests, nine Python integration suites, an isolated Touch ID fixture, the native analyzer comparison and 132 benchmark samples. The Xcode retention fixture runs on Linux because an active Xcode or Simulator process suppresses discovery on macOS. The SQLite compaction fixture skipped its write step on hosted macOS because application inactivity could not be established. Physical-drive recovery, replacement of a real signed app and changes to a live PAM file remain unverified.
+These counts describe selected executable tests. The pinned checkout contains 3,592 Bats cases in 90 files. Many source Bash functions directly or exercise the upstream installer. Others need privileged or machine-specific fixtures. Passing the selected cases cannot establish a percentage of feature parity. No live system cleanup, PAM modification or physical external drive recovery was performed.
 
 The macOS job builds Mole’s Go analyzer from the same commit. Both executables receive a directory with a nested large file, symbolic links and APFS clones, a missing path and a valid target after the error. The comparison covers paths, entry types, counts, sizes, scan state, large files and exit code. It excludes timing and enumeration order. Explicit JSON scans report links without following them. Sweep emits extra fields and returns a nonzero exit code for incomplete scans.
 
