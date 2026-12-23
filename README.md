@@ -31,26 +31,26 @@ This comparison includes process startup and path discovery on generated project
 
 ## Looking up recent deletions on Linux
 
-This test runs both CLIs with `history --json --limit 20` against generated deletion logs and empty session logs. It checks the newest 20 paths independently and compares the entire parsed JSON response in every round. These are Linux x86-64 medians over 11 measured rounds after warmup, alternating command order.
+This test runs both CLIs with `history --json --limit 20` against generated deletion logs and empty session logs. It checks the newest 20 paths independently and compares the entire parsed JSON response in every round. These are RC 20 Linux x86-64 medians over 11 measured rounds after warmup, alternating command order.
 
 | Log rows | Sweep | Mole |
 | ---: | ---: | ---: |
-| 100 | 0.757 ms | 27.388 ms |
-| 75,000 | 0.819 ms | 27.464 ms |
-| 310,000 | 0.764 ms | 27.043 ms |
+| 100 | 0.845 ms | 26.692 ms |
+| 75,000 | 0.909 ms | 27.886 ms |
+| 310,000 | 0.815 ms | 27.568 ms |
 
-[Raw history samples](benchmarks/history-linux-x86_64.csv) · [Benchmark script](benchmark.py)
+[Raw history samples](benchmarks/rc20-history-linux-x86_64.csv) · [Benchmark script](benchmark.py)
 
 ## Reading a session across rotated logs
 
-One cleanup starts in `operations.log.old` and ends in `operations.log`. Both commands must return the same JSON session, start and end times, and action counts. In the larger fixture the rotated file alone exceeds 16 MiB. These are RC 16 medians on Linux x86-64 over 11 rounds after warmup, alternating command order.
+One cleanup starts in `operations.log.old` and ends in `operations.log`. Both commands must return the same JSON session, start and end times, and action counts. In the larger fixture the rotated file alone exceeds 16 MiB. These are RC 20 medians on Linux x86-64 over 11 rounds after warmup, alternating command order.
 
 | Actions | Sweep | Mole |
 | ---: | ---: | ---: |
-| 100 | 0.833 ms | 23.509 ms |
-| 75,000 | 34.100 ms | 131.686 ms |
+| 100 | 0.875 ms | 24.324 ms |
+| 75,000 | 34.349 ms | 136.997 ms |
 
-[Raw operation samples](benchmarks/rc16-operations-linux-x86_64.csv) · [Benchmark script](benchmark.py)
+[Raw operations samples](benchmarks/rc20-operations-linux-x86_64.csv) · [Benchmark script](benchmark.py)
 
 ## Trying the Mole command interface
 
@@ -93,9 +93,9 @@ To build from source, install [Blood](https://blood-lang.org/) 0.0.19 and a C co
 
 **RC 19 changes interactive cleanup.** Only `mo clean` and `mole clean` offer to permanently delete eligible home Trash entries. Type `review` to inspect the paths and `empty N` with the displayed count to delete them. Press Enter to skip. Preview, piped runs and `sweep clean` leave Trash alone.
 
-The development build adds five package cache targets, vendor uninstaller guidance for 17 policies and a separately confirmed DNS refresh. It also includes CPU alerts, protected paths in optimization settings and history across large rotated logs. The local Linux x86-64 RC 18 build passed 132 selected upstream cases, 13 Blood tests and 10 Python suites. For Homebrew HEAD installs, `mo update` now checks new commits with `brew upgrade --fetch-HEAD` after confirmation.
+The development build adds five package cache targets, vendor uninstaller guidance for 17 policies and a separately confirmed DNS refresh. It also includes CPU alerts, protected paths in optimization settings and history across large rotated logs. The local Linux x86-64 [RC 20 build](https://github.com/iarmankhan/sweep/commit/1e071b50d995eb6b8d6168e91d97413b0e59d4ab) passed 132 selected upstream cases, 16 Blood tests and 10 Python suites. For Homebrew HEAD installs, `mo update` now checks new commits with `brew upgrade --fetch-HEAD` after confirmation.
 
-[Changes since RC 7](docs/compatibility.md#changes-after-rc-15) include installer selection, analyzer Trash moves, multi-volume status, additional cleanup and uninstall previews, and dashboard diagnostics. The [Linux development samples](benchmarks/rc11-linux-x86_64.csv) measure project discovery and analysis. The Apple silicon numbers above are from RC 18.
+[Changes since RC 7](docs/compatibility.md#changes-after-rc-15) include installer selection, analyzer Trash moves, multi-volume status, additional cleanup and uninstall previews, and dashboard diagnostics. The [Linux development samples](benchmarks/rc20-samples-linux-x86_64.csv) measure project discovery and analysis. The Apple silicon numbers above are from RC 18.
 
 Since RC 12, `mo clean -n` and `mole clean -n` save an absolute-path preview report under `~/.config/mole` and a summary in Mole’s operations log. Use `sweep clean -n` for terminal output alone or see [how to disable the reports](docs/compatibility.md#changes-after-rc-10).
 
