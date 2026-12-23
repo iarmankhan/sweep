@@ -167,6 +167,7 @@ priv fn analysis_walk(dir: u64, path: str, device: u64, depth: u64, track_large:
         let name = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
             std.Malformed { .. } => { report.errors += 1; continue },
         }
+        if preview_trash && depth == 0 && !trash_reviewable(path, name, meta[0] == 2) { continue }
         // Keep logical Sweep sizes separate from Mole’s allocated, deduplicated bytes.
         let aged = downloads && !name.starts_with(".") && meta[8] == device &&
             (meta[11] < cutoff/1000000000 || (meta[11] == cutoff/1000000000 && meta[12] < cutoff%1000000000))

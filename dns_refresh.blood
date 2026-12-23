@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+// Adapted from Mole e1180cc lib/optimize/tasks.sh:flush_dns_cache.
+// The service label comes exclusively from Apple's fixed launchd plist.
+// Keep a single terminal newline from plutil distinct from embedded data.
+priv const DNS_PLIST: str = "/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist"
+
+priv fn dns_service_label(raw: str) -> str {
+    match raw {
+        "com.apple.mDNSResponder" | "com.apple.mDNSResponder\n" => "com.apple.mDNSResponder",
+        "com.apple.mDNSResponder.reloaded" | "com.apple.mDNSResponder.reloaded\n" => "com.apple.mDNSResponder.reloaded",
+        _ => "",
+    }
+}
+
+priv fn dns_service() -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/plutil")
+    for arg in ["-extract", "Label", "raw", "-o", "-", DNS_PLIST] { std.sys.arg(mut cmd, arg) }
+    let result = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => { return "" },
+    }
+    if result.status != (std.sys.Exit.Code { code: 0 }) { return "" }
+    dns_service_label(result.stdout)
+}
+
+// Handoff and Private Relay also create utun interfaces. Match Mole's
+// managed VPN and default route checks without printing service names.
+// Unexpected formats and connecting/disconnecting services fail closed.
+priv fn dns_services_idle(text: str) -> bool {
+    let recognized = false
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() { continue }
+        if !recognized && line == "Available network connection services in the current set (*=enabled):" {
+            recognized = true
+            continue
+        }
+        let status = if line.starts_with("*") { line[1..].trim() } else { line }
+        if !status.starts_with("(Disconnected) ") && !status.starts_with("(Disconnected)\t") { return false }
+        recognized = true
+    }
+    recognized
+}
+
+priv fn dns_direct_route(text: str) -> bool {
+    let found = false
+    for raw in text.lines() {
+        let line = raw.trim()
+        if !line.starts_with("interface:") { continue }
+        let device = line[10..].trim()
+        if found || !device.starts_with("en") || decimal_field(device[2..]).is_none() { return false }
+        found = true
+    }
+    found
+}
+
+priv fn dns_probe(mode: i32) -> str needs { Directory } {
+    let buf = std.bytes.Bytes.zeroed(16384)
+    let n = Directory.dns_probe(mode, mut buf.slice_mut(0, 16384))
+    if n <= 0 { return "" }
+    try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch { std.Malformed { .. } => { return "" }, }
+}
+
+priv struct DnsTarget { state: str, label: str = "" }
+
+priv fn dns_target(base: str, rules: Vec<str>, paths: Vec<str>) -> DnsTarget needs { Directory, std.sys.Env, std.sys.Process } {
+    if disabled(rules, "network_optimization") || excluded(DNS_PLIST, paths) { return DnsTarget { state: "protected" } }
+    let vpn = folded(std.sys.Env.var("MOLE_ASSUME_VPN_ACTIVE") ?? "")
+    if vpn == "yes" || vpn == "true" || vpn == "1" { return DnsTarget { state: "DNS cache refresh skipped, active VPN detected" } }
+    if !std.os.macos() || Directory.login_home(base) != 1 || std.sys.Env.var("MOLE_TEST_MODE").is_some() ||
+       std.sys.Env.var("MOLE_TEST_NO_AUTH").is_some() { return DnsTarget { state: "skipped" } }
+    if !dns_services_idle(dns_probe(0)) || !dns_direct_route(dns_probe(1)) { return DnsTarget { state: "skipped, possible VPN or unknown tunnel state" } }
+    let label = dns_service()
+    if label.is_empty() { return DnsTarget { state: "unavailable, unverified DNS service" } }
+    DnsTarget { state: "ready", label: move label }
+}
+
+@derive(Copy)
+priv enum DnsResult { Refreshed, Skipped, Denied, FlushFailed, Failed }
+
+priv fn dns_signal_result(ok: bool, error: str) -> DnsResult {
+    if ok { return .Refreshed }
+    let reason = error.trim()
+    if reason == "Not privileged to signal service." || reason == "Not privileged to signal service" { return .Denied }
+    .Failed
+}
+
+// Only called after interactive confirmation. A changed label, tunnel or
+// whitelist between the two commands stops the remaining work. Never signal
+// by process name, retry a denied signal or prompt for administrator access.
+priv fn refresh_dns(base: str, rules: Vec<str>, paths: Vec<str>, flush: Vec<str>) -> DnsResult needs { Directory, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    let target = dns_target(base, rules, paths)
+    if target.state != "ready" {
+        std.sys.Stdio.eprintln("sweep: DNS refresh cancelled (${target.state}). No caches flushed.")
+        return .Skipped
+    }
+    if invoke(flush).is_none() {
+        std.sys.Stdio.eprintln("sweep: failed to flush directory service caches. DNS responder unchanged.")
+        return .FlushFailed
+    }
+    let current = if optimization_rules(base) is .Some(latest) {
+        if optimization_paths(base, latest) is .Some(protected) { dns_target(base, latest, protected) }
+        else { DnsTarget { state: "unverified paths" } }
+    } else { DnsTarget { state: "unverified rules" } }
+    if current.state != "ready" || current.label != target.label {
+        std.sys.Stdio.eprintln("sweep: directory caches flushed. DNS responder reload skipped because safety checks changed.")
+        return .Skipped
+    }
+    let cmd = std.sys.command("/usr/bin/sudo")
+    for arg in ["-n", "--", "/bin/launchctl", "kill", "SIGHUP", "system/${target.label}"] { std.sys.arg(mut cmd, arg) }
+    let result = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => { return .Failed },
+    }
+    dns_signal_result(result.status == (std.sys.Exit.Code { code: 0 }), result.stderr)
+}
+
+test "DNS refresh accepts only the two exact launchd labels" {
+    for label in ["com.apple.mDNSResponder", "com.apple.mDNSResponder.reloaded"] {
+        assert dns_service_label("${label}\n") == label
+    }
+    for raw in ["", "com.apple.mDNSResponder.neighbor", "com.apple.mDNSResponder\nextra", " com.apple.mDNSResponder"] {
+        assert dns_service_label(raw).is_empty()
+    }
+}
+
+test "DNS refresh requires disconnected services and an unambiguous direct route" {
+    let header = "Available network connection services in the current set (*=enabled):\n"
+    assert dns_services_idle(header)
+    assert dns_services_idle("${header}* (Disconnected)   test\n  (Disconnected)   second\n")
+    for state in ["(Connected)", "(Connecting)", "(Disconnecting)", "(Unknown)"] {
+        assert !dns_services_idle("${header}* (Disconnected)   test\n* ${state}   second\n")
+    }
+    assert !dns_services_idle("") && !dns_services_idle("invalid")
+    assert dns_direct_route("gateway: 192.0.2.1\n  interface: en0\n")
+    for route in ["", "invalid", "interface: utun3", "interface: ppp0", "interface: en", "interface: en0\ninterface: en1"] {
+        assert !dns_direct_route(route)
+    }
+}
+
+test "DNS responder policy denial skips only the reload" {
+    assert dns_signal_result(true, "") is .Refreshed
+    assert dns_signal_result(false, "Not privileged to signal service.\n") is .Denied
+    assert dns_signal_result(false, "Not privileged to signal service. Another failure") is .Failed
+    assert dns_signal_result(false, "sudo: a password is required") is .Failed
+    assert dns_signal_result(false, "") is .Failed
+}

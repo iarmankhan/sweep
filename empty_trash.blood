@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+priv fn trash_allowed(base: str, path: str) -> bool needs { Directory, std.sys.Env } {
+    let .Some(rules) = configured_paths(base, true) else { return false }
+    let .Some(keep) = tool_protections(rules) else { return false }
+    !excluded(path, keep)
+}
+
+// Keep hidden files, interrupted staging tickets and compiled model caches.
+priv fn trash_reviewable(path: str, name: str, folder: bool) -> bool needs { Directory } {
+    let candidate = join(path, name)
+    if name.starts_with(".") || valid_ticket(folded(name)) || protected(name, true) ||
+       suffix_matches(name, ".mlmodelc") || !physical(candidate) ||
+       folded(name) == "com.apple.e5rt.e5bundlecache" { return false }
+    !folder || Directory.probe(join(candidate, "com.apple.e5rt.e5bundlecache")) == 0
+}
+
+priv struct TrashRoot { name: str, stamp: Vec<u64> }
+
+// Only explicitly approved, unchanged entries may leave the home Trash.
+// Never enumerate a second set of names for deletion after confirmation.
+priv fn empty_home_trash(base: str) -> u8 needs { Directory, Quarantine, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let path = join(base, ".Trash")
+    if !physical(base) || !trash_allowed(base, path) { return 0 }
+    let trash = Directory.open(0, path)
+    if trash == 0 {
+        if Directory.probe(path) != 0 { std.sys.Stdio.eprintln("Trash · skipped, check terminal permissions and Full Disk Access") }
+        return 0
+    }
+    defer Directory.close(trash)
+    let .Some(origin) = snapshot(trash, 1) else { return 0 }
+    if Directory.local(trash) != 1 { return 0 }
+    let buf = std.bytes.Bytes.zeroed(1024)
+    let meta: Vec<u64> = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+    let entries: Vec<TrashRoot> = []
+    let complete = for _ in 0..257 {
+        let n = Directory.next(trash, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, 16))
+        if n == 0 { break true }
+        if n < 0 {
+            std.sys.Stdio.eprintln("Trash · cannot list all entries. Check Full Disk Access")
+            return 0
+        }
+        if (meta[0] != 1 && meta[0] != 2) || meta[8] != origin[0] { continue }
+        let name = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+            std.Malformed { .. } => { continue },
+        }
+        if !trash_reviewable(path, name, meta[0] == 2) { continue }
+        entries.push(TrashRoot { name: name.clone(), stamp: [meta[8],meta[7],meta[11],meta[12],meta[13],meta[14]] })
+    } else { false }
+    if !complete {
+        std.sys.Stdio.eprintln("Trash · over 256 entries. Skipped the entire list")
+        return 0
+    }
+    if entries.is_empty() { return 0 }
+    let choice = answer("Home Trash  /  Type review to inspect permanent removal, Enter to skip, q to quit > ")?
+    if choice == "q" { return 2 }
+    if choice != "review" { return 0 }
+    let plan = Directory.app_plan(trash)
+    if plan == 0 { return refuse("cannot verify Trash") }
+    defer Directory.app_release(plan)
+    for entry in entries {
+        if Directory.app_add(plan, trash, entry.name, entry.name, entry.stamp) != 1 {
+            return refuse("Trash contains changed, linked or unverified items. Nothing removed")
+        }
+        std.sys.Stdio.write_out("  ${terminal_path(join(path, entry.name))}\n")?
+    }
+    let confirm = "empty ${entries.len()}"
+    if answer("Permanently delete these entries and their contents? Type ${confirm} to delete > ")? != confirm { return 0 }
+    if !pinned(path, origin, 1) || Quarantine.idle(path) != 1 || !trash_allowed(base, path) {
+        return refuse("Trash changed, protected or in use. Nothing removed")
+    }
+    let token = std.bytes.Bytes.zeroed(32)
+    if Quarantine.new_ticket(trash, mut token.slice_mut(0, 32)) != 1 { return refuse("cannot stage Trash entries") }
+    let ticket = try { token.to_str()? } catch { std.Malformed { .. } => { return refuse("invalid ticket") }, }
+    let stage = Directory.open(trash, ticket)
+    if stage == 0 { return refuse("cannot open staging directory") }
+    defer Directory.close(stage)
+    let .Some(id) = snapshot(stage, 1) else { return refuse("unsafe staging directory") }
+    let location = join(path, ticket)
+    std.sys.Stdio.write_out("Staging in ${terminal_path(location)}\n")?
+    for entry in entries {
+        if !trash_allowed(base, path) || !pinned(location, id, 1) || Quarantine.relocate(trash, entry.name, stage, entry.name, entry.stamp) != 1 ||
+           !arrived(stage, entry.name, entry.stamp) {
+            return refuse("Trash changed. Inspect the printed staging folder for moved items")
+        }
+    }
+    if !pinned(location, id, 1) || Quarantine.idle(location) != 1 || !trash_allowed(base, path) ||
+       !pinned(path, origin, 1) || Directory.app_purge(plan, trash, ticket, stage) != 1 {
+        return refuse("Trash removal incomplete. Inspect the printed staging folder")
+    }
+    std.sys.Stdio.write_out("Trash · permanently removed ${entries.len()} entries\n")?
+    0
+}

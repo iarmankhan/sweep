@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+// Mole e1180cc lib/core/app_protection_data.sh OFFICIAL_UNINSTALLER_RULES.
+// Rules are ordered. Match the display name and bundle filename independently
+// so a rename cannot hide an app whose removal needs the vendor's own tool.
+priv fn official_vendor(app: AppListing) -> str {
+    let bundle = folded(app.bundle_id)
+    let name = folded(app.name)
+    let file = folded(app_filename(app.path))
+    for rule in [
+        "ESET|com.eset.|eset management agent,eset remote administrator agent,eset endpoint security,eset endpoint antivirus",
+        "Jamf|com.jamf.,com.jamfsoftware.|jamf connect,jamf protect,jamf self service",
+        "CrowdStrike|com.crowdstrike.|crowdstrike,falcon",
+        "SentinelOne|com.sentinelone.,com.sentinel-labs.|sentinelone,sentinel agent",
+        "GlobalProtect|com.paloaltonetworks.|globalprotect",
+        "Cisco|com.cisco.anyconnect,com.cisco.secureclient|cisco secure client,cisco anyconnect",
+        "Alibaba Cloud Security|com.alibaba.security.|",
+        "Adobe Genuine Service|com.adobe.gcclient,gocart.|adobe genuine service",
+        "Avast|com.avast.aafm,com.avast.avast,com.avast.hub|",
+        "AVG|com.avg.hub|avgantivirus,avg antivirus",
+        "Malwarebytes|com.malwarebytes.mbam|",
+        "TeamViewer|com.teamviewer.|",
+        "Bitdefender|com.bitdefender.antivirusformac,com.bitdefender.vpn|",
+        "Intego|com.intego.virusbarrier.,com.intego.virusbarrier-,com.intego.app.netbarrier|",
+        "Kaspersky|com.kaspersky.kav|",
+        "Norton|com.symantec.nfm|",
+        "Trend Micro|com.trendmicro.tmsm,com.trendmicro.icore|",
+    ] {
+        let fields = rule.split("|")
+        for prefix in fields[1].split(",") {
+            if bundle.starts_with(prefix) { return fields[0].clone() }
+        }
+        if fields.len() > 2 {
+            for part in fields[2].split(",") {
+                if !part.is_empty() && (name.contains(part) || file.contains(part)) { return fields[0].clone() }
+            }
+        }
+    }
+    ""
+}
+
+// Broader local protections still apply even where Mole would not identify
+// an official uninstaller. Never infer a vendor or an executable from them.
+priv fn uninstall_block(app: AppListing) -> str {
+    let vendor = official_vendor(app)
+    if !vendor.is_empty() { return "Requires the official ${vendor} uninstaller" }
+    if app.bundle_id.is_empty() { return "Missing application identity" }
+    if vendor_protected(app.bundle_id, basename(app.path)) || vendor_protected(app.bundle_id, app.name) {
+        return "Protected application. Check the vendor's uninstall instructions"
+    }
+    ""
+}
+
+priv fn vendor_protected(id: str, name: str) -> bool {
+    if id.is_empty() { return true }
+    let bundle = folded(id)
+    let filename = folded(name)
+    for prefix in ["com.apple.", "com.eset.", "com.jamf", "com.crowdstrike.", "com.sentinel",
+                   "com.paloaltonetworks.", "com.cisco.", "com.alibaba.security.", "com.adobe.gcclient",
+                   "gocart.", "com.avast.", "com.avg.", "com.malwarebytes.", "com.teamviewer.",
+                   "com.bitdefender.", "com.intego.", "com.kaspersky.", "com.symantec.", "com.trendmicro."] {
+        if bundle.starts_with(prefix) { return true }
+    }
+    for fragment in ["eset", "jamf", "crowdstrike", "falcon", "sentinel", "globalprotect",
+                     "cisco secure client", "cisco anyconnect", "adobe genuine service", "avg antivirus", "avgantivirus"] {
+        if filename.contains(fragment) { return true }
+    }
+    false
+}

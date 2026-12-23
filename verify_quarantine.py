@@ -18,11 +18,11 @@ def select_in_trash(home, env, *args, confirm=True):
     interact(home, env, args, [(b"by number", b"1\n"), (b"Type yes", b"yes\n" if confirm else b"no\n")])
 
 
-def interact(home, env, args, prompts, expected=0):
+def interact(home, env, args, prompts, expected=0, binary=None):
     # Isolated terminal and fixture HOME. Never send input to a user's TTY.
     master, slave = pty.openpty()
     try:
-        proc = subprocess.Popen([BINARY, *args], env=env, cwd=home, stdin=slave, stdout=slave, stderr=slave)
+        proc = subprocess.Popen([binary or BINARY, *args], env=env, cwd=home, stdin=slave, stdout=slave, stderr=slave)
         try:
             for marker, response in prompts:
                 output = b""
@@ -577,8 +577,63 @@ def verify_permanent_purge(home, binary, reversible=False):
     assert not (home / ".sweep-quarantine").exists() and (project / "Cargo.toml").exists()
 
 
+def verify_home_trash(home):
+    binary = BINARY.parent / ".blood/compat/mo"
+    env = dict(HOME=str(home), TERM="dumb", PATH="/usr/bin:/bin", MOLE_TEST_NO_AUTH="1")
+    trash = home / ".Trash"
+    trash.mkdir(mode=0o700)
+    folder = trash / "old"
+    folder.mkdir()
+    data = folder / "data"
+    data.write_bytes(b"fixture")
+    keep = trash / ("a" * 32)
+    keep.mkdir()
+    outside = home / "outside"
+    outside.write_bytes(b"keep")
+    (trash / "link").symlink_to(outside)
+    model = "com.apple.e5rt.e5bundlecache"
+    (trash / model).mkdir()
+    (trash / "protected" / model).mkdir(parents=True)
+    prompts = [(b"Type review", b"review\n")]
+    def run(reply, expected=0):
+        interact(home, env, ["clean"], prompts + [(b"Type empty 1", reply)], expected, binary)
+
+    subprocess.run([binary, "clean"], env=env, stdin=subprocess.DEVNULL, capture_output=True, check=True)
+    subprocess.run([binary, "clean", "-n"], env=env, stdin=subprocess.DEVNULL, capture_output=True, check=True)
+    preview = json.loads(subprocess.check_output([binary, "clean", "-n", "--json"], env=env))
+    assert [row["path"] for row in preview["items"]] == [str(folder)]
+    run(b"yes\n")
+    assert data.read_bytes() == b"fixture"
+    rules = home / ".config/mole/whitelist"
+
+    def protect():
+        rules.write_text("~/.Trash/old/data\n")
+        return b"empty 1\n"
+
+    run(protect, 1)
+    assert data.read_bytes() == b"fixture"
+    rules.unlink()
+    with data.open("rb"):
+        run(b"empty 1\n", 1)
+    assert data.read_bytes() == b"fixture"
+    def replace():
+        folder.rename(home / "original")
+        folder.mkdir()
+        data.write_bytes(b"replacement")
+        return b"empty 1\n"
+
+    run(replace, 1)
+    assert data.read_bytes() == b"replacement" and (home / "original/data").read_bytes() == b"fixture"
+    run(b"empty 1\n")
+    assert (trash / model).is_dir() and (trash / "protected" / model).is_dir()
+    assert not folder.exists() and keep.is_dir() and (trash / "link").is_symlink()
+    assert outside.read_bytes() == b"keep"
+
+
 if __name__ == "__main__":
     os.umask(0o077)
+    with tempfile.TemporaryDirectory() as tmp:
+        verify_home_trash(Path(tmp).resolve())
     for name in (BINARY, "mo"):
         with tempfile.TemporaryDirectory() as tmp:
             verify_permanent_purge(Path(tmp).resolve(), name, reversible=True)

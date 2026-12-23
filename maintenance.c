@@ -211,6 +211,33 @@ void sweep_smart_status(const char *source, char *result, size_t cap, uint64_t d
 }
 #endif
 
+// Fixed, local queries only. A timeout, truncated response or partial read
+// must never be treated as evidence that the route is safe for a DNS reset.
+int64_t sweep_audit_dns_probe(int32_t mode, uint8_t *buf, size_t cap) {
+#ifdef __APPLE__
+    char *services[] = {"/usr/sbin/scutil", "--nc", "list", NULL};
+    char *route[] = {"/sbin/route", "-n", "get", "default", NULL};
+    int out[2];
+    if ((mode != 0 && mode != 1) || !cap || pipe(out)) return -1;
+    int32_t result = run_probe(mode ? route : services, out, 2000);
+    close(out[1]);
+    size_t used = 0;
+    int complete = 0;
+    if (result >= 0 && !fcntl(out[0], F_SETFL, O_NONBLOCK)) {
+        while (used < cap) {
+            ssize_t n = read(out[0], buf + used, cap - used);
+            if (n <= 0) { complete = n == 0; break; }
+            used += (size_t)n;
+        }
+    }
+    close(out[0]);
+    return complete && used && !memchr(buf, 0, used) ? (int64_t)used : -1;
+#else
+    (void)mode; (void)buf; (void)cap;
+    return -1;
+#endif
+}
+
 int32_t sweep_spotlight_probe(int32_t mode) {
 #ifdef __APPLE__
     int out[2];

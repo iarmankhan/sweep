@@ -302,7 +302,7 @@ priv fn app_keys(app: AppListing) -> Vec<str> {
 }
 
 @derive(std.Json)
-priv struct AppPreview { app: AppListing, disposable: Vec<str>, personal: Vec<str>, review_only: Vec<str> = [] }
+priv struct AppPreview { app: AppListing, blocked_reason: str = "", disposable: Vec<str>, personal: Vec<str>, review_only: Vec<str> = [] }
 
 // Only container-manager metadata can associate an opaque UUID with an app.
 // Never descend into Data or read the contents of arbitrary user files.
@@ -640,9 +640,19 @@ priv fn app_preview(report: Report, apps: Vec<AppListing>, chosen: Vec<u64>, opt
         else { app_table(rows)? }
     } else {
         let owners = app_owners(apps)
-        let hints: Vec<AppHint> = if opts.with_data && !opts.permanent { app_hints(base, prefixes) } else { [] }
+        let hints: Vec<AppHint> = []
+        let loaded = false
         let rows: Vec<AppPreview> = []
         for i in chosen {
+            let reason = uninstall_block(apps[i])
+            if !reason.is_empty() {
+                rows.push(AppPreview { app: apps[i].clone(), blocked_reason: reason, disposable: [], personal: [] })
+                continue
+            }
+            if opts.with_data && !opts.permanent && !loaded {
+                hints = app_hints(base, prefixes)
+                loaded = true
+            }
             if opts.permanent {
                 if apps[i].path != join(join(base, "Applications"), basename(apps[i].path)) {
                     return refuse("permanent removal is limited to ~/Applications")
@@ -655,6 +665,7 @@ priv fn app_preview(report: Report, apps: Vec<AppListing>, chosen: Vec<u64>, opt
             std.sys.Stdio.write_out("Preview only. No app or related data will be moved.\n")?
             for row in rows {
                 std.sys.Stdio.write_out("\n${terminal_path(row.app.name)}  ${row.app.size}  ${terminal_path(row.app.path)}\n")?
+                if !row.blocked_reason.is_empty() { std.sys.Stdio.write_out("  ${row.blocked_reason}. App and related data kept.\n")? }
                 for path in row.disposable { std.sys.Stdio.write_out("  Cache or log  ${terminal_path(path)}\n")? }
                 for path in row.review_only { std.sys.Stdio.write_out("  Review only (kept)  ${terminal_path(path)}\n")? }
                 for path in row.personal { std.sys.Stdio.write_out("  Personal data  ${terminal_path(path)}\n")? }
@@ -720,23 +731,6 @@ priv fn trash_entry(path: str, bundle: bool, trash: u64, device: u64, rules: Vec
     .Some(TrashEntry { path: path.clone(), destination: dest, kind: kind, stamp: move stamp })
 }
 
-priv fn vendor_protected(id: str, name: str) -> bool {
-    if id.is_empty() { return true }
-    let bundle = folded(id)
-    let filename = folded(name)
-    for prefix in ["com.apple.", "com.eset.", "com.jamf", "com.crowdstrike.", "com.sentinel",
-                   "com.paloaltonetworks.", "com.cisco.", "com.alibaba.security.", "com.adobe.gcclient",
-                   "gocart.", "com.avast.", "com.avg.", "com.malwarebytes.", "com.teamviewer.",
-                   "com.bitdefender.", "com.intego.", "com.kaspersky.", "com.symantec.", "com.trendmicro."] {
-        if bundle.starts_with(prefix) { return true }
-    }
-    for fragment in ["eset", "jamf", "crowdstrike", "falcon", "sentinel", "globalprotect",
-                     "cisco secure client", "cisco anyconnect", "adobe genuine service", "avg antivirus", "avgantivirus"] {
-        if filename.contains(fragment) { return true }
-    }
-    false
-}
-
 priv fn uninstall_selection(report: Report, apps: Vec<AppListing>, chosen: Vec<u64>, with_data: bool, keep_data: bool, permanent: bool) -> u8 needs { Directory, Quarantine, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     if report.errors > 0 { return refuse("incomplete application inventory") }
     if chosen.is_empty() { return 0 }
@@ -744,6 +738,8 @@ priv fn uninstall_selection(report: Report, apps: Vec<AppListing>, chosen: Vec<u
     for i in 0..chosen.len() {
         let app = apps[chosen[i]]
         std.sys.Stdio.write_out("${i+1}. ${terminal_path(app.name)}  ${terminal_path(app.path)}\n")?
+        let reason = uninstall_block(app)
+        if !reason.is_empty() { std.sys.Stdio.write_out("   ${reason}\n")? }
     }
     let operation = if permanent { "Permanently remove" } else { "Move to Trash" }
     let hint = if permanent { "one app" } else { "comma-separated" }
@@ -757,6 +753,10 @@ priv fn uninstall_selection(report: Report, apps: Vec<AppListing>, chosen: Vec<u
         if !indices.contains(index) { indices.push(index) }
     }
     if permanent && indices.len() != 1 { return usage_error("permanent removal requires exactly one app") }
+    for index in indices {
+        let reason = uninstall_block(apps[index])
+        if !reason.is_empty() { return refuse("${terminal_path(apps[index].name)}  ${reason}. Nothing moved") }
+    }
     let trash_path = join(base, ".Trash")
     let trash = Directory.open(0, trash_path)
     if trash == 0 { return refuse("private Trash unavailable") }
@@ -768,9 +768,6 @@ priv fn uninstall_selection(report: Report, apps: Vec<AppListing>, chosen: Vec<u
     for index in indices {
         let app = apps[index]
         let name = basename(app.path)
-        if vendor_protected(app.bundle_id, name) || vendor_protected(app.bundle_id, app.name) {
-            return refuse("protected application or missing identity. Check the vendor's uninstall instructions")
-        }
         let parent = app.path[..app.path.len()-name.len()-1]
         if !suffix_matches(name, ".app") || (parent != join(base, "Applications") && parent != "/Applications") {
             return refuse("only direct application bundles are eligible")

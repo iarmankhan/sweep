@@ -147,6 +147,41 @@ def verify(home):
     assert before == {p: p.lstat().st_mtime_ns for p in home.rglob("*")}
     assert prefs.read_bytes() == b"fixture" and (data / "Containers/org.demo.fixture").is_symlink()
 
+    # Match the bundle ID, filename and display label independently. Broader
+    # local safeguards must not claim a vendor match for an unrelated product.
+    vendor_cases = {}
+    for filename, ident, label, vendor in [
+        ("Renamed", "com.TeamViewer.demo", "Helper", "TeamViewer"),
+        ("Cisco AnyConnect", "org.demo.client", "Client", "Cisco"),
+        ("Agent", "org.demo.agent", "Jamf Protect", "Jamf"),
+        ("Other", "com.bitdefender.iosvpn", "VPN", None),
+    ]:
+        target = apps / f"{filename}.app"
+        (target / "Contents").mkdir(parents=True)
+        (target / "Contents/Info.plist").write_bytes(plistlib.dumps({
+            "CFBundleIdentifier": ident, "CFBundleDisplayName": label,
+        }))
+        (data / "Caches" / ident).mkdir()
+        (data / "Preferences" / f"{ident}.plist").touch()
+        vendor_cases[target] = vendor
+    before = {p: p.lstat().st_mtime_ns for p in home.rglob("*")}
+    batch = invoke("--with-data", "-n", "--json", *vendor_cases, app)
+    assert len(batch) == len(vendor_cases) + 1 and full in batch
+    for result in batch:
+        if result == full:
+            continue
+        vendor = vendor_cases[Path(result["app"]["path"])]
+        reason = result["blocked_reason"]
+        if vendor:
+            assert f"official {vendor} uninstaller" in reason, result
+        else:
+            assert reason and "official" not in reason, result
+        assert not any(result[key] for key in ("disposable", "personal", "review_only")), result
+    text = subprocess.check_output([BIN, "uninstall", apps / "Renamed.app", "--permanent", "-n"],
+                                   env=env, text=True, timeout=10)
+    assert "official TeamViewer uninstaller" in text
+    assert before == {p: p.lstat().st_mtime_ns for p in home.rglob("*")}
+
     if sys.platform != "darwin":
         return
     (apps / "Alias.app").unlink()
@@ -161,6 +196,9 @@ def verify(home):
         (item / "Contents/Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": f"org.demo.{item.stem}"}))
     batch = ("uninstall", *pair, "--keep-data")
     begin = [(b"by number", b"1,2,1\n"), (b"Type yes", b"yes\n")]
+    blocked = apps / "Renamed.app"
+    interact(home, env, ("uninstall", pair[0], blocked, "--keep-data"), begin[:1], expected=1)
+    assert pair[0].is_dir() and blocked.is_dir() and not list(trash.iterdir())
     interact(home, env, batch, begin + [(b"Type yes", b"\n")])
     assert all(item.is_dir() for item in pair) and not list(trash.iterdir())
     first_id = pair[0] / "Contents/Info.plist"

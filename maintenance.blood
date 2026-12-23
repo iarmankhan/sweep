@@ -93,7 +93,8 @@ priv fn maintenance_plan(disk: bool) -> Vec<Action> {
             command: ["/usr/bin/sudo", "-n", "--", "/usr/sbin/diskutil", "resetUserPermissions", "/", "${uid}"] },
         Action { key: "spotlight_index_optimize", title: "Rebuild a slow Spotlight index (may take hours, requires cached administrator access)",
             command: ["/usr/bin/sudo", "-n", "--", "/usr/bin/mdutil", "-E", "/"] },
-        Action { key: "network_optimization", title: "Flush directory service caches (requires cached administrator access)", command: ["/usr/bin/sudo", "-n", "--", "/usr/bin/dscacheutil", "-flushcache"] },
+        Action { key: "network_optimization", title: "Flush directory service caches and reload the system DNS responder (requires cached administrator access)",
+            command: ["/usr/bin/sudo", "-n", "--", "/usr/bin/dscacheutil", "-flushcache"] },
         Action { key: "cache_refresh", title: "Reset Quick Look thumbnail cache", command: ["/usr/bin/qlmanage", "-r", "cache"] },
         Action { key: "cache_refresh", title: "Reload Quick Look generators", command: ["/usr/bin/qlmanage", "-r"] },
     ]
@@ -136,13 +137,10 @@ priv fn action_state(action: Action, rules: Vec<str>, protected_paths: Vec<str>,
             if excluded(join(base, "Library/Caches/${name}"), protected_paths) { return "protected" }
         }
     }
+    if action.key == "network_optimization" { return dns_target(base, rules, protected_paths).state }
     let isolated = Directory.login_home(base) != 1 || (std.sys.Env.var("MOLE_TEST_NO_AUTH") ?? "") == "1"
     if isolated && action.command[0] != "/usr/bin/defaults" { return "skipped" }
     if action.key == "periodic_maintenance" && !periodic_due() { return "skipped" }
-    if action.key == "network_optimization" {
-        let vpn = folded(std.sys.Env.var("MOLE_ASSUME_VPN_ACTIVE") ?? "")
-        if Directory.flush_allowed() == 0 || vpn == "yes" || vpn == "true" || vpn == "1" { return "skipped" }
-    }
     if action.command[0] == "/usr/bin/defaults" {
         let domain = action.command[2]
         let file = if domain == "-g" { ".GlobalPreferences" } else { domain.clone() }
@@ -452,6 +450,16 @@ priv fn maintenance(command: str, opts: Options) -> u8 needs { std.sys.Env, std.
         if answer("${action.title}? Type ${consent} to run, Enter to skip > ")? != consent { continue }
         let .Some(current) = optimization_rules(base) else { std.sys.Stdio.eprintln("sweep: cannot verify optimization rules"); failed += 1; break }
         let .Some(paths) = optimization_paths(base, current) else { std.sys.Stdio.eprintln("sweep: cannot verify path protections"); failed += 1; break }
+        if action.key == "network_optimization" {
+            match refresh_dns(base, current, paths, action.command) {
+                .Refreshed => { std.sys.Stdio.write_out("DNS cache refreshed\n")?; completed += 1 },
+                .Skipped => {},
+                .Denied => { std.sys.Stdio.write_out("Directory caches flushed. DNS reload skipped because macOS denied the signal.\n")? },
+                .FlushFailed => { failed += 1 },
+                .Failed => { std.sys.Stdio.eprintln("sweep: directory caches flushed. DNS responder reload failed."); failed += 1 },
+            }
+            continue
+        }
         let state = action_state(action, current, paths, base, mut permissions)
         if action.key == "disk_permissions_repair" && state == "unavailable" {
             std.sys.Stdio.eprintln("sweep: permission targets changed or cannot be verified. No permissions reset.")

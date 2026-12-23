@@ -69,7 +69,23 @@ priv fn editor_idle(home: str, path: str) -> bool needs { Directory } {
 // SonarScanner SSL stores, CI workflows, installed tools or credentials).
 priv fn developer_cache_leaves() -> Vec<str> {
     [".composer/cache", ".cache/zig", ".grafana/cache", ".github/cache",
-     ".circleci/cache", ".sonar/cache", ".cache/curl", ".cache/wget", ".hex/cache"]
+     ".circleci/cache", ".sonar/cache", ".cache/curl", ".cache/wget", ".hex/cache",
+     ".npm/_prebuilds", ".tnpm/_cacache", ".tnpm/_logs"]
+}
+
+// pnpm keeps installed commands under dlx beside the registry metadata.
+// Restrict Mole's metadata* glob to actual unversioned or numeric cache names.
+priv fn pnpm_metadata(name: str) -> bool {
+    if name == "metadata" { return true }
+    let prefix = "metadata-v"
+    if !name.starts_with(prefix) { return false }
+    let need_digit = true
+    for c in name[prefix.len()..].chars() {
+        if c >= '0' && c <= '9' { need_digit = false }
+        else if c == '.' && !need_digit { need_digit = true }
+        else { return false }
+    }
+    !need_digit
 }
 
 // A cache path must match a whole, known home-relative location.
@@ -79,6 +95,8 @@ pub fn cache_path(home: str, path: str) -> bool {
     if !path.starts_with(base) { return false }
     if std.os.macos() && !editor_owner(home, path).is_empty() { return true }
     let relative = path[base.len()..]
+    let pnpm = "Library/Caches/pnpm/"
+    if relative.starts_with(pnpm) { return pnpm_metadata(relative[pnpm.len()..]) }
     if developer_cache_leaves().contains(relative) { return true }
     // Keep virtualenvs, credential plugin state, signing keys and package
     // stores outside the move. Only these individual caches are rebuildable.

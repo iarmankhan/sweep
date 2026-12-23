@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -202,6 +203,8 @@ static int app_subdir(int parent, const char *name, const struct stat *expected)
 static int record_node(struct app_plan *plan, struct app_node **head, int parent,
                        const char *name, const char *dest, unsigned depth) {
     struct stat st;
+    // Never stage a compiled model cache under a running macOS daemon.
+    if (!strcasecmp(name, "com.apple.e5rt.e5bundlecache")) return 0;
     if (depth > 48 || ++plan->entries > 32768 ||
         fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW) || st.st_dev != plan->trash.st_dev ||
         st.st_uid != geteuid() || (st.st_mode & 07022) ||

@@ -128,6 +128,10 @@ def verify_repairs(home):
     protected = subprocess.check_output([BIN, "optimize", "-n"], env=env)
     assert b"Finder cache" not in protected and (cache / "thumb").is_file()
     assert b"[protected] Flush directory service caches" in protected
+    rules.write_bytes(original_rules.replace(b"network_optimization", b""))
+    vpn = subprocess.check_output([BIN, "optimize", "-n"], env=env)
+    assert b"DNS cache refresh skipped, active VPN detected" in vpn
+    assert b"DNS cache refreshed" not in vpn
     rules.write_bytes(original_rules)
     if sys.platform != "darwin":
         return

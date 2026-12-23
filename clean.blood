@@ -81,6 +81,7 @@ priv fn clean_children(base: str, relative: str, protected_paths: Vec<str>, mut 
         }
         if name.starts_with(".") || protected(name, true) { continue }
         if relative == "Library/Caches" && clean_cache_protected(name) { continue }
+        if relative == "Library/Caches/pnpm" && (meta[0] != 2 || !pnpm_metadata(name)) { continue }
         if relative == "Library/Logs" {
             let lower = folded(name)
             if lower == "mole" || lower == "sweep" || lower == "diagnosticreports" { continue }
@@ -154,7 +155,7 @@ priv fn clean_inventory(base: str, protected_paths: Vec<str>, debug: bool, previ
         problem("developer tool home", mut report)
         return report
     }
-    for relative in ["Library/Caches", "Library/Logs", "Library/Logs/DiagnosticReports"] {
+    for relative in ["Library/Caches", "Library/Caches/pnpm", "Library/Logs", "Library/Logs/DiagnosticReports"] {
         if debug { std.sys.Stdio.eprintln("sweep: checking ${terminal_path(join(base, relative))}") }
         clean_children(base, relative, keep, mut report)
     }

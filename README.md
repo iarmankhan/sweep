@@ -91,7 +91,9 @@ To build from source, install [Blood](https://blood-lang.org/) 0.0.19 and a C co
 
 ## Development builds
 
-Main adds CPU alerts, a read-only Trash preview, protected paths in optimization settings and history across large rotated logs. The local Linux x86-64 RC 18 build passed 132 selected upstream cases, 13 Blood tests and 10 Python suites. For Homebrew HEAD installs, `mo update` now checks new commits with `brew upgrade --fetch-HEAD` after confirmation.
+**RC 19 changes interactive cleanup.** Only `mo clean` and `mole clean` offer to permanently delete eligible home Trash entries. Type `review` to inspect the paths and `empty N` with the displayed count to delete them. Press Enter to skip. Preview, piped runs and `sweep clean` leave Trash alone.
+
+The development build adds five package cache targets, vendor uninstaller guidance for 17 policies and a separately confirmed DNS refresh. It also includes CPU alerts, protected paths in optimization settings and history across large rotated logs. The local Linux x86-64 RC 18 build passed 132 selected upstream cases, 13 Blood tests and 10 Python suites. For Homebrew HEAD installs, `mo update` now checks new commits with `brew upgrade --fetch-HEAD` after confirmation.
 
 [Changes since RC 7](docs/compatibility.md#changes-after-rc-15) include installer selection, analyzer Trash moves, multi-volume status, additional cleanup and uninstall previews, and dashboard diagnostics. The [Linux development samples](benchmarks/rc11-linux-x86_64.csv) measure project discovery and analysis. The Apple silicon numbers above are from RC 18.
 

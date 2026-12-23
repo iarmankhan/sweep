@@ -52,6 +52,9 @@ def check_clean(home):
         home / ".cache/zig": 30,
         home / ".cache/bazel": 31,
     }
+    package_caches = {home / ".npm/_prebuilds", home / ".tnpm/_cacache", home / ".tnpm/_logs",
+                      caches / "pnpm/metadata", caches / "pnpm/metadata-v1.3"}
+    expected.update(dict.fromkeys(package_caches, 34))
     for path, size in expected.items():
         put(path if path.suffix == ".ips" or path in (sandbox / "cache.bin", group / "nested/payload") else path / "sample", b"x" * size)
     put(home / ".sonar/cache/nested/empty")
@@ -87,6 +90,8 @@ def check_clean(home):
         caches / "ms-playwright-mcp/mcp-linked/Default/Cache/private",
         home / ".cache/chrome-devtools-mcp/chrome-profile/Default/Local Storage/db",
         home / ".sonar/ssl/keystore", home / ".github/cache/.git/config",
+        caches / "pnpm/metadata-backup/state", caches / "pnpm/metadata-v1.3-copy/state",
+        home / ".npm/_npx/tool", home / ".tnpm/_npx/tool",
         home / ".mix/archives/installed", home / ".hex/cache/keep",
     ]:
         put(path, b"private")
@@ -124,10 +129,12 @@ def check_clean(home):
                home / ".kube/cache/http", caches / "pdm/wheels", home / ".turbo/cache",
                home / ".expo/native-modules-cache", home / ".android/build-cache",
                home / ".sonar/cache", home / ".cache/zig"}
+    checked.update(package_caches)
     if sys.platform == "darwin":
         checked.update(editors)
     assert eligible == checked, eligible
-    for target in [home / ".sonar", home / ".sonar/ssl", home / ".github/cache", home / ".hex/cache",
+    for target in [caches / "pnpm/dlx", caches / "pnpm/metadata-v1.3-copy", home / ".tnpm/_npx",
+                   home / ".sonar", home / ".sonar/ssl", home / ".github/cache", home / ".hex/cache",
                    caches / "Codex/Default/Cache", support / "t3code-v2/Partitions/t3code-preview-demo/Cache",
                    home / ".kube/cache", home / ".kube/cache/oidc-login", caches / "pdm/packages",
                    home / ".cache/poetry/virtualenvs", home / ".expo", caches / "Example", support / "Code/Code Cache", support / "Claude/logs",

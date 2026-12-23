@@ -20,6 +20,20 @@ ln -s ../sweep "$name/compat/mo"
 ln -s ../sweep "$name/compat/mole"
 cp "$HOME/.blood/default/LICENSE" "$name/BLOOD-LICENSE"
 cp "$HOME/.blood/default/"{THIRD-PARTY-NOTICES.md,UNICODE-LICENSE.txt} "$name/"
-COPYFILE_DISABLE=1 tar -czf "$name.tar.gz" "$name"
+# Do not publish local account names, numeric IDs or macOS provenance.
+python3 - "$name" <<'PYTHON'
+import sys
+import tarfile
+
+def public_member(member):
+    member.uid = member.gid = member.mtime = 0
+    member.uname = member.gname = ""
+    member.pax_headers = {}
+    return member
+
+name = sys.argv[1]
+with tarfile.open(name + ".tar.gz", "w:gz", format=tarfile.USTAR_FORMAT) as archive:
+    archive.add(name, filter=public_member)
+PYTHON
 shasum -a 256 "$name.tar.gz" > "$name.sha256"
 shasum -a 256 -c "$name.sha256"

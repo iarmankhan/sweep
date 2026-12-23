@@ -7,6 +7,7 @@ pub extern service Directory {
     fn darwin_user_dir(mut path: [u8]) -> i64 = "sweep_audit_user_dir"
     fn audit_login(mut counts: [u64]) -> i32 = "sweep_audit_login"
     fn audit_rules(mut text: [u8]) -> i64 = "sweep_audit_rules"
+    fn dns_probe(mode: i32, mut output: [u8]) -> i64 = "sweep_audit_dns_probe"
     fn audit_network(dns: i32) -> i32 = "sweep_audit_network"
     fn database(dir: u64, path: [u8], mut info: [u64], apply: i32) -> i32 = "sweep_database"
     fn app_plan(trash: u64) -> u64 = "sweep_app_plan"
