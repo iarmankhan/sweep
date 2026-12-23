@@ -22,7 +22,7 @@ This comparison includes process startup and path discovery on generated project
 
 [Download the 0.3.0 RC 1 prerelease](https://github.com/iarmankhan/sweep/releases/tag/v0.3.0-rc.1) for Apple silicon or Linux. It includes `mo` and `mole` entry points, a Blood-themed menu, live status, multi-path JSON Lines analysis and reversible project cleanup. It runs without a Mole installation. Homebrew v0.2.0 predates these changes.
 
-[Check the migration guide](docs/compatibility.md) before using existing scripts. RC 1 passed [48 selected upstream tests on macOS and Linux](https://github.com/iarmankhan/sweep/actions/runs/51328323723) (20 CLI and 28 history). Cleanup behavior and some JSON formats differ, and several system operations are preview-only.
+[Check the migration guide](docs/compatibility.md) before using existing scripts. RC 1 passed [48 selected upstream tests on macOS and Linux](https://github.com/iarmankhan/sweep/actions/runs/51328323723) (20 CLI and 28 history). The source branch includes additional interactive actions. Review the [command map](docs/compatibility.md#command-map) before using it. Cleanup behavior and some JSON formats differ.
 
 ```sh
 scripts/build-release.sh
@@ -42,7 +42,7 @@ sweep scan "$PWD"
 
 Download a matching archive from [Releases](https://github.com/iarmankhan/sweep/releases) and verify its SHA-256 before extracting. Linux builds target Ubuntu 24.04 or compatible glibc. Apple silicon requires macOS 15+. Only platforms with a verified release artifact are listed in the release assets.
 
-To build from source, install [Blood](https://blood-lang.org/) 0.0.19 and a C compiler, then run `scripts/build-release.sh`. Install `git` and `lsof` for the cleanup checks. Do not run Sweep with sudo.
+To build from source, install [Blood](https://blood-lang.org/) 0.0.19 and a C compiler, then run `scripts/build-release.sh`. Install `git` and `lsof` for the cleanup checks. Run cleanup as your own user. Only a confirmed Touch ID policy change requires administrator access.
 
 ## Try a reversible cleanup without touching your projects
 
@@ -126,6 +126,9 @@ python3 verify_apps.py
 python3 verify_history.py
 python3 verify_clean.py
 python3 verify_external.py
+python3 verify_slim.py
+python3 verify_maintenance.py
+cc scripts/verify-touchid.c -o .blood/verify-touchid && .blood/verify-touchid
 # The orphan fixture expects no system applications on the test host.
 if [ "$(uname)" = Linux ]; then python3 verify_orphans.py; fi
 git clone https://github.com/tw93/Mole.git reference
