@@ -2,7 +2,20 @@
 
 Find build artifacts, explore large directories, and move individual caches aside with a way back. Sweep is an independent, open-source CLI inspired by [Mole](https://github.com/tw93/Mole). Written in Blood with C adapters for operating-system calls.
 
-![Sweep scanning four sample projects](docs/scan.png)
+![Sweep terminal menu](docs/menu.png)
+
+## Trying the Mole command interface
+
+The development build includes `mo` and `mole` entry points, a Blood-themed menu, live status, multi-path JSON Lines analysis and reversible project cleanup. It runs without a Mole installation. Homebrew v0.2.0 predates these changes.
+
+[Check the migration guide](docs/compatibility.md) before using existing scripts. Sweep passes 20 selected upstream CLI tests. Cleanup behavior and some JSON formats differ, and several system operations are preview-only.
+
+```sh
+scripts/build-release.sh
+.blood/compat/mo
+.blood/compat/mo status --json
+.blood/compat/mo purge -n
+```
 
 ## Install
 
@@ -45,7 +58,7 @@ To build from source, install [Blood](https://blood-lang.org/) 0.0.19 and a C co
 | installer ROOT | DMG, PKG, MPKG, XIP, DEB, RPM and AppImage packages |
 | apps ROOT | Outermost macOS app bundles by size |
 
-Inventories are read-only. Add `--json` for structured output except in the interactive browser. Use physical paths such as `pwd -P`. Symlinks in the supplied path are refused and symlink entries are skipped. Directory depth is limited to 128 and names must be UTF-8. An incomplete scan exits 1. Invalid arguments exit 2. Scans can cross mounts and touch cloud-backed paths, so prefer a specific local project tree. Hard links, sparse files and APFS clones can make logical size very different from recoverable space.
+Use `-n` for previews. Interactive clean, purge, installer and uninstall commands can offer a move after confirmation. `purge --yes` requests unattended quarantine. Add `--json` for structured output except in the interactive browser. Use physical paths such as `pwd -P`. Symlinks in the supplied path are refused and symlink entries are skipped. Directory depth is limited to 128 and names must be UTF-8. An incomplete scan exits 1. Invalid arguments exit nonzero. Scans can cross mounts and touch cloud-backed paths, so prefer a specific local project tree. Hard links, sparse files and APFS clones can make logical size very different from recoverable space.
 
 ## Move one item and restore it
 
@@ -66,10 +79,10 @@ Restore refuses to overwrite a replacement directory. On macOS, `./sweep trash "
 
 ### Safeguards and limits
 
-- Only selected names from the original project rules and exact [cache paths](inventory.blood) are eligible. The project list is `node_modules`, `target`, `.venv`, `venv`, `.next`, `.nuxt`, `.turbo`, `.parcel-cache`, `.pytest_cache`, `.mypy_cache`, and `.ruff_cache`. App bundles, installers, arbitrary large files and whole projects cannot be moved.
+- Only selected names from the original project rules and exact [cache paths](inventory.blood) are eligible. The project list is `node_modules`, `target`, `.venv`, `venv`, `.next`, `.nuxt`, `.turbo`, `.parcel-cache`, `.pytest_cache`, `.mypy_cache`, and `.ruff_cache`. Explicit quarantine cannot move app bundles, installers, arbitrary large files or whole projects. Interactive macOS app and installer selection uses a separate guarded Trash path.
 - Moves require absolute paths, checked ownership and permissions, same-volume atomic rename without replacement, and checks for tracked files, open handles, nested Git metadata, project manifests and deployment keys. Ineligible moves fail closed.
 - The checks cannot prove a directory is disposable. Git and lsof only see what their environment permits. Local edits in ignored files, processes that reopen files, and changes deep in a tree during the scan can go undetected. Keep a backup. Receipt checks detect selected changes and do not authenticate against someone controlling your account.
-- Sweep does not implement Mole's full purge rules, automatic age policy, uninstaller, system optimization, architecture slimming, or live system monitor.
+- See the [command map](docs/compatibility.md) for rule differences, the seven-day unattended guard, platform restrictions and preview-only actions.
 
 ## Project discovery rules
 
@@ -86,7 +99,7 @@ Restore refuses to overwrite a replacement directory. On macOS, `./sweep trash "
 | Pods | Podfile and Podfile.lock |
 | vendor | composer.json, composer.lock and autoload.php |
 
-Discovery skips Git metadata and excludes candidates containing nested Git metadata, deployment keypair filenames or selected root project manifests. Sweep does not check the Git index, recent activity, running processes or local changes. Never pipe these results into a removal command.
+Discovery skips Git metadata and excludes candidates containing nested Git metadata, deployment keypair filenames or selected root project manifests. Discovery alone does not check the Git index, recent activity, running processes or local changes. Never pipe these results into a removal command.
 
 ## Reproduce the checks
 
@@ -97,14 +110,17 @@ python3 verify.py
 python3 verify_quarantine.py
 git clone https://github.com/tw93/Mole.git reference
 git -C reference checkout --detach e1180cc9e61de3461f4179e51d8da640848784bc
+scripts/verify-mole.sh reference  # requires bats-core
 python3 benchmark.py --mole reference > samples.csv
 ```
 
-The integration checks use temporary projects and compare file contents and metadata before and after scanning. The benchmark checks the exact candidate paths against the upstream shell function on each run. It independently checks both Sweep modes against known byte counts. Omit `--mole reference` to benchmark Sweep alone.
+The integration checks use temporary projects and compare file contents and metadata before and after scanning. The benchmark checks the exact candidate paths against the upstream shell function on each run. It independently checks all three Sweep modes against known byte counts. Omit `--mole reference` to benchmark Sweep alone.
 
 The [reference workflow](.github/workflows/reference.yml) runs the five upstream purge test files on a disposable macOS runner. These test the original shell functions, including deletion and menu behavior outside Sweep's scope. They do not measure Sweep compatibility.
 
 ## Timings on generated projects
+
+See [the development build measurements](docs/compatibility.md#evidence) for the new command interface. The tables below describe the earlier v0.2.0 release.
 
 [Raw samples](benchmarks/linux.csv) on Linux x86-64, Intel Core i9-9900K. Medians in milliseconds over 11 fresh processes after one warm-up, rotating command order. Each project contains one .next, target or .pytest_cache directory filled with 2 KiB files.
 
