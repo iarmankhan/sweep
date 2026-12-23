@@ -91,17 +91,54 @@ def compare(base, projects, files, source, writer, analyzer=None):
               file=sys.stderr)
 
 
+def compare_history(base, source, writer):
+    log = base / "deletions.log"
+    env = dict(HOME=str(base), MOLE_DELETE_LOG=str(log), PATH="/usr/bin:/bin", MOLE_TEST_NO_AUTH="1")
+    commands = {"sweep": BIN, "mole": source.resolve() / "mole"}
+    writer.writerow(["rows", "limit", "command", "sample", "ns"])
+    for rows in (100, 75000, 310000):
+        with log.open("wb") as stream:
+            for i in range(rows):
+                stream.write(f"2026-07-14 08:04:00\ttrash\t4\tok\t/tmp/benchmark/deleted-{i}\n".encode())
+        expected = [f"/tmp/benchmark/deleted-{i}" for i in reversed(range(rows - 20, rows))]
+        results = {name: [] for name in commands}
+        for sample in range(12):
+            outputs = []
+            for name in (list(commands) if sample % 2 else list(reversed(commands))):
+                start = time.perf_counter_ns()
+                raw = subprocess.check_output([commands[name], "history", "--json", "--limit", "20"],
+                                              env=env, timeout=30)
+                elapsed = time.perf_counter_ns() - start
+                result = json.loads(raw)
+                assert [row["path"] for row in result["deletions"]] == expected
+                outputs.append(result)
+                if sample:
+                    results[name].append(elapsed)
+            assert outputs[0] == outputs[1]
+        for name, times in results.items():
+            for sample, elapsed in enumerate(times, 1):
+                writer.writerow([rows, 20, name, sample, elapsed])
+            print(f"{rows} rows, {name} median {statistics.median(times)/1e6:.3f} ms", file=sys.stderr)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--mole", type=Path, help="checkout of tw93/Mole at " + MOLE)
     parser.add_argument("--analyzer", type=Path, help="native cmd/analyze binary built from the pinned Mole source on macOS")
+    parser.add_argument("--history", action="store_true", help="compare history JSON on generated deletion logs")
     args = parser.parse_args()
+    if args.history and (not args.mole or args.analyzer):
+        parser.error("--history requires --mole and runs separately from --analyzer")
     if args.analyzer and not args.mole:
         parser.error("--analyzer requires the pinned --mole checkout")
     if args.mole:
         assert subprocess.check_output(["git", "-C", args.mole, "rev-parse", "HEAD"],
                                        text=True).strip() == MOLE
     writer = csv.writer(sys.stdout, lineterminator="\n")
+    if args.history:
+        with tempfile.TemporaryDirectory() as tmp:
+            compare_history(Path(tmp).resolve(), args.mole, writer)
+        sys.exit(0)
     writer.writerow(["projects", "files_per_artifact", "command", "sample", "ns"])
     for projects, files in [(3, 10), (60, 10), (3, 2000)]:
         with tempfile.TemporaryDirectory() as tmp:

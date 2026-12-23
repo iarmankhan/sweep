@@ -192,6 +192,10 @@ def verify(home):
     put(brew, b"""#!/bin/sh
 if [ "$1" = --cellar ]; then
     echo "$HOMEBREW_PREFIX/Cellar/sweep"
+elif [ -n "$UPGRADE_FAILURE" ]; then
+    echo "Previous release already installed"
+    echo "$UPGRADE_FAILURE" >&2
+    exit 1
 else
     echo "$@" >> "$HOME/changes"
 fi
@@ -272,6 +276,9 @@ fi
     original = verify_quarantine.BINARY
     try:
         verify_quarantine.BINARY = binary
+        reason = "Please update to Xcode 27.0"
+        verify_quarantine.interact(home, dict(env, UPGRADE_FAILURE=reason), ("update",),
+                                   [(b"Type yes", b"yes\n"), (reason.encode(), b"")], expected=1)
         for command in ("update", "remove"):
             for reply in (b"no\n", b"yes\n"):
                 verify_quarantine.interact(home, env, (command,), [(b"Type yes", reply)])

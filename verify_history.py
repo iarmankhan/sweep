@@ -40,6 +40,16 @@ def check_history(home):
     empty = json.loads(subprocess.check_output([BIN, "history", "--json"], env=hidden))
     assert empty["sessions"] == [] and empty["deletions"] == []
 
+    # Split a UTF-8 scalar across the 64 KiB read boundary in a log that
+    # exceeds the whole-file limit. Preserve a final unterminated record.
+    tail = b"\nignored\nt2\ttrash\t4\tok\t/latest"
+    suffix = "雪".encode() + b"x" * (65536 - 2 - len(tail))
+    with audit.open("wb") as stream:
+        stream.seek(17 * 1024 * 1024)
+        stream.write(b"\nt1\ttrash\t4\tok\t/" + suffix + tail)
+    recent = json.loads(history("--json", "--limit", "2"))["deletions"]
+    assert [row["path"] for row in recent] == ["/latest", "/" + suffix.decode()]
+
     # Ignore non-regular inputs without following a link or blocking on a pipe.
     ops.rename(home / "target")
     ops.symlink_to(home / "target")

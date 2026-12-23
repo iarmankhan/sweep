@@ -18,6 +18,18 @@ On a macOS 15 GitHub runner, both commands found the expected paths in every tim
 
 This comparison includes process startup and path discovery on generated projects. It does not measure deleting files, interactive use or a full Mac cleanup. Discovery rules differ outside these fixtures.
 
+## Looking up recent deletions on Linux
+
+This test runs both CLIs with `history --json --limit 20` against generated deletion logs and empty session logs. It checks the newest 20 paths independently and compares the entire parsed JSON response in every round. These are Linux x86-64 medians over 11 measured rounds after warmup, alternating command order.
+
+| Log rows | Sweep | Mole |
+| ---: | ---: | ---: |
+| 100 | 0.728 ms | 26.532 ms |
+| 75,000 | 0.748 ms | 26.277 ms |
+| 310,000 | 0.737 ms | 25.851 ms |
+
+[Raw history samples](benchmarks/history-linux-x86_64.csv) · [Benchmark script](benchmark.py)
+
 ## Trying the Mole command interface
 
 [Download the 0.3.0 RC 7 prerelease](https://github.com/iarmankhan/sweep/releases/tag/v0.3.0-rc.7) for Apple silicon or Linux. It includes `mo` and `mole` entry points, a Blood-themed menu, live status, multi-path JSON Lines analysis and reversible project cleanup. It runs without a Mole installation. Homebrew v0.2.0 predates these changes.
@@ -146,6 +158,7 @@ git clone https://github.com/tw93/Mole.git reference
 git -C reference checkout --detach e1180cc9e61de3461f4179e51d8da640848784bc
 scripts/verify-mole.sh reference  # requires bats-core
 python3 benchmark.py --mole reference > samples.csv
+python3 benchmark.py --mole reference --history > history.csv
 # On macOS with the Go toolchain requested by reference/go.mod
 if [ "$(uname)" = Darwin ]; then
   (cd reference && go build -mod=readonly -o ../.blood/analyze-go ./cmd/analyze)

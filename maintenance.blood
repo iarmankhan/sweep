@@ -49,7 +49,23 @@ priv fn manage_package(command: str, preview: bool) -> u8 needs { std.sys.Proces
     let brew = join(prefix, "bin/brew")
     if answer("Run ${terminal_path(brew)} ${action} ${formula}? Type yes to continue > ")? != "yes" { return 0 }
     if (invoke([brew.clone(), "--cellar", formula.clone()]) ?? "") != cellar { return refuse("Homebrew could not verify the formula cellar") }
-    if invoke([brew, action.clone(), formula]).is_none() { return refuse("Homebrew ${action} failed") }
+    let cmd = std.sys.command(brew)
+    std.sys.arg(mut cmd, action)
+    std.sys.arg(mut cmd, formula)
+    let result = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => { return refuse("could not run Homebrew ${action}") },
+    }
+    if result.status != (std.sys.Exit.Code { code: 0 }) {
+        // A failed upgrade may also mention an already-installed version.
+        // Preserve the actual error, including tools that write it to stdout.
+        for stream in [result.stderr, result.stdout] {
+            let end = if stream.len() > 4096 { stream.floor_char_boundary(4096) } else { stream.len() }
+            for line in stream[..end].lines() {
+                if !line.trim().is_empty() { std.sys.Stdio.eprintln(terminal_path(line)) }
+            }
+        }
+        return refuse("Homebrew ${action} failed")
+    }
     std.sys.Stdio.write_out("Homebrew ${action} completed.\n")?
     0
 }
