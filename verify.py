@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import termios
+import time
 
 BIN = Path(__file__).resolve().with_name("sweep")
 
@@ -447,6 +448,47 @@ def overview(home):
     data = json.loads(subprocess.check_output([BIN, "analyze", "--json"], cwd=home, env=dict(HOME=str(home))))
     assert data["overview"] and data["path"] == "/" and data["total_size"] == 6 and data["total_files"] == 2
     assert {e["name"]: e["size"] for e in data["entries"]} == {"Home": 3, "User Library": 3, "System Logs": 3}
+
+    # Mole's hidden-space rows live inside the already measured parents.
+    downloads = home / "Downloads"
+    old = time.time() - 100 * 86400
+    put(downloads / ".hidden", b"hidden")
+    put(downloads / "recent/old-child", b"old")
+    put(downloads / "fresh", b"new")
+    for item in [downloads / ".hidden", downloads / "recent/old-child"]:
+        os.utime(item, (old, old))
+    cmd = [BIN, "analyze", "--json"]
+    recent = json.loads(subprocess.check_output(cmd, cwd=home, env=dict(HOME=str(home))))
+    assert not any(row["path"] == str(downloads) for row in recent["entries"])
+
+    loose = downloads / "loose"
+    put(loose, b"x" * 4096)
+    os.link(loose, downloads / "alias")
+    os.link(loose, downloads / ".hidden-alias")
+    os.utime(loose, (old, old))
+    first, second = downloads / "first", downloads / "second"
+    shared = first / "child"
+    put(shared, b"x" * 8192)
+    second.mkdir()
+    os.link(shared, second / "alias")
+    for folder in (first, second):
+        os.utime(folder, (old, old))
+    groups = home / "Library/Group Containers"
+    for label in ("Z.dev.orbstack", "A.dev.orbstack", "invalid.dev.orbstack.more"):
+        put(groups / label / "data/disk", b"vm")
+    put(home / "Library/Developer/Xcode/DerivedData/artifact", b"x")
+    before = snapshot(home)
+    result = json.loads(subprocess.check_output(cmd, cwd=home, env=dict(HOME=str(home))))
+    insights = [row for row in result["entries"] if row["insight"]]
+    aged, = [row for row in insights if row["path"] == str(downloads)]
+    folder_bytes = sum(p.stat().st_blocks * 512 for p in (first, second, shared))
+    assert aged["name"] == "Old Downloads (90d+)" and not aged["cleanable"]
+    assert aged["size"] == min(loose.stat().st_blocks * 512, 4096) + (folder_bytes + 1023) // 1024 * 1024
+    orb, = [row for row in insights if row["name"] == "OrbStack Data"]
+    assert orb["path"] == str(groups / "A.dev.orbstack/data") and not orb["cleanable"]
+    assert any(row["name"] == "Xcode DerivedData" and row["cleanable"] for row in insights)
+    assert result["total_size"] == sum(row["size"] for row in result["entries"] if not row["insight"])
+    assert snapshot(home) == before
 
 
 def slim(root):

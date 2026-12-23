@@ -378,6 +378,19 @@ uint64_t sweep_modified(uint64_t dir) {
     return (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
 }
 
+// Match time.Now().AddDate(0, 0, -90) in Mole's Old Downloads insight.
+// Re-resolve DST for the earlier local date, retaining subsecond precision.
+uint64_t sweep_download_cutoff(void) {
+    struct timespec now;
+    struct tm local;
+    if (clock_gettime(CLOCK_REALTIME, &now) || !localtime_r(&now.tv_sec, &local)) return 0;
+    local.tm_mday -= 90;
+    local.tm_isdst = -1;
+    time_t cutoff = mktime(&local);
+    if (cutoff <= 0 || (uint64_t)cutoff > (UINT64_MAX - now.tv_nsec) / 1000000000) return 0;
+    return (uint64_t)cutoff * 1000000000 + now.tv_nsec;
+}
+
 uint64_t sweep_clock_ms(void) {
     struct timespec t;
     if (clock_gettime(CLOCK_MONOTONIC, &t)) return 0;

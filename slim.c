@@ -26,6 +26,17 @@ static int archive_matches(const struct stat *st, const uint64_t *stamp) {
         (uint64_t)c.tv_sec == stamp[4] && (uint64_t)c.tv_nsec == stamp[5];
 }
 
+int32_t sweep_installer_current(uint64_t dir, const uint8_t *name, size_t len,
+                                uint64_t size, const uint64_t *stamp, size_t count) {
+    if (count < 6 || !len || len > NAME_MAX || memchr(name, '/', len) || memchr(name, 0, len)) return 0;
+    char leaf[NAME_MAX + 1];
+    memcpy(leaf, name, len);
+    leaf[len] = 0;
+    struct stat st;
+    return !fstatat(dirfd((DIR *)(uintptr_t)dir), leaf, &st, AT_SYMLINK_NOFOLLOW) &&
+           archive_matches(&st, stamp) && (uint64_t)st.st_size == size;
+}
+
 // An installer may be replaced or evicted while the picker is open. Check
 // before openat to avoid hydration and again on the fd before reading.
 static int open_header(uint64_t dir, const uint8_t *name, size_t len, const uint64_t *expected) {

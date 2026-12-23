@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+// Adapted from Mole e1180cc cmd/analyze/insights.go. Only visible immediate
+// children of Downloads are age-filtered. Once a folder qualifies its entire
+// same-volume subtree contributes, including fresh and hidden contents.
+priv fn add_aged_bytes(amount: u64, mut total: u64, mut report: Report) {
+    if amount > 18446744073709551615u64 - total { report.errors += 1 }
+    else { total += amount }
+}
+
+priv fn aged_download(meta: Vec<u64>, loose: bool, mut scan: AnalysisScan, mut report: Report) {
+    // Mole measures loose files and the grouped du operands independently.
+    if meta[6] > 1 && !scan.seen.insert("${loose}:${meta[8]}:${meta[7]}") { return }
+    if !loose {
+        add_aged_bytes(meta[5], mut scan.aged_folders, mut report)
+        return
+    }
+    let bytes = if meta[5] < meta[1] { meta[5] } else { meta[1] }
+    if bytes == 0 || (meta[10] != 0 && !scan.seen.insert("clone:${meta[8]}:${meta[10]}")) { return }
+    add_aged_bytes(bytes, mut scan.aged_loose, mut report)
+}
+
+priv fn overview_insight(child: u64, target: str, name: str, size: u64, partial: bool,
+                         mut scan: AnalysisScan, mut report: Report) needs { Directory } {
+    let relative = target[scan.home.len()+1..]
+    let state = if partial { "partial" } else { "complete" }
+    if relative.starts_with("Library/Group Containers/") && relative.ends_with("dev.orbstack/data") {
+        // Mole takes only the first sorted glob match. Directory enumeration
+        // is not ordered, so keep the smallest matching path until the end.
+        if relative["Library/Group Containers/".len()..relative.len()-5].contains("/") { return }
+        if scan.orb is .Some(previous) { if previous.path.cmp(target) != .Greater { return } }
+        scan.orb = .Some(Entry { name: "OrbStack Data", path: target.clone(), size: size, is_dir: true,
+            insight: true, scan_status: state })
+        return
+    }
+    let title = insight_name(relative)
+    let bytes = size
+    if relative == "Downloads" {
+        title = "Old Downloads (90d+)"
+        // du -sk rounds the grouped allocated-byte total up to a KiB.
+        let padding = (1024 - scan.aged_folders%1024)%1024
+        if scan.aged_folders > 18446744073709551615u64 - padding ||
+            scan.aged_loose > 18446744073709551615u64 - padding - scan.aged_folders {
+            report.errors += 1
+            return
+        }
+        bytes = scan.aged_loose + scan.aged_folders + padding
+    }
+    if title.is_empty() || (bytes == 0 && !partial) { return }
+    scan.entries.push(Entry { name: title, path: target.clone(), size: bytes, is_dir: true, insight: true,
+        cleanable: !partial && relative != "Downloads" && cleanable_entry(child, target, name), scan_status: state })
+}

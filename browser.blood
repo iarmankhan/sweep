@@ -76,7 +76,14 @@ priv fn browse_draw(path: str, report: Report, mut view: BrowseView) needs { Dir
     let status = if report.errors == 0 { "" } else { "  partial scan" }
     if view.selected.len() > 0 { status.push("  ${view.selected.len()} selected, ${display_size(view.selected_bytes)}") }
     out.push("${display_size(report.bytes)}  /  ${count} entries  /  ${order}${hidden}${status}\n\n")
-    view.page = if height > 7 { height-7 } else { 1 }
+    let fixed = 7u64
+    for hint in report.overview_hints {
+        if height > fixed+1 && width > hint.len() {
+            out.push("${hint}\n")
+            fixed += 1
+        }
+    }
+    view.page = if height > fixed { height-fixed } else { 1 }
     let start = view.cursor / view.page * view.page
     let end = if start + view.page > count { count } else { start + view.page }
     if count == 0 { out.push("  No matching entries\n") }

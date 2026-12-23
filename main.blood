@@ -44,6 +44,7 @@ pub extern service Directory {
     fn clean_summary(home: u64, count: u64) -> i32 = "sweep_clean_summary"
     fn debug_log(home: u64, items: u64, bytes: u64, errors: u64, preview: i32) -> i32 = "sweep_debug_log"
     fn cwd_valid() -> i32 = "sweep_cwd_valid"
+    fn download_cutoff() -> u64 = "sweep_download_cutoff"
     fn clock_ms() -> u64 = "sweep_clock_ms"
     fn menu_state(state: i32) = "sweep_menu_state"
     fn menu_key() -> i32 = "sweep_menu_key"
@@ -62,6 +63,7 @@ pub extern service Directory {
     fn slim_stage(app: [u8], base: [u8], id: [u8], mut out: [u8]) -> i64 = "sweep_slim_stage"
     fn slim_thin(dir: u64, name: [u8], fd: i32, start: u64, size: u64) -> i32 = "sweep_slim_thin"
     fn slim_finish(app: [u8], stage: [u8], id: [u8], commit: i32) -> i32 = "sweep_slim_finish"
+    fn installer_current(dir: u64, name: [u8], size: u64, expected: [u64]) -> i32 = "sweep_installer_current"
     fn installer_archive(dir: u64, name: [u8], expected: [u64]) -> i32 = "sweep_installer_archive"
     fn slim_open(dir: u64, name: [u8]) -> i32 = "sweep_slim_open"
     fn slim_read(fd: i32, offset: u64, mut buf: [u8]) -> i64 = "sweep_slim_read"
@@ -94,6 +96,7 @@ priv struct Report {
     identities: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>(),
     review_only: Vec<str> = [],
     incomplete_review: bool = false,
+    overview_hints: Vec<str> = [],
     mode: str,
     bytes: u64 = 0,
     items: Vec<Item> = [],
@@ -236,7 +239,7 @@ priv fn protected(name: str, top: bool) -> bool {
 }
 
 @derive(Copy)
-priv enum Task { Discover, Size, Candidate, Nested(u64), Activity(u64), Apps, Installer(u64, bool), Large(u64), Caches(u64) }
+priv enum Task { Discover, Size, Candidate, Nested(u64), Activity(u64), Apps, Installer(u64, bool, u64), Large(u64), Caches(u64) }
 
 // Keep terminal controls and directional overrides out of human output.
 pub fn terminal_path(path: str) -> str {
@@ -267,7 +270,7 @@ priv fn walk(dir: u64, path: str, task: Task, depth: u64, mut report: Report) ->
     // Mole searches six levels for targets. Once selected, inspect the
     // complete subtree so nested protected files still disqualify a move.
     if report.mode == "purge" && task is .Discover && depth >= 6 { return .Some(0) }
-    let checking = task is .Installer(_, true) || report.mode == "purge" || report.mode == "inactive"
+    let checking = task is .Installer(_, true, _) || report.mode == "purge" || report.mode == "inactive"
     let device = if checking { Directory.device(dir) } else { 0u64 }
     if checking && (device == 0 || (depth == 0 && Directory.local(dir) != 1)) {
         problem(path, mut report)
@@ -275,16 +278,17 @@ priv fn walk(dir: u64, path: str, task: Task, depth: u64, mut report: Report) ->
     }
     let project_scope = depth > 0 || (report.mode == "purge" && task is .Discover &&
         (project_container(dir, ".", device, Directory.clock_ms()+1000, true) ?? false))
-    let fields = if task is .Installer(_, _) { 14u64 } else if installed != 0 { 12u64 } else if report.mode == "purge" && task is .Discover { 9u64 } else if report.mode == "inactive" { 3u64 } else { 2u64 }
+    let fields = if task is .Installer(_, _, _) { 14u64 } else if installed != 0 { 12u64 } else if report.mode == "purge" && task is .Discover { 9u64 } else if report.mode == "inactive" { 3u64 } else { 2u64 }
     let total: u64 = 0
     loop {
         if task is .Activity(limit) {
             if Directory.clock_ms() >= limit { problem(path, mut report); return .None }
         }
+        if task is .Installer(_, true, deadline) && Directory.clock_ms() >= deadline { return .None }
         let n = Directory.next(dir, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, fields))
         if n == 0 { break }
         if n < 0 {
-            if task is .Installer(_, true) {
+            if task is .Installer(_, true, _) {
                 if n == -3 { break }
                 if n == -4 { continue }
             }
@@ -308,12 +312,12 @@ priv fn walk(dir: u64, path: str, task: Task, depth: u64, mut report: Report) ->
         if meta[0] == 0 { continue }
         let size = meta[1]
         if meta[0] == 2 {
-            if task is .Discover | .Apps | .Installer(_, _) | .Large(_) && (git_entry(name) || name == ".sweep-quarantine") { continue }
+            if task is .Discover | .Apps | .Installer(_, _, _) | .Large(_) && (git_entry(name) || name == ".sweep-quarantine") { continue }
             // Match Mole's purge prune list. Continue inspecting protected
             // descendants once a candidate has been selected.
             if report.mode == "purge" && task is .Discover &&
                 (name == "Library" || name == "Applications" || name == ".Trash") { continue }
-            if task is .Installer(limit, _) {
+            if task is .Installer(limit, _, _) {
                 if depth + 1 >= limit || (device != 0 && meta[8] != device) { continue }
             }
             let child_path = join(path, name)
@@ -369,7 +373,7 @@ priv fn walk(dir: u64, path: str, task: Task, depth: u64, mut report: Report) ->
                 .Size => .Size,
                 .Caches(_) => planned,
                 .Apps => if suffix_matches(name, ".app") { .Size } else { .Apps },
-                .Installer(_, defaults) => if !defaults && (suffix_matches(name, ".pkg") || suffix_matches(name, ".mpkg")) { .Size } else { task },
+                .Installer(_, defaults, _) => if !defaults && (suffix_matches(name, ".pkg") || suffix_matches(name, ".mpkg")) { .Size } else { task },
                 .Large(_) | .Activity(_) => task,
                 // Only top-level tool caches are exempt from the mtime test.
                 // Keep walking them for protected repositories and keypairs.
@@ -395,7 +399,7 @@ priv fn walk(dir: u64, path: str, task: Task, depth: u64, mut report: Report) ->
                 .Discover | .Apps | .Caches(_) => continue,
                 .Large(minimum) if size < minimum => continue,
                 .Large(_) => report.items.push(Item { path: join(path, name), bytes: size }),
-                .Installer(_, defaults) => {
+                .Installer(_, defaults, _) => {
                     if defaults && !mac_installer(name) && !suffix_matches(name, ".zip") { continue }
                     if path.contains("/Library/Mobile Documents/") && suffix_matches(name, ".zip") { continue }
                     let identity: Vec<u64> = [meta[8],meta[7],meta[9],meta[10],meta[11],meta[12],meta[5]]

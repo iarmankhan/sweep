@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 namespace sweep
 
-priv const USAGE: str = "Sweep 0.3.0-rc.16  •  developer disk tools\nUsage: sweep COMMAND [OPTIONS]\nWith the optional mo alias: mo clean -n, mo slim -n, mo purge -n, mo analyze, mo history, mo optimize -n\n\n  sweep status [PATH]           live system metrics or --watch\n  sweep analyze [ROOT]          overview or rank children by size\n  sweep browse ROOT             drill down into directories by number\n  sweep scan ROOT               find project artifacts (alias purge)\n  sweep clean [HOME]            preview known tool caches\n  sweep installer [ROOT]        locate installer packages\n  sweep apps [ROOT]             measure .app bundles\n  sweep large ROOT [MiB]        files at least 100 MiB by default\n  sweep purge [-n] [--paths]    preview configured project roots\n  sweep uninstall --list        inventory apps without removing them\n  sweep slim -n                 estimate Intel slices in universal apps\n  sweep optimize [-n]           review macOS cache resets\n  sweep touchid status          inspect sudo policy on macOS\n  sweep update | remove [-n]    manage a Homebrew installation\n  sweep completion SHELL        print bash, zsh or fish completions\n  sweep history [--limit N]     read Mole logs or --receipts\n  sweep quarantine PATH         preview moving one eligible artifact\n  sweep restore RECEIPT         preview recovery\n  sweep trash RECEIPT           hand off to Trash on macOS\n\nUse --json for inventories and history, --debug for scan paths.\n-n and --dry-run preview changes. Only explicit move commands accept --apply. Purge --yes uses quarantine unless --permanent is explicit.\n"
+priv const USAGE: str = "Sweep 0.3.0-rc.17  •  developer disk tools\nUsage: sweep COMMAND [OPTIONS]\nWith the optional mo alias: mo clean -n, mo slim -n, mo purge -n, mo analyze, mo history, mo optimize -n\n\n  sweep status [PATH]           live system metrics or --watch\n  sweep analyze [ROOT]          overview or rank children by size\n  sweep browse ROOT             drill down into directories by number\n  sweep scan ROOT               find project artifacts (alias purge)\n  sweep clean [HOME]            preview known tool caches\n  sweep installer [ROOT]        locate installer packages\n  sweep apps [ROOT]             measure .app bundles\n  sweep large ROOT [MiB]        files at least 100 MiB by default\n  sweep purge [-n] [--paths]    preview configured project roots\n  sweep uninstall --list        inventory apps without removing them\n  sweep slim -n                 estimate Intel slices in universal apps\n  sweep optimize [-n]           review macOS cache resets\n  sweep touchid status          inspect sudo policy on macOS\n  sweep update | remove [-n]    manage a Homebrew installation\n  sweep completion SHELL        print bash, zsh or fish completions\n  sweep history [--limit N]     read Mole logs or --receipts\n  sweep quarantine PATH         preview moving one eligible artifact\n  sweep restore RECEIPT         preview recovery\n  sweep trash RECEIPT           hand off to Trash on macOS\n\nUse --json for inventories and history, --debug for scan paths.\n-n and --dry-run preview changes. Only explicit move commands accept --apply. Purge --yes uses quarantine unless --permanent is explicit.\n"
 
 // None is a scan failure. Zero means an optional installer location was skipped.
 priv fn inventory_directory(parent: u64, path: str, task: Task) -> Option<u64> needs { Directory } {
-    if task is .Installer(_, true) {
+    if task is .Installer(_, true, _) {
         let handle: Vec<u64> = [0]
         if Directory.installer_open(parent, path, mut handle.items.slice_mut(0, 1)) < 0 { return .None }
         return .Some(handle[0])
@@ -198,15 +198,18 @@ priv fn inventory(command: str, opts: Options) -> u8 needs { std.sys.Env, std.sy
         }
         return 0
     }
+    let deadline = 0u64
     let installer_depth = 128u64
     if command == "installer" && defaults {
+        let .Some(limit) = installer_deadline() else { return usage_error("invalid MOLE_TIMEOUT_DISK_VERIFY_SEC") }
+        deadline = limit
         let setting = std.sys.Env.var("MOLE_INSTALLER_SCAN_MAX_DEPTH") ?? ""
         installer_depth = if setting.is_empty() { 2u64 } else { positive(setting) }
         if installer_depth == 0 || installer_depth > 128 { return usage_error("installer scan depth must be 1 to 128") }
     }
     let report = if command == "clean" && defaults {
         clean_inventory(roots[0], protected_paths, debug, opts.preview || json)
-    } else { combined(roots, command, defaults, debug, include_empty, installer_depth) }
+    } else { combined(roots, command, defaults, debug, include_empty, installer_depth, deadline) }
     if command == "uninstall" {
         let prefixes = Map.new<str, str>()
         let apps = app_inventory(report, opts, mut prefixes)
@@ -261,6 +264,21 @@ priv fn inventory(command: str, opts: Options) -> u8 needs { std.sys.Env, std.sy
     if command == "purge" && opts.preview && !json {
         std.sys.Stdio.write_out("DRY RUN MODE  No project files will be moved.\n")?
     }
+    if defaults && command == "installer" {
+        let .Some(base) = home_path() else { return usage_error("invalid HOME") }
+        let .Some(rules) = configured_paths(base, true) else { return refuse("cannot verify protection rules") }
+        for i in 0..report.items.len() {
+            if Directory.clock_ms() >= deadline { break }
+            let path = report.items[i].path
+            let parent = path[..path.len()-basename(path).len()-1]
+            if !installer_folder(base, parent) || excluded(path, rules) { report.items[i].review_only = true }
+        }
+        let status = installer_status(report, deadline)
+        if status != 0 {
+            if json { output(Report { mode: "installer", errors: 1 }, true, false)? }
+            return status
+        }
+    }
     if command == "installer" && !json {
         if opts.preview { std.sys.Stdio.write_out("DRY RUN MODE  No installers will be moved.\n")? }
         if report.items.is_empty() && report.errors == 0 {
@@ -273,12 +291,6 @@ priv fn inventory(command: str, opts: Options) -> u8 needs { std.sys.Env, std.sy
     }
     if defaults && command == "installer" {
         let .Some(base) = home_path() else { return usage_error("invalid HOME") }
-        let .Some(rules) = configured_paths(base, true) else { return refuse("cannot verify protection rules") }
-        for i in 0..report.items.len() {
-            let path = report.items[i].path
-            let parent = path[..path.len()-basename(path).len()-1]
-            if !installer_folder(base, parent) || excluded(path, rules) { report.items[i].review_only = true }
-        }
         if !json && (opts.preview || std.os.macos()) && Directory.terminal() == 1 && Directory.menu_screen() != 0 {
             return select_installers(report, base, opts.preview)?
         }

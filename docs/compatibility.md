@@ -18,6 +18,11 @@ After building from source, run these commands from the checkout. The parenthese
 )
 ```
 
+## Changes after RC 16
+
+- `analyze` now shows Old Downloads (90d+) and OrbStack Data in the overview. The old-downloads estimate includes allocated directory blocks, so it can exceed the sum of logical file lengths. These hints never add to the total or become deletion targets.
+- Default installer discovery rechecks file identity before displaying results. If a location fails or a candidate changes during discovery, the list is withheld. The default 30-second budget can be set with `MOLE_TIMEOUT_DISK_VERIFY_SEC`. A timeout exits with status 124. Sweep checks between filesystem calls, so a blocked call can delay that exit.
+
 ## Changes after RC 15
 
 - Optimization checks now honor path rules in `whitelist_optimize` and the older `whitelist_checks` file, including after confirmation. A legacy `system_maintenance` opt-out still protects DNS refresh. The editor accepts both task names and paths.

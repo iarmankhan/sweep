@@ -29,6 +29,7 @@ priv struct AnalysisScan {
     entries: Vec<Entry> = [],
     batch_enabled: bool = false, batch_used: bool = false,
     explicit: bool = false, details: bool = false, measured: u64 = 0,
+    old_tree: bool = false, aged_loose: u64 = 0, aged_folders: u64 = 0, orb: Option<Entry> = .None,
     seen: Set<str> = Set.new<str>(), large: Vec<FileEntry> = [],
 }
 
@@ -138,7 +139,11 @@ priv fn analysis_walk(dir: u64, path: str, device: u64, depth: u64, track_large:
     let preview_trash = report.mode == "trash_preview"
     let trash = preview_trash || report.mode == "trash_size"
     let browser_files = depth == 0 && report.mode == "browse" && scan.details && basename(path) == "Downloads"
-    let fields = if browser_files { 16u64 } else if scan.details { 11u64 } else { 2u64 }
+    let downloads = !scan.explicit && report.mode == "analyze" && depth == 1 && path == join(scan.home, "Downloads")
+    let cutoff = if downloads { Directory.download_cutoff() } else { 0u64 }
+    if downloads && cutoff == 0 { report.errors += 1 }
+    let fields = if browser_files || downloads { 16u64 } else if scan.details { 11u64 }
+        else if scan.old_tree { 9u64 } else { 2u64 }
     // Every recursive walk owns its cursor. Keep the top-level and
     // actionable browser metadata on the individual stat path.
     let bulk = scan.batch_enabled && depth > 0 && fields == 11
@@ -158,11 +163,13 @@ priv fn analysis_walk(dir: u64, path: str, device: u64, depth: u64, track_large:
         if n == 0 { break }
         if !scan.explicit { scan.remaining -= 1 }
         if n < 0 { report.errors += 1; if n == -2 { break }; continue }
-        if meta[0] == 0 || (trash && (meta[0] == 3 || meta[8] != device)) { continue }
+        if meta[0] == 0 || (downloads && meta[0] == 3) || (trash && (meta[0] == 3 || meta[8] != device)) { continue }
         let name = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
             std.Malformed { .. } => { report.errors += 1; continue },
         }
         // Keep logical Sweep sizes separate from Mole’s allocated, deduplicated bytes.
+        let aged = downloads && !name.starts_with(".") && meta[8] == device &&
+            (meta[11] < cutoff/1000000000 || (meta[11] == cutoff/1000000000 && meta[12] < cutoff%1000000000))
         let before = scan.measured
         let errors = report.errors
         let cleanable = false
@@ -192,19 +199,19 @@ priv fn analysis_walk(dir: u64, path: str, device: u64, depth: u64, track_large:
             }
             let target = join(path, name)
             if !trash && scan.details && depth == 0 { cleanable = cleanable_entry(child, target, name) }
+            if aged { scan.old_tree = true }
+            if scan.old_tree { add_aged_bytes(meta[5], mut scan.aged_folders, mut report) }
             size = analysis_walk(child, target, device, depth+1, track_large && !folded_directory(path, name), mut scan, mut report)
-            if !scan.explicit && report.mode == "analyze" && size > 0 && target.starts_with(join(scan.home, "")) {
-                let title = insight_name(target[scan.home.len()+1..])
-                if !title.is_empty() {
-                    scan.entries.push(Entry { name: title, path: target.clone(), size: size, is_dir: true, insight: true,
-                        scan_status: if errors == report.errors { "complete" } else { "partial" } })
-                }
+            if aged { scan.old_tree = false }
+            if !scan.explicit && report.mode == "analyze" && target.starts_with(join(scan.home, "")) {
+                overview_insight(child, target, name, size, errors != report.errors, mut scan, mut report)
             }
         } else {
             // Report the link itself. Never inspect a target, even to determine
             // whether the target is a directory. Only regular files count.
             let link = meta[0] == 3
             if !link { report.files += 1 }
+            if aged || scan.old_tree { aged_download(meta, aged, mut scan, mut report) }
             if scan.details && (link || meta[6] <= 1 || scan.seen.insert("${meta[8]}:${meta[7]}")) &&
                 (meta[10] == 0 || scan.seen.insert("clone:${meta[8]}:${meta[10]}")) {
                 let charge = if fields == 11 && !link { meta[9] } else { size }
@@ -260,6 +267,7 @@ priv fn overview_browse(base: str, top: Report) -> u8 needs { Directory, std.sys
             report.bytes = analysis_walk(dir, path, device, 0, false, mut scan, mut report)
             rank(mut report)
         }
+        for hint in report.overview_hints { std.sys.Stdio.write_out("${hint}\n")? }
         output(report, false, true)?
         let choice = answer("Directory number  /  b back  /  q quit  > " )?
         if choice == "q" || choice.is_empty() { return 0 }
@@ -306,6 +314,15 @@ priv fn overview_scan(base: str, debug: bool, mut scan: AnalysisScan) -> Report 
         report.bytes += size
         report.items.push(Item { path: path.clone(), is_dir: true, bytes: size, partial: errors != report.errors })
     }
+    // Keep summary hints outside the numbered, selectable paths.
+    for entry in scan.entries {
+        if entry.name == "Old Downloads (90d+)" {
+            report.overview_hints.push("${entry.name}  ~${display_size(entry.size)}")
+        }
+    }
+    if scan.orb is .Some(orb) && orb.size > 0 {
+        report.overview_hints.push("OrbStack Data  ${display_size(orb.size)}")
+    }
     rank(mut report)
     report
 }
@@ -316,6 +333,7 @@ priv fn analyze_overview(json: bool, debug: bool, preview: bool) -> u8 needs { D
     let scan = AnalysisScan { home: base.clone(), deadline: start + 15000 }
     let report = overview_scan(base, debug, mut scan)
     let entries = scan.entries
+    if scan.orb is .Some(orb) && (orb.size > 0 || orb.scan_status != "complete") { entries.push(orb.clone()) }
     for item in report.items {
         entries.push(Entry { name: overview_name(item.path, base), path: item.path.clone(), size: item.bytes,
             is_dir: true, scan_status: if item.partial { "partial" } else { "complete" } })
@@ -334,7 +352,7 @@ priv fn analyze_overview(json: bool, debug: bool, preview: bool) -> u8 needs { D
             return browser("", base, report, preview)?
         }
         for e in entries {
-            let marker = if e.insight { " (included in total)" } else { "" }
+            let marker = if e.name == "Old Downloads (90d+)" { " (estimate, folders use allocated bytes)" } else if e.insight { " (included in total)" } else { "" }
             std.sys.Stdio.write_out("${display_size(e.size)}  ${e.name}${marker}  ${terminal_path(e.path)}\n")?
         }
         if report.errors > 0 { std.sys.Stdio.eprintln("sweep: incomplete overview. Some paths exceeded limits or could not be read") }

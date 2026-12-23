@@ -245,21 +245,23 @@ priv fn rank(mut report: Report) {
     }
 }
 
-priv fn combined(roots: Vec<str>, mode: str, optional: bool, debug: bool, include_empty: bool, installer_depth: u64) -> Report needs { Directory, std.sys.Stdio } {
+priv fn combined(roots: Vec<str>, mode: str, optional: bool, debug: bool, include_empty: bool, installer_depth: u64, deadline: u64) -> Report needs { Directory, std.sys.Stdio } {
     let report = Report { mode: mode.clone() }
     let seen = Set.new<str>()
     for root in roots {
+        if mode == "installer" && optional && Directory.clock_ms() >= deadline { return report }
         if debug { std.sys.Stdio.eprintln("sweep: checking ${terminal_path(root)}") }
         if optional && mode != "installer" && Directory.probe(root) == 0 { continue }
         let task: Task = match mode {
             "purge" => .Discover,
-            "installer" => .Installer(installer_depth, optional),
+            "installer" => .Installer(installer_depth, optional, deadline),
             "apps" | "uninstall" => .Apps,
             "clean" => .Caches(root.len() + if root.ends_with("/") { 0u64 } else { 1u64 }),
             _ => { problem(root, mut report); return report },
         }
         let part = collect(root, mode, task)
         report.errors += part.errors
+        if mode == "installer" && optional && report.errors > 0 { return report }
         for item in move part.items {
             if mode == "purge" && !include_empty && item.bytes == 0 { continue }
             if !seen.insert(item.path.clone()) { continue }

@@ -172,8 +172,14 @@ def verify_installer_index(home):
     cloud.parent.mkdir(parents=True)
     cloud.write_bytes(b"not a directory")
     result = subprocess.run([BINARY, "installer", "-n", "--json"], env=env, capture_output=True)
-    assert result.returncode == 1 and json.loads(result.stdout)["errors"] > 0
+    partial = json.loads(result.stdout)
+    assert result.returncode == 1 and partial["errors"] > 0 and not partial["items"] and partial["bytes"] == 0
+    assert b"Installer scan incomplete" in result.stderr
     cloud.unlink()
+    expired = subprocess.run([BINARY, "installer", "-n"], env=dict(env, MOLE_TIMEOUT_DISK_VERIFY_SEC="0"),
+                             capture_output=True, timeout=5)
+    assert expired.returncode == 124 and b"Installer scan timed out" in expired.stderr
+    assert b"app [1].zip" not in expired.stdout and b"No installer files" not in expired.stdout
     cloud.mkdir()
     (cloud / "cloud.iso").write_bytes(b"cloud")
     (cloud / "archive.zip").write_bytes((downloads / "app [1].zip").read_bytes())

@@ -1,6 +1,47 @@
 // SPDX-License-Identifier: GPL-3.0-only
 namespace sweep
 
+// Mole takes the integer seconds from the shared installer scan budget.
+priv fn installer_deadline() -> Option<u64> needs { Directory, std.sys.Env } {
+    let value = std.sys.Env.var("MOLE_TIMEOUT_DISK_VERIFY_SEC") ?? ""
+    let now = Directory.clock_ms()
+    if value.is_empty() { return .Some(now+30000) }
+    let parts = value.split(".")
+    if parts.len() > 2 || (parts.len() == 2 && decimal_field(parts[1]).is_none()) { return .None }
+    let .Some(seconds) = decimal_field(parts[0]) else { return .None }
+    if seconds > (18446744073709551615u64-now)/1000 { return .None }
+    .Some(now + seconds*1000)
+}
+
+// Reject a stale list before displaying it. Check metadata only, including
+// for iCloud downloads. The Trash plan still repeats its own stricter checks.
+priv fn installer_current(item: Item, stamp: Vec<u64>) -> bool needs { Directory } {
+    let parent = Directory.open(0, picker_parent(item.path))
+    if parent == 0 { return false }
+    defer Directory.close(parent)
+    Directory.installer_current(parent, basename(item.path), item.bytes, stamp) == 1
+}
+
+// A failed producer must never publish an apparently selectable prefix.
+priv fn installer_status(report: Report, deadline: u64) -> u8 needs { Directory, std.sys.Stdio } {
+    let failed = report.errors > 0
+    if !failed {
+        for item in report.items {
+            if Directory.clock_ms() >= deadline { break }
+            if !installer_current(item, report.identities.lookup(item.path) ?? []) {
+                std.sys.Stdio.eprintln("sweep: installer changed since scan: ${terminal_path(item.path)}")
+                failed = true
+                break
+            }
+        }
+    }
+    let expired = Directory.clock_ms() >= deadline
+    if !expired && !failed { return 0 }
+    let reason = if expired { "timed out" } else { "incomplete" }
+    std.sys.Stdio.eprintln("Installer scan ${reason}; no files selected. Check the scan locations and retry mo installer.")
+    if expired { 124 } else { 1 }
+}
+
 // Read the ZIP index and matching local headers through one descriptor. Never extract
 // a member or pass a user-supplied filename through a shell or glob parser.
 priv fn installer_zip(parent: u64, name: str, length: u64, stamp: Vec<u64>) -> bool needs { Directory } {
