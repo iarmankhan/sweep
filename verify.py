@@ -84,7 +84,12 @@ def check(root):
     parent, child = map(json.loads, output.splitlines())
     # Mole charges a hardlinked file once. Existing Sweep totals count both names.
     assert parent["bytes"] == sum(sizes.values())
-    assert parent["total_size"] == parent["bytes"] - sizes[dev / "copy"]
+    links = [dev / "link", dev / "loop", dev / "Rust project/target/link"]
+    link_bytes = sum(min(p.lstat().st_size, p.lstat().st_blocks * 512) for p in links)
+    assert parent["total_size"] == parent["bytes"] - sizes[dev / "copy"] + link_bytes
+    aliases = [e for e in parent["entries"] if e["name"].endswith(" →")]
+    assert {e["path"] for e in aliases} == {str(dev / "link"), str(dev / "loop")}
+    assert not any(e["is_dir"] or e["cleanable"] for e in aliases)
     assert child["total_size"] == sizes[dev / "web"]
     assert next(e for e in child["entries"] if e["name"] == "node_modules")["cleanable"]
     chosen = json.loads(subprocess.check_output([BIN, "analyze", "--json", "missing", "."], cwd=dev,
@@ -112,7 +117,9 @@ def check(root):
     put(archive.parent / "code.JS", b"x" * (1 << 20))
     put(archive.parent / "nested/second.bin", b"y" * (1 << 20))
     put(archive.parent / "node_modules/nested.bin", b"z" * (2 << 20))
-    result = json.loads(subprocess.check_output([BIN, "analyze", archive.parent, "--json"]))
+    single_output = subprocess.check_output([BIN, "analyze", archive.parent, "--json"])
+    assert b'\n  "path":' in single_output
+    result = json.loads(single_output)
     assert result["total_files"] == 4
     assert [f["name"] for f in result["large_files"]] == ["old.bin", "second.bin"]
     assert next(e for e in result["entries"] if e["name"] == "old.bin")["last_access"] == "2023-11-14T22:13:20Z"
@@ -206,6 +213,18 @@ def compare_analyzer(reference, home):
     root = home / "project with spaces"
     put(root / "notes", b"sample")
     put(root / "sources/data", os.urandom(2 << 20))
+    (root / "alias").symlink_to("notes")
+    (root / "sources/broken").symlink_to("absent")
+    # Compare the containing directory's charge. Enumeration order can change
+    # which clone gets the shared bytes. Files remain distinct in total_files.
+    original = root / "sources/clones/original"
+    put(original, os.urandom(64 << 10))
+    if sys.platform == "darwin":
+        subprocess.run(["/bin/cp", "-c", original, original.with_name("copy")], check=True)
+        changed = original.with_name("changed")
+        subprocess.run(["/bin/cp", "-c", original, changed], check=True)
+        with changed.open("r+b") as output:
+            output.write(bytes([original.read_bytes()[0] ^ 1]))
     missing = home / "missing"
     before = snapshot(root)
 
@@ -219,7 +238,7 @@ def compare_analyzer(reference, home):
         assert snapshot(root) == before and not missing.exists()
         # Ignore timings, optional fields and enumeration order.
         return [(row["path"], row["overview"], row["scan_status"], row["total_size"],
-                 row["total_files"], sorted((e["path"], e["is_dir"], e["size"], e["scan_status"])
+                 row["total_files"], sorted((e["path"], e["name"], e["is_dir"], e["size"], e["scan_status"])
                                             for e in row["entries"]),
                  sorted((f["path"], f["size"]) for f in row["large_files"]))
                 for row in (first, last)]

@@ -141,8 +141,8 @@ priv fn skip_analysis_dir(path: str, name: str) -> bool {
 // nested insight rows during that walk, without counting their bytes twice.
 priv fn analysis_walk(dir: u64, path: str, device: u64, depth: u64, track_large: bool, mut scan: AnalysisScan, mut report: Report) -> u64 needs { Directory } {
     let buf = std.bytes.Bytes.zeroed(1024)
-    let meta: Vec<u64> = [0,0,0,0,0,0,0,0,0]
-    let fields = if scan.details { 9u64 } else { 2u64 }
+    let meta: Vec<u64> = [0,0,0,0,0,0,0,0,0,0,0]
+    let fields = if scan.details { 11u64 } else { 2u64 }
     let total = 0u64
     loop {
         if !scan.explicit && (scan.remaining == 0 || Directory.clock_ms() >= scan.deadline) {
@@ -196,11 +196,22 @@ priv fn analysis_walk(dir: u64, path: str, device: u64, depth: u64, track_large:
                 }
             }
         } else {
-            report.files += 1
-            if scan.details && (meta[6] <= 1 || scan.seen.insert("${meta[8]}:${meta[7]}")) {
+            // Report the link itself. Never inspect a target, even to determine
+            // whether the target is a directory. Only regular files count.
+            let link = meta[0] == 3
+            if !link { report.files += 1 }
+            if scan.details && (link || meta[6] <= 1 || scan.seen.insert("${meta[8]}:${meta[7]}")) &&
+                (meta[10] == 0 || scan.seen.insert("clone:${meta[8]}:${meta[10]}")) {
                 let actual = if meta[5] < size { meta[5] } else { size }
                 if scan.measured > 18446744073709551615u64 - actual { report.errors += 1; break }
                 scan.measured += actual
+                if link {
+                    if depth == 0 {
+                        scan.entries.push(Entry { name: "${name} →", path: join(path, name), size: actual,
+                            is_dir: false, scan_status: "complete", last_access: access_time(meta[4]) })
+                    }
+                    continue
+                }
                 if track_large { record_large(path, name, actual, mut scan.large) }
             }
         }
@@ -296,7 +307,7 @@ priv fn analyze_overview(json: bool, debug: bool) -> u8 needs { Directory, std.s
         let result = Analysis { path: "/", overview: true, entries: move entries, total_size: report.bytes,
             total_files: report.files, duration_ms: Directory.clock_ms() - start, scan_status: state,
             mode: "analyze", bytes: report.bytes, errors: report.errors, items: move report.items }
-        std.sys.Stdio.write_out("${std.json.encode(result)}\n")?
+        std.sys.Stdio.write_out("${std.json.encode_pretty(result)}\n")?
     } else {
         std.sys.Stdio.write_out("Disk overview   ${display_size(report.bytes)}   Local folders only\n")?
         if Directory.terminal() == 1 { return overview_browse(base, report)? }
@@ -359,7 +370,8 @@ priv fn analyze(words: Vec<str>, json: bool, debug: bool) -> u8 needs { Director
         let record = Analysis { path: root.clone(), overview: false, entries: move scan.entries, total_size: scan.measured,
             total_files: result.files, duration_ms: Directory.clock_ms() - start, scan_status: state, large_files: move scan.large,
             mode: "analyze", bytes: result.bytes, errors: result.errors, items: move result.items }
-        std.sys.Stdio.write_out("${std.json.encode(record)}\n")?
+        let line = if roots.len() == 1 { std.json.encode_pretty(record) } else { std.json.encode(record) }
+        std.sys.Stdio.write_out("${line}\n")?
     }
     code
 }

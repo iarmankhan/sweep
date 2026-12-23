@@ -15,6 +15,30 @@
 #include <unistd.h>
 #include <time.h>
 
+#ifdef __APPLE__
+#include <sys/attr.h>
+
+// Extended attributes are returned in forkattr order, with 4-byte alignment.
+// Check the file ID as well so a concurrent replacement cannot supply a clone
+// identity for the stat result of a different file.
+static uint64_t shared_clone(int parent, const char *name, const struct stat *st) {
+    struct attrlist attrs = {
+        .bitmapcount = ATTR_BIT_MAP_COUNT,
+        .commonattr = ATTR_CMN_FILEID,
+        .forkattr = ATTR_CMNEXT_CLONEID | ATTR_CMNEXT_EXT_FLAGS,
+    };
+    struct __attribute__((packed, aligned(4))) {
+        uint32_t length;
+        uint64_t file_id, clone_id, flags;
+    } result = {0};
+    if (getattrlistat(parent, name, &attrs, &result, sizeof result,
+                      FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED) ||
+        result.length != sizeof result || result.file_id != st->st_ino ||
+        !(result.flags & EF_SHARES_ALL_BLOCKS)) return 0;
+    return result.clone_id;
+}
+#endif
+
 static int inactive(time_t modified) {
     time_t now = time(NULL);
     return modified > 0 && now > 604800 && modified <= now - 604800;
@@ -76,7 +100,8 @@ void sweep_close(uint64_t dir) {
 }
 
 // Return name length, zero on end, -1 to skip a failed entry or -2 to stop.
-// Metadata slots hold entry type (1 file, 2 directory, 0 other) and logical bytes.
+// Only detailed analysis requests eleven slots. All other callers continue to
+// see links as type 0, including the code that selects cleanup candidates.
 int64_t sweep_next(uint64_t dir, uint8_t *name, size_t cap, uint64_t *meta, size_t count) {
     DIR *stream = (DIR *)(uintptr_t)dir;
     for (;;) {
@@ -99,6 +124,19 @@ int64_t sweep_next(uint64_t dir, uint8_t *name, size_t cap, uint64_t *meta, size
         if (count >= 9) meta[8] = st.st_dev;
         meta[0] = S_ISREG(st.st_mode) ? 1 : S_ISDIR(st.st_mode) ? 2 : 0;
         meta[1] = S_ISREG(st.st_mode) && st.st_size > 0 ? (uint64_t)st.st_size : 0;
+        if (count == 10) meta[9] = st.st_uid == geteuid() && !(st.st_mode & 07022) &&
+            (S_ISDIR(st.st_mode) || (S_ISREG(st.st_mode) && st.st_nlink == 1));
+        if (count == 11) {
+            meta[10] = 0;
+            if (S_ISLNK(st.st_mode)) {
+                meta[0] = 3;
+                meta[1] = st.st_size > 0 ? (uint64_t)st.st_size : 0;
+            }
+#ifdef __APPLE__
+            if (meta[0] == 1 && meta[1] && meta[5])
+                meta[10] = shared_clone(dirfd(stream), s, &st);
+#endif
+        }
         return (int64_t)n;
     }
 }
