@@ -73,10 +73,11 @@ priv fn window_text(ms: u64) -> str {
     "${hours}${minutes}${ms/1000%60}${tail}s"
 }
 
-priv fn cpu_window(raw: str) -> u64 {
+// Positive Go-style durations, bounded by the signed time.Duration range.
+priv fn duration_ns(raw: str) -> u64 {
     let at = if raw.starts_with("+") { 1u64 } else { 0u64 }
     let total = 0u64
-    let limit = 9223372036854u64
+    let limit = 9223372036854775807u64
     while at < raw.len() {
         let start = at
         while at < raw.len() && raw.byte(at) >= 48 && raw.byte(at) <= 57 { at += 1 }
@@ -85,32 +86,52 @@ priv fn cpu_window(raw: str) -> u64 {
                 std.Malformed { .. } => { return 0 }, std.Overflow { .. } => { return 0 },
             }
         }
-        let digits = at - start
-        let fraction = 0u64
-        let divisor = 1u64
+        let integer = at > start
+        let first = at
         if at < raw.len() && raw.byte(at) == 46 {
             at += 1
-            while at < raw.len() && raw.byte(at) >= 48 && raw.byte(at) <= 57 {
-                let digit = raw.byte(at).to_u64() - 48
-                if divisor < 1000000000 { fraction = fraction * 10 + digit; divisor *= 10 }
-                else if digit != 0 { return 0 }
-                digits += 1
-                at += 1
-            }
+            first = at
+            while at < raw.len() && raw.byte(at) >= 48 && raw.byte(at) <= 57 { at += 1 }
         }
-        if digits == 0 || at == raw.len() { return 0 }
+        if (!integer && at == first) || at == raw.len() { return 0 }
+        let end = at
         let unit = raw[at..]
-        let factor = if unit.starts_with("ms") { at += 2; 1u64 }
-            else if unit.starts_with("s") { at += 1; 1000u64 }
-            else if unit.starts_with("m") { at += 1; 60000u64 }
-            else if unit.starts_with("h") { at += 1; 3600000u64 }
+        let factor = if unit.starts_with("ns") { at += 2; 1u64 }
+            else if unit.starts_with("us") { at += 2; 1000u64 }
+            else if unit.starts_with("µs") || unit.starts_with("μs") { at += 3; 1000u64 }
+            else if unit.starts_with("ms") { at += 2; 1000000u64 }
+            else if unit.starts_with("s") { at += 1; 1000000000u64 }
+            else if unit.starts_with("m") { at += 1; 60000000000u64 }
+            else if unit.starts_with("h") { at += 1; 3600000000000u64 }
             else { return 0 }
-        // Never shorten the requested window by rounding down a float.
-        if whole > limit / factor || fraction * factor % divisor != 0 { return 0 }
-        total += whole * factor + fraction * factor / divisor
+        // Fold decimal places right to left to avoid multiplying a long
+        // mantissa by the unit or rounding a large duration through f64.
+        let fraction = 0u64
+        while end > first {
+            end -= 1
+            fraction = (fraction + (raw.byte(end).to_u64()-48)*factor)/10
+        }
+        if whole > (limit-total)/factor { return 0 }
+        total += whole*factor + fraction
         if total > limit { return 0 }
     }
     total
+}
+
+priv fn cpu_window(raw: str) -> u64 {
+    let ns = duration_ns(raw)
+    if ns % 1000000 == 0 { ns / 1000000 } else { 0 }
+}
+
+test "status durations compose units and reject overflow or malformed segments" {
+    assert duration_ns("1m30s") == 90000000000
+    assert duration_ns("+.5ms200us20µs3μs1ns") == 723001
+    assert duration_ns("25h") == 90000000000000
+    assert duration_ns("2562047h47m16.854775807s") == 9223372036854775807
+    assert cpu_window("500us0.5ms") == 1 && cpu_window("1.1ms") == 0
+    for bad in ["0s", "-1s", "1e-1s", "1s.", ".s", "1ms+1s", "9223372036854775808ns", "2562047h47m16.854775808s"] {
+        assert duration_ns(bad) == 0
+    }
 }
 
 priv fn set_cpu_watch(mut config: ProcessWatchConfig, flag: str, raw: str) -> bool {

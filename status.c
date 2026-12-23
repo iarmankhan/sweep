@@ -628,10 +628,15 @@ int32_t sweep_metrics(uint64_t *v, size_t count, uint8_t *text, size_t cap) {
     return 0;
 }
 
-int32_t sweep_pause_ms(uint64_t ms) {
-    struct timespec delay = { .tv_sec = ms / 1000, .tv_nsec = (ms % 1000) * 1000000 };
+int32_t sweep_pause_ns(uint64_t ns) {
+    struct timespec delay = { .tv_sec = ns / 1000000000, .tv_nsec = ns % 1000000000 };
     while (nanosleep(&delay, &delay)) if (errno != EINTR) return -1;
     return 0;
+}
+
+int32_t sweep_pause_ms(uint64_t ms) {
+    if (ms > UINT64_MAX / 1000000) return -1;
+    return sweep_pause_ns(ms * 1000000);
 }
 
 // Query configuration only. Never fetch or execute a proxy auto-config URL.

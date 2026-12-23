@@ -63,17 +63,6 @@ priv fn status_json(move m: Metrics) -> str {
     std.json.encode(m)
 }
 
-priv fn interval_ms(raw: str) -> u64 {
-    if raw.is_empty() { return 1000 }
-    let factor = if raw.ends_with("ms") { 1u64 } else if raw.ends_with("s") { 1000u64 }
-        else if raw.ends_with("m") { 60000u64 } else if raw.ends_with("h") { 3600000u64 }
-        else { return 0 }
-    let n = raw.len() - if factor == 1 { 2u64 } else { 1u64 }
-    let amount = try { std.num.parse_f64(raw[..n])? } catch { std.Malformed { .. } => { return 0 }, }
-    let ms = amount * factor.to_f64()
-    if ms >= 1.0 && ms <= 86400000.0 { ms.to_u64() } else { 0 }
-}
-
 priv fn percent(used: u64, total: u64) -> f64 {
     if total == 0 { return 0.0 }
     if used >= total { return 100.0 }
@@ -319,7 +308,7 @@ priv fn estimated_purgeable(total: u64, free: u64, important: u64) -> u64 {
 priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, debug: bool, config: ProcessWatchConfig) -> u8 needs { std.sys.Env, Directory, std.sys.Stdio } fails { std.sys.IoError } {
     if words.len() > 1 { return usage_error("expected at most one volume path") }
     if !watch && !interval.is_empty() { return usage_error("--interval requires --watch") }
-    let period = interval_ms(interval)
+    let period = if interval.is_empty() { 1000000000u64 } else { duration_ns(interval) }
     if period == 0 { return usage_error("invalid --interval (use 200ms or 1s)") }
     let path = if words.is_empty() { "." } else { words[0].clone() }
     let dir = Directory.open(0, path)
@@ -365,9 +354,9 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
     let previous_links = links()
     let last = Directory.clock_ms()
     let prefs = if interactive { dashboard_prefs() } else { DashboardPrefs {} }
-    let delay: u64 = 30
+    let delay: u64 = 30000000
     loop {
-        if delay > 0 && Directory.pause_ms(delay) != 0 { return 1 }
+        if delay > 0 && Directory.pause_ns(delay) != 0 { return 1 }
         // Match Mole's fast first watch frame. Run the slower device probe
         // only for snapshots and later watch frames, never in the dashboard.
         if probe_bluetooth && (!watch || !history.rx_history.is_empty()) && Directory.clock_ms() >= refresh_devices {

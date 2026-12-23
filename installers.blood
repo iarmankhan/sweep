@@ -74,7 +74,7 @@ priv enum InstallerMatch { Skip, Review, Candidate }
 
 // Read the ZIP index and matching local headers through one descriptor. Never extract
 // a member or pass a user-supplied filename through a shell or glob parser.
-priv fn installer_zip(parent: u64, name: str, length: u64, stamp: Vec<u64>) -> InstallerMatch needs { Directory } {
+priv fn installer_zip(parent: u64, name: str, length: u64, stamp: Vec<u64>, deadline: u64) -> InstallerMatch needs { Directory } {
     if length < 22 || length > 9223372036854775807 { return .Skip }
     let fd = Directory.installer_archive(parent, name, stamp)
     if fd < 0 { return .Skip }
@@ -101,18 +101,34 @@ priv fn installer_zip(parent: u64, name: str, length: u64, stamp: Vec<u64>) -> I
         bytes = info.bytes
         start = info.start
     }
-    if bytes == 0 || bytes > 8388608 || entries > bytes / 46 { return .Skip }
-    let index = std.bytes.Bytes.zeroed(bytes)
-    if Directory.slim_read(fd, start, mut index.slice_mut(0, bytes)) != bytes.to_i64() { return .Skip }
+    if bytes == 0 || bytes > 67108864 || entries > bytes / 46 { return .Skip }
+    // A central record has a fixed header plus three 16-bit lengths. Refill
+    // at a record boundary so even the largest record fits in one window.
+    let capacity = std.num.min(bytes, 524288)
+    let index = std.bytes.Bytes.zeroed(capacity)
+    let origin = 0u64
+    let loaded = 0u64
     let pos = 0u64
     let found = InstallerMatch.Skip
     for i in 0..entries {
-        if pos + 46 > bytes || std.bytes.load_u32_le(index, pos) != 0x02014b50 { return .Skip }
+        if i == 50 && found is .Skip { return .Skip }
+        let remaining = loaded-pos
+        let refill = remaining < 46 || (remaining < 46 + 3*65535 &&
+            remaining < 46 + std.bytes.load_u16_le(index, pos+28).to_u64() +
+            std.bytes.load_u16_le(index, pos+30).to_u64() + std.bytes.load_u16_le(index, pos+32).to_u64())
+        if refill && origin+loaded < bytes {
+            if deadline != 0 && Directory.clock_ms() >= deadline { return .Skip }
+            origin += pos
+            pos = 0
+            loaded = std.num.min(capacity, bytes-origin)
+            if Directory.slim_read(fd, start+origin, mut index.slice_mut(0, loaded)) != loaded.to_i64() { return .Skip }
+        }
+        if pos + 46 > loaded || std.bytes.load_u32_le(index, pos) != 0x02014b50 { return .Skip }
         let size = std.bytes.load_u16_le(index, pos+28).to_u64()
         let member_start = pos + 46
         let extra_end = member_start + size + std.bytes.load_u16_le(index, pos+30).to_u64()
         let next = extra_end + std.bytes.load_u16_le(index, pos+32).to_u64()
-        if size == 0 || next > bytes { return .Skip }
+        if size == 0 || next > loaded { return .Skip }
         let .Some(info) = zip64_member(index, pos, member_start+size, extra_end) else { return .Skip }
         let offset = info.offset
         let compressed = info.compressed
@@ -151,12 +167,12 @@ priv fn installer_zip(parent: u64, name: str, length: u64, stamp: Vec<u64>) -> I
             }
         }
     }
-    if pos == bytes { found } else { .Skip }
+    if origin+pos == bytes { found } else { .Skip }
 }
 
-priv fn installer_file(parent: u64, name: str, size: u64, stamp: Vec<u64>) -> InstallerMatch needs { Directory } {
+priv fn installer_file(parent: u64, name: str, size: u64, stamp: Vec<u64>, deadline: u64) -> InstallerMatch needs { Directory } {
     if installer(name) { return .Candidate }
-    if suffix_matches(name, ".zip") { installer_zip(parent, name, size, stamp) } else { .Skip }
+    if suffix_matches(name, ".zip") { installer_zip(parent, name, size, stamp, deadline) } else { .Skip }
 }
 
 // Keep shared, iCloud and Mail inventories read-only. Recheck this policy

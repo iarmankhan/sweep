@@ -207,13 +207,6 @@ def verify_installer_index(home):
                 archive.writestr(str(i), b"")
             archive.writestr("Bundle.app/Contents/Info.plist", b"fixture")
     (nested / "disk.ISO").write_bytes(b"fixture")
-    damaged = downloads / "bad.zip"
-    with zipfile.ZipFile(damaged, "w") as archive:
-        archive.writestr("Setup.app/Contents/Info.plist", b"fixture")
-        archive.writestr("readme", b"notes")
-    raw = bytearray(damaged.read_bytes())
-    raw[raw.rindex(b"PK\x01\x02")] = 0
-    damaged.write_bytes(raw)
     (downloads / "alias.zip").symlink_to(downloads / "app [1].zip")
     forged = downloads / "forged.zip"
     with zipfile.ZipFile(forged, "w") as archive:
@@ -226,6 +219,22 @@ def verify_installer_index(home):
     def candidates():
         out = subprocess.check_output([BINARY, "installer", "-n", "--json"], env=env)
         return {Path(row["path"]).name for row in json.loads(out)["items"]}
+
+    # An installer among the first 50 names of a large index still requires
+    # a complete, well-formed directory, including entries after the match.
+    wide = downloads / "resources.zip"
+    with zipfile.ZipFile(wide, "w") as archive:
+        for i in range(128):
+            entry = zipfile.ZipInfo("Demo.app/Contents/Info.plist" if i == 49 else f"resource-{i}")
+            entry.comment = b"x" * 65535
+            archive.writestr(entry, b"")
+    rows = json.loads(subprocess.check_output([BINARY, "installer", "-n", "--json"], env=env))["items"]
+    assert any(row["path"] == str(wide) and not row["review_only"] for row in rows)
+    raw = bytearray(wide.read_bytes())
+    raw[raw.rindex(b"PK\x01\x02")] = 0
+    wide.write_bytes(raw)
+    assert wide.name not in candidates()
+    wide.unlink()
 
     # Force real ZIP64 sizes and offsets without writing a multi-GB archive.
     large = downloads / "large.zip"

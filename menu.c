@@ -133,8 +133,10 @@ static int32_t read_key(int browser, int ticks, uint8_t *paste, size_t cap) {
     for (size_t i = 0; i < sizeof stop / sizeof *stop; i++) sigaddset(&signals, stop[i]);
     if (sigprocmask(SIG_BLOCK, &signals, &previous)) return -1;
     int key = -1;
+    const int timed_menu = !browser && ticks > 0;
+    const int bracketed = !ticks || timed_menu;
     if (!tcsetattr(STDIN_FILENO, TCSANOW, &input)) {
-        if (!ticks) (void)write(STDOUT_FILENO, "\033[?2004h", 8);
+        if (bracketed) (void)write(STDOUT_FILENO, "\033[?2004h", 8);
         while (!(key = read_byte(ticks < 0 ? 0 : 100))) {
             if (ticks < 0) break;
             if (sigpending(&pending)) { key = -1; break; }
@@ -142,12 +144,14 @@ static int32_t read_key(int browser, int ticks, uint8_t *paste, size_t cap) {
                 if (sigismember(&pending, stop[i])) key = -1;
             if (key < 0 || (ticks > 0 && --ticks == 0)) break;
         }
+        // Keep a timeout distinct from ignored input (including a paste).
+        if (timed_menu && key == 0) key = -2;
         if (key == 27) {
             int prefix = read_byte(70);
             if (prefix == '[' || prefix == 'O') {
                 int arrow = read_byte(70);
                 // Consume an entire paste even in shortcut-only menus.
-                if (ticks <= 0 && arrow == '2' && read_byte(70) == '0' &&
+                if ((ticks <= 0 || timed_menu) && arrow == '2' && read_byte(70) == '0' &&
                     read_byte(70) == '0' && read_byte(70) == '~') key = read_paste(paste, cap);
                 else if (!browser) key = arrow == 'A' ? 'k' : arrow == 'B' ? 'j' : 0;
                 else if (arrow >= 'A' && arrow <= 'D') key = 256 + arrow - 'A';
@@ -157,7 +161,7 @@ static int32_t read_key(int browser, int ticks, uint8_t *paste, size_t cap) {
                 else key = 0;
             }
         }
-        if (!ticks) (void)write(STDOUT_FILENO, "\033[?2004l", 8);
+        if (bracketed) (void)write(STDOUT_FILENO, "\033[?2004l", 8);
         // A numeric shortcut launches immediately. Do not pass its queued
         // Enter or type-ahead to the action's first confirmation prompt.
         if (!browser && key >= '1' && key <= '5') tcflush(STDIN_FILENO, TCIFLUSH);
@@ -169,6 +173,7 @@ static int32_t read_key(int browser, int ticks, uint8_t *paste, size_t cap) {
     return key;
 }
 
+int32_t sweep_menu_main_key(void) { return read_key(0, 10, NULL, 0); }
 int32_t sweep_menu_key(void) { return read_key(0, 0, NULL, 0); }
 int32_t sweep_menu_browse_key(void) { return read_key(1, 0, NULL, 0); }
 

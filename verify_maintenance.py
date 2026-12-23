@@ -336,6 +336,16 @@ def verify_standalone(home):
     verify_quarantine.interact(home, dict(env, MOLE_DRY_RUN="1"), [],
                                [(b"Q Quit", expire_notice), (b"Q Quit", b"q")], binary=mo)
 
+    # A separate check can publish an offer while the menu waits for input.
+    def publish_notice():
+        notice.write_text(f"# Sweep update v1\n{version}\n99.0.0\n")
+        notice.chmod(0o600)
+        return b""
+
+    verify_quarantine.interact(home, dict(env, MOLE_DRY_RUN="1"), [],
+                               [(b"Q Quit", publish_notice), (b"U Update", b"q")], binary=mo)
+    notice.unlink()
+
     def confirm(reply, expected=0):
         verify_quarantine.interact(home, env, ["remove"], [(b"Type yes", reply)], expected, mo)
 

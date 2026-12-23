@@ -74,7 +74,17 @@ priv fn menu() -> str needs { Directory, Quarantine, std.sys.Env, std.sys.Proces
         } else { lines.push("1–5 Open   M More   T Touch ID   Q Quit") }
         std.sys.Stdio.write_out("${redraw}${std.text.join(lines, "\n")}\n")?
         if screen != 0 { redraw = "\x1b[${lines.len()}A\r\x1b[J" }
-        let key = Directory.menu_key()
+        // A separate update check may publish or expire the local notice
+        // while this menu waits. Keep the selection and redraw only on change.
+        let key = loop {
+            let input = Directory.main_key()
+            if input != -2 { break input }
+            let fresh = menu_update()
+            if fresh != update {
+                update = move fresh
+                break 0
+            }
+        }
         if key < 0 || key == 3 || key == 4 || key == 27 || key == 'q' || key == 'Q' { return "" }
         if key == 'm' || key == 'M' || key == '?' { return "help" }
         if key == 't' || key == 'T' { return "touchid" }

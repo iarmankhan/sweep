@@ -75,6 +75,7 @@ pub extern service Directory {
     fn menu_state(state: i32) = "sweep_menu_state"
     fn scan_key() -> i32 = "sweep_menu_scan_key"
     fn status_key() -> i32 = "sweep_menu_status_key"
+    fn main_key() -> i32 = "sweep_menu_main_key"
     fn menu_key() -> i32 = "sweep_menu_key"
     fn browse_input(mut text: [u8]) -> i32 = "sweep_menu_browse_input"
     fn browse_key() -> i32 = "sweep_menu_browse_key"
@@ -93,6 +94,7 @@ pub extern service Directory {
     fn refresh_rate() -> u64 = "sweep_refresh_rate"
     fn gpus(mut counters: [u64], mut names: [u8]) -> i32 = "sweep_audit_gpus"
     fn metrics(mut counters: [u64], mut text: [u8]) -> i32 = "sweep_metrics"
+    fn pause_ns(ns: u64) -> i32 = "sweep_pause_ns"
     fn pause_ms(ms: u64) -> i32 = "sweep_pause_ms"
     fn slim_reset() = "sweep_slim_reset"
     fn slim_stage(app: [u8], base: [u8], id: [u8], mut out: [u8]) -> i64 = "sweep_slim_stage"
@@ -469,11 +471,11 @@ priv fn walk(dir: u64, path: str, task: Task, depth: u64, mut report: Report) ->
                 .Discover | .Apps | .Caches(_) => continue,
                 .Large(minimum) if size < minimum => continue,
                 .Large(_) => report.items.push(Item { path: join(path, name), bytes: size }),
-                .Installer(_, defaults, _) => {
+                .Installer(_, defaults, deadline) => {
                     if defaults && !mac_installer(name) && !suffix_matches(name, ".zip") { continue }
                     if path.contains("/Library/Mobile Documents/") && suffix_matches(name, ".zip") { continue }
                     let identity: Vec<u64> = [meta[8],meta[7],meta[9],meta[10],meta[11],meta[12],meta[5]]
-                    let candidate = installer_file(dir, name, size, identity)
+                    let candidate = installer_file(dir, name, size, identity, deadline)
                     if candidate is .Skip { continue }
                     let file = join(path, name)
                     if defaults { report.identities.insert(file.clone(), move identity) }

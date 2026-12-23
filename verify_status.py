@@ -74,7 +74,7 @@ def verify(home):
     finally:
         child.stdout.close()
         child.wait(timeout=5)
-    proc = subprocess.Popen([BIN, "status", home, "--watch", "--interval", "40ms",
+    proc = subprocess.Popen([BIN, "status", home, "--watch", "--interval", "20ms20000us",
                              "--proc-cpu-alerts=false", "--proc-cpu-threshold", "100.5", "--proc-cpu-window=1.001s"],
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0, env=env)
     try:
