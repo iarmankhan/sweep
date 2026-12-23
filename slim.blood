@@ -61,10 +61,82 @@ priv struct SliceRange { start: u64, end: u64 }
 @derive(Copy)
 priv enum SlimWalk { Find, Bundle, Code }
 
-priv fn inspect_app(dir: u64, path: str, phase: SlimWalk, depth: u64, rules: Vec<str>, mut report: Report) needs { Directory, Quarantine, std.sys.Stdio } {
+// Cache decoded resource dictionaries for one bundle only. A fresh cache
+// checks the staged clone separately before thinning any selected binary.
+priv struct SlimSeals {
+    app: str = "",
+    roots: Map<str, u64> = Map.new<str, u64>(),
+    live: Vec<u64> = [],
+    executables: Map<str, str> = Map.new<str, str>(),
+}
+
+priv fn release_seals(seals: SlimSeals) needs { Directory } {
+    for handle in seals.live { Directory.slim_release(handle) }
+}
+
+priv fn slim_executable(folder: str) -> str needs { Directory } {
+    let dir = Directory.open(0, folder)
+    if dir == 0 { return "" }
+    defer Directory.close(dir)
+    let buf = std.bytes.Bytes.zeroed(262144)
+    let n = Directory.app_info(dir, mut buf.slice_mut(0, 262144))
+    if n > 0 { metadata_plist(buf, n.to_u64()).executable } else { "" }
+}
+
+priv fn slim_main(root: str, relative: str, mut seals: SlimSeals) -> bool needs { Directory } {
+    let name = basename(relative)
+    let folder = if relative == "MacOS/${name}" { root.clone() }
+        else if relative == name && root.contains(".framework/Versions/") { join(root, "Resources") }
+        else { return false }
+    let executable = seals.executables.lookup(folder) ?? {
+        let value = slim_executable(folder)
+        seals.executables.insert(folder.clone(), value.clone())
+        value
+    }
+    !executable.is_empty() && executable == name
+}
+
+priv fn slim_allowed(path: str, mut seals: SlimSeals, staging: bool) -> bool needs { Directory } {
+    if !path.starts_with(join(seals.app, "")) { return false }
+    let root = picker_parent(path)
+    let signed = false
+    loop {
+        let handle = seals.roots.lookup(root) ?? {
+            // Bound cached paths and decoded dictionaries independently.
+            // Each dictionary comes from at most 16 MiB of plist input.
+            if seals.roots.len() >= 256 || seals.live.len() >= 4 {
+                let app = seals.app.clone()
+                release_seals(seals)
+                seals = SlimSeals { app: move app }
+            }
+            let dir = Directory.open(0, root)
+            if dir == 0 { return false }
+            defer Directory.close(dir)
+            let value = Directory.slim_seal(dir)
+            seals.roots.insert(root.clone(), value)
+            if value > 1 { seals.live.push(value) }
+            value
+        }
+        if handle == 1 { return false }
+        if handle > 1 {
+            let relative = path[root.len()+1..]
+            let rule = Directory.slim_rule(handle, relative)
+            if rule < 0 || (!signed && rule == 0 && !slim_main(root, relative, mut seals)) { return false }
+            signed = true
+        }
+        if root == seals.app { break }
+        if root.len() <= seals.app.len() { return false }
+        root = picker_parent(root)
+    }
+    // Preserve unsigned Mach-O inspection, but never mutate an unsealed copy.
+    signed || !staging
+}
+
+priv fn inspect_app(dir: u64, path: str, phase: SlimWalk, depth: u64, rules: Vec<str>, mut seals: SlimSeals, mut report: Report) needs { Directory, Quarantine, std.sys.Stdio } {
     // Bind discovery to the open bundle before reading its first binary.
     // Unsafe roots remain visible in previews but cannot enter the picker.
     if phase is .Bundle {
+        seals.app = trim_root(path)
         if snapshot(dir, 0) is .Some(identity) {
             report.identities.insert(trim_root(path), move identity)
         }
@@ -95,7 +167,7 @@ priv fn inspect_app(dir: u64, path: str, phase: SlimWalk, depth: u64, rules: Vec
             let child = Directory.open(dir, name)
             if child == 0 { problem(child_path, mut report); continue }
             defer Directory.close(child)
-            inspect_app(child, child_path, next, depth + 1, rules, mut report)
+            inspect_app(child, child_path, next, depth + 1, rules, mut seals, mut report)
         } else if phase is .Code && meta[0] == 1 && meta[1] >= 108 {
             let fd = Directory.slim_open(dir, name)
             if fd < 0 { problem(join(path, name), mut report); continue }
@@ -103,11 +175,15 @@ priv fn inspect_app(dir: u64, path: str, phase: SlimWalk, depth: u64, rules: Vec
             report.files += 1
             let slice = SliceRange { start: 0, end: 0 }
             let .Some(bytes) = intel_bytes(fd, meta[1], mut slice) else { problem(join(path, name), mut report); continue }
-            if bytes == 0 { continue }
+            if bytes == 0 || !slim_allowed(join(path, name), mut seals, false) { continue }
             if bytes > 18446744073709551615u64 - report.bytes { problem(join(path, name), mut report); continue }
             report.items.push(Item { path: join(path, name), bytes: bytes })
             report.bytes += bytes
         }
+    }
+    if phase is .Bundle {
+        release_seals(seals)
+        seals = SlimSeals {}
     }
 }
 
@@ -124,7 +200,8 @@ priv fn slim(roots: Vec<str>, json: bool, debug: bool, preview: bool) -> u8 need
         while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
         let phase = if suffix_matches(path[..end], ".app") { SlimWalk.Bundle } else { SlimWalk.Find }
         if phase is .Bundle && excluded(path[..end], rules) { continue }
-        inspect_app(dir, path, phase, 0, rules, mut report)
+        let seals = SlimSeals {}
+        inspect_app(dir, path, phase, 0, rules, mut seals, mut report)
     }
     rank(mut report)
     if !preview && !json && Directory.terminal() == 1 && std.os.macos() {
@@ -139,6 +216,8 @@ priv fn slim(roots: Vec<str>, json: bool, debug: bool, preview: bool) -> u8 need
 // A hash-sealed nested file cannot be safely changed. If any change breaks
 // the seal, the staged copy fails verification and the original stays put.
 priv fn slim_copy(stage: str, original: str, report: Report) -> bool needs { Directory } {
+    let seals = SlimSeals { app: stage.clone() }
+    defer release_seals(seals)
     let prefix = join(original, "")
     let changed = false
     for item in report.items {
@@ -155,7 +234,7 @@ priv fn slim_copy(stage: str, original: str, report: Report) -> bool needs { Dir
         if len <= 0 { return false }
         let arm = SliceRange { start: 0, end: 0 }
         let .Some(bytes) = intel_bytes(fd, len.to_u64(), mut arm) else { return false }
-        if bytes != item.bytes || arm.end <= arm.start ||
+        if bytes != item.bytes || arm.end <= arm.start || !slim_allowed(join(parent, name), mut seals, true) ||
            Directory.slim_thin(dir, name, fd, arm.start, arm.end - arm.start) != 1 { return false }
         changed = true
     }

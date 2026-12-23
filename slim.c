@@ -95,6 +95,85 @@ int64_t sweep_slim_size(int32_t fd) {
     return fstat(fd, &st) ? -1 : st.st_size;
 }
 
+#ifdef __APPLE__
+#include <CoreFoundation/CoreFoundation.h>
+#include <stdbool.h>
+
+// Decode only a bounded regular plist from a pinned, physical signature folder.
+static CFDictionaryRef read_resources(int parent) {
+    struct stat st;
+    if (fstatat(parent, "CodeResources", &st, AT_SYMLINK_NOFOLLOW) ||
+        !S_ISREG(st.st_mode) || (st.st_flags & SF_DATALESS)) return NULL;
+    int fd = openat(parent, "CodeResources", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return NULL;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || (st.st_flags & SF_DATALESS) ||
+        st.st_size <= 0 || st.st_size > 16 * 1024 * 1024) {
+        close(fd);
+        return NULL;
+    }
+    CFMutableDataRef data = CFDataCreateMutable(NULL, st.st_size);
+    if (!data) { close(fd); return NULL; }
+    CFDataSetLength(data, st.st_size);
+    int64_t n = sweep_slim_read(fd, 0, CFDataGetMutableBytePtr(data), st.st_size);
+    close(fd);
+    CFPropertyListRef plist = n == st.st_size
+        ? CFPropertyListCreateWithData(NULL, data, kCFPropertyListImmutable, NULL, NULL) : NULL;
+    CFRelease(data);
+    if (!plist) return NULL;
+    CFDictionaryRef files = CFGetTypeID(plist) == CFDictionaryGetTypeID()
+        ? CFDictionaryGetValue(plist, CFSTR("files2")) : NULL;
+    if (files && CFGetTypeID(files) == CFDictionaryGetTypeID()) CFRetain(files);
+    else files = NULL;
+    CFRelease(plist);
+    return files;
+}
+#endif
+
+// 0 means no local seal. 1 means a seal that cannot be interpreted safely.
+// Only macOS can interpret signed bundles or stage a replacement.
+uint64_t sweep_slim_seal(uint64_t dir) {
+    int parent = dirfd((DIR *)(uintptr_t)dir);
+    struct stat st;
+    if (fstatat(parent, "_CodeSignature", &st, AT_SYMLINK_NOFOLLOW)) return errno == ENOENT ? 0 : 1;
+#ifdef __APPLE__
+    if (!S_ISDIR(st.st_mode) || (st.st_flags & SF_DATALESS)) return 1;
+    int fd = openat(parent, "_CodeSignature", O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return 1;
+    CFDictionaryRef files = read_resources(fd);
+    close(fd);
+    if (files) return (uintptr_t)files;
+#endif
+    return 1;
+}
+
+void sweep_slim_release(uint64_t seal) {
+#ifdef __APPLE__
+    if (seal > 1) CFRelease((CFDictionaryRef)(uintptr_t)seal);
+#else
+    (void)seal;
+#endif
+}
+
+// An absent key (0) differs from a nested code signature (1). Anything
+// else, including a plain hash, must prevent changes at every nesting level.
+int32_t sweep_slim_rule(uint64_t seal, const uint8_t *path, size_t n) {
+#ifdef __APPLE__
+    if (seal <= 1 || !n || n >= PATH_MAX) return -1;
+    CFStringRef key = CFStringCreateWithBytes(NULL, path, n, kCFStringEncodingUTF8, false);
+    if (!key) return -1;
+    CFTypeRef value = CFDictionaryGetValue((CFDictionaryRef)(uintptr_t)seal, key);
+    CFRelease(key);
+    if (!value) return 0;
+    if (CFGetTypeID(value) != CFDictionaryGetTypeID() ||
+        CFDictionaryContainsKey(value, CFSTR("hash")) || CFDictionaryContainsKey(value, CFSTR("hash2"))) return -1;
+    CFTypeRef hash = CFDictionaryGetValue(value, CFSTR("cdhash"));
+    if (hash && CFGetTypeID(hash) == CFDataGetTypeID() && CFDataGetLength(hash) == 20) return 1;
+#else
+    (void)seal; (void)path; (void)n;
+#endif
+    return -1;
+}
+
 // Each synchronous transaction covers one app in the selected batch.
 // Keep both parents pinned until the single atomic exchange. The stage lives
 // in private Trash, so a failed copy can never become the installed app.

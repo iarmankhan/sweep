@@ -85,6 +85,9 @@ pub extern service Directory {
     fn installer_current(dir: u64, name: [u8], size: u64, expected: [u64]) -> i32 = "sweep_installer_current"
     fn installer_archive(dir: u64, name: [u8], expected: [u64]) -> i32 = "sweep_installer_archive"
     fn slim_open(dir: u64, name: [u8]) -> i32 = "sweep_slim_open"
+    fn slim_seal(dir: u64) -> u64 = "sweep_slim_seal"
+    fn slim_rule(seal: u64, path: [u8]) -> i32 = "sweep_slim_rule"
+    fn slim_release(seal: u64) = "sweep_slim_release"
     fn slim_read(fd: i32, offset: u64, mut buf: [u8]) -> i64 = "sweep_slim_read"
     fn slim_size(fd: i32) -> i64 = "sweep_slim_size"
     fn slim_close(fd: i32) = "sweep_slim_close"
@@ -113,12 +116,15 @@ priv struct Item { path: str, bytes: u64, is_dir: bool = false, partial: bool = 
 
 priv struct Report {
     // Internal identities are never serialized to an inventory.
+    show_ages: bool = false,
+    purge_ages: Map<str, str> = Map.new<str, str>(),
+    recent_files: u64 = 0,
     app_dates: Vec<AppDate> = [],
     system_files: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>(),
     identities: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>(),
     review_only: Vec<str> = [],
     incomplete_review: bool = false,
-    overview_hints: Vec<str> = [],
+    overview_labels: Map<str, str> = Map.new<str, str>(),
     mode: str,
     bytes: u64 = 0,
     items: Vec<Item> = [],
@@ -307,7 +313,12 @@ priv fn walk(dir: u64, path: str, task: Task, depth: u64, mut report: Report) ->
     }
     let project_scope = depth > 0 || (report.mode == "purge" && task is .Discover &&
         (project_container(dir, ".", device, Directory.clock_ms()+1000, true) ?? false))
-    let fields = if task is .Installer(_, _, _) { 14u64 } else if installed != 0 { 12u64 } else if report.mode == "purge" && task is .Discover { 9u64 } else if report.mode == "inactive" { 3u64 } else { 2u64 }
+    let fields = if task is .Installer(_, _, _) { 14u64 }
+        else if installed != 0 { 12u64 }
+        else if report.mode == "purge" && task is .Discover { 9u64 }
+        else if report.mode == "inactive" || report.show_ages { 3u64 }
+        else { 2u64 }
+    let before = report.recent_files
     let total: u64 = 0
     loop {
         if task is .Activity(limit) {
@@ -336,6 +347,8 @@ priv fn walk(dir: u64, path: str, task: Task, depth: u64, mut report: Report) ->
         // conservative for links and special files.
         if report.mode == "inactive" && meta[2] != 1 &&
             (meta[0] == 0 || (meta[0] == 1 && name != ".DS_Store")) { return .None }
+        // Picker hints only. Eligibility is checked afresh before any move.
+        if report.show_ages && meta[0] == 1 && meta[2] != 1 && name != ".DS_Store" { report.recent_files += 1 }
         if task is .Candidate | .Nested(_) && protected(name, task is .Candidate) { return .None }
         if installed != 0 && meta[0] == 1 && name != ".DS_Store" && meta[11] > installed { return .None }
         if meta[0] == 0 { continue }
@@ -454,6 +467,13 @@ priv fn walk(dir: u64, path: str, task: Task, depth: u64, mut report: Report) ->
             return .None
         }
         total += size
+    }
+    if report.show_ages && task is .Candidate {
+        let modified = Directory.modified(dir) / 1000000000
+        let now = Directory.app_now()
+        let age = if modified == 0 || now == 0 { "unknown" }
+            else { purge_age(if modified < now { now - modified } else { 0u64 }, report.recent_files != before) }
+        report.purge_ages.insert(path.clone(), age)
     }
     .Some(total)
 }

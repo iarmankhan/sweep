@@ -57,15 +57,20 @@ def verify_project_picker(home):
         (folder / "Cargo.toml").touch()
         (folder / "target").mkdir()
         (folder / "target/data").write_bytes(b"fixture")
+        stamp = time.time() - 61 * 86400
+        if project == "frontend":
+            os.utime(folder / "target/data", (stamp, stamp))
+            (folder / "target/.DS_Store").touch()
+        os.utime(folder / "target", (stamp, stamp))
     rules = home / ".config/mole/whitelist"
     rules.parent.mkdir(parents=True)
     rules.write_text("~/dev/protected/target/data\n")
     items = json.loads(subprocess.check_output([BINARY, "purge", "-n", "--json"], env=env))["items"]
     assert [Path(row["path"]).parent.name for row in items if row["review_only"]] == ["protected"]
     interact(home, env, ["purge"], [
-        (b"X skip project", b"a"), (b"2 selected", b"/"),
+        (b" | 2mo", b"a"), (b"2 selected", b"/"),
         (b"Find project/artifact", b"missing-target-42\n"), (b"No match", b"x/"),
-        (b"Find project/artifact", b"frontend\n"), (b"X skip project", b"x"),
+        (b"Find project/artifact", b"frontend\n"), (b" | <7d", b"x"),
         (b"1 selected", b"\n"), (b'other/target" to private quarantine?', b"no\n"),
     ])
     assert len(list(home.glob("dev/*/target/data"))) == 3 and not (home / ".sweep-quarantine").exists()

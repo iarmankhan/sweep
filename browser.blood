@@ -3,7 +3,7 @@ namespace sweep
 
 // Keep only the navigation history. Entry lists are rebuilt on a new scan,
 // never on a cursor movement, and the highlight follows its path across sorts.
-priv struct BrowseLevel { path: str, focus: str = "" }
+priv struct BrowseLevel { path: str, focus: str = "", shortcut: bool = false }
 // Retain only display preferences across a top-files rescan. Marks and
 // actions must always be resolved against the new list.
 priv struct TopRefresh { filter: Vec<u8>, hidden: bool, by_name: bool, focus: str }
@@ -95,15 +95,11 @@ priv fn browse_draw(path: str, report: Report, mut view: BrowseView) needs { Dir
     let hidden = if view.hidden { "" } else { "  dotfiles hidden" }
     let status = if report.errors == 0 { "" } else { "  partial scan" }
     if view.selected.len() > 0 { status.push("  ${view.selected.len()} selected, ${display_size(view.selected_bytes)}") }
-    out.push("${display_size(report.bytes)}  /  ${count} entries  /  ${order}${hidden}${status}\n\n")
-    let fixed = 7u64
-    for hint in report.overview_hints {
-        if height > fixed+1 && width > hint.len() {
-            out.push("${hint}\n")
-            fixed += 1
-        }
-    }
-    view.page = if height > fixed { height-fixed } else { 1 }
+    let summary = "${display_size(report.bytes)}  /  ${count} entries  /  ${order}${hidden}${status}"
+    let hint = "  insights included in total"
+    if !report.overview_labels.is_empty() && summary.len()+hint.len() < width { summary.push(hint) }
+    out.push("${summary}\n\n")
+    view.page = if height > 7 { height-7 } else { 1u64 }
     let start = view.cursor / view.page * view.page
     let end = if start + view.page > count { count } else { start + view.page }
     if count == 0 {
@@ -117,13 +113,16 @@ priv fn browse_draw(path: str, report: Report, mut view: BrowseView) needs { Dir
         let marker = if i == view.cursor { "${accent}> " } else { "  " }
         let checked = if view.selected.contains(view.rows[i]) { "*" } else { "" }
         let lead = "${checked}${i+1}. ${"           "[size.len()..]}${size}  "
-        let label = if path.is_empty() || files { browse_display(item.path, view.display_home) }
+        let label = if report.overview_labels.lookup(item.path) is .Some(title) { title.clone() }
+            else if path.is_empty() || files { browse_display(item.path, view.display_home) }
             else { basename(item.path) }
         let room = if width > lead.len()+6 { width-lead.len()-6 } else { 8u64 }
         let suffix = if item.is_dir { "/" } else { "" }
         out.push("${marker}${lead}${browse_label(label, room)}${suffix}${reset}\n")
     }
-    if view.preview { out.push("Read-only preview  Space mark\n") }
+    let shortcut = view.cursor < count && report.overview_labels.lookup(report.items[view.rows[view.cursor]].path).is_some()
+    if shortcut { out.push("Enter inspect (read-only)\n") }
+    else if view.preview { out.push("Read-only preview  Space mark\n") }
     else if std.os.macos() {
         let remove = if view.can_trash { "  Del Trash" } else { "" }
         out.push("Space mark  o open  f reveal  p preview  c copy${remove}\n")
@@ -230,6 +229,7 @@ priv fn browse_input(path: str, report: Report, mut view: BrowseView) -> BrowseA
         }
         if action == 'o' || action == 'f' || action == 'p' || action == 'c' {
             if view.preview { view.notice = "Read-only preview"; continue }
+            if report.overview_labels.lookup(current).is_some() { view.notice = "Press Enter to inspect this folder"; continue }
             view.notice = browse_files(action, report, view)?
             continue
         }
@@ -305,11 +305,16 @@ priv fn browser(root: str, home: str, top: Report, preview: bool) -> u8 needs { 
         let index = stack.len()-1
         let path = stack[index].path.clone()
         let report = Report { mode: "browse" }
-        let can_trash = !preview && std.os.macos() && file_move_folder(base, path, true)
+        view.preview = preview || stack[index].shortcut
+        let can_trash = !view.preview && std.os.macos() && file_move_folder(base, path, true)
         let scan = AnalysisScan { browser_files: can_trash, home: scope.clone(), deadline: Directory.clock_ms()+15000,
             explicit: scope.is_empty(), details: !path.is_empty() }
         if path.is_empty() {
-            report = if first { top.clone() } else { overview_scan(scope, false, mut scan) }
+            if first { report = top.clone() }
+            else {
+                report = overview_scan(scope, false, mut scan)
+                overview_shortcuts(scan.entries, mut report)
+            }
         } else {
             let dir = Directory.open(0, path)
             if dir == 0 { return refuse("cannot open directory") }
@@ -327,7 +332,7 @@ priv fn browser(root: str, home: str, top: Report, preview: bool) -> u8 needs { 
         match action {
             .Quit => { std.sys.Stdio.write_out("\n")?; return exit_code },
             .Trash(paths) => {
-                if preview { continue }
+                if view.preview { continue }
                 if browse_trash(path, report, paths)? != 0 { exit_code = 1 }
                 let _ = answer("Press Enter to rescan > ")?
                 continue
@@ -350,7 +355,10 @@ priv fn browser(root: str, home: str, top: Report, preview: bool) -> u8 needs { 
             },
             .Enter(child) => {
                 stack[index].focus = child.clone()
-                stack.push(BrowseLevel { path: child.clone() })
+                // Old Downloads estimates aged content but opens the entire
+                // folder. Keep every shortcut and its descendants read-only.
+                let shortcut = stack[index].shortcut || report.overview_labels.lookup(child).is_some()
+                stack.push(BrowseLevel { path: child.clone(), shortcut })
             },
         }
         view.filter = []

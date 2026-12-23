@@ -1,6 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
 namespace sweep
 
+priv fn purge_age(seconds: u64, recent: bool) -> str {
+    let days = seconds / 86400
+    if recent && days >= 7 { "<7d" }
+    else if days == 0 { "<1d" }
+    else if days < 30 { "${days}d" }
+    else if days < 365 { "${days / 30}mo" }
+    else { "${days / 365}y" }
+}
+
 priv fn picker_parent(path: str) -> str {
     path[..path.len()-basename(path).len()-1].clone()
 }
@@ -55,7 +64,11 @@ priv fn pick_items(report: Report, base: str, title: str) -> Option<Set<u64>> ne
                 else { item.path.clone() }
             let prefix = "${arrow} [${flag}] ${row+1}. ${display_size(item.bytes)}  "
             let date = if i < report.app_dates.len() && width >= 46 { report.app_dates[i].label.clone() } else { "" }
-            let suffix = if !source.is_empty() { " | ${source}" } else if date.is_empty() { "" } else { "  ${date}" }
+            let suffix = if !source.is_empty() { " | ${source}" }
+                else if purge {
+                    let age = report.purge_ages.lookup(item.path) ?? "unknown"
+                    " | ${age}"
+                } else if date.is_empty() { "" } else { "  ${date}" }
             if prefix.len()+suffix.len()+8 >= width { prefix = "${arrow} [${flag}] " }
             let room = width-prefix.len()-suffix.len()-1
             let text = browse_label(label, room)

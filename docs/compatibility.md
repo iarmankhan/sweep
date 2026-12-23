@@ -4,7 +4,13 @@ Sweep is a standalone implementation. It does not execute Mole, its shell librar
 
 The current comparison target is [Mole at e1180cc](https://github.com/tw93/Mole/tree/e1180cc9e61de3461f4179e51d8da640848784bc). Run scripts in preview mode before switching. The two tools differ in cleanup policy and output. **Starting in RC 18, `mo purge --yes` and `mole purge --yes` permanently delete eligible project outputs.** Use `sweep purge --yes` for reversible quarantine. Permanent app removal still requires `--permanent`. Since RC 19, interactive `mo clean` and `mole clean` can permanently remove reviewed home Trash entries after two typed prompts. All service changes require confirmation.
 
-## RC 25 development changes
+## RC 26 development changes
+
+- Open completed, nonempty analyzer insights from the overview. These shortcuts are read-only and do not add to the total. Old Downloads estimates content older than 90 days and opens the full Downloads folder.
+- The interactive purge picker shows approximate age and recent activity. These labels do not change selection or deletion checks.
+- Slim checks resource signatures in enclosing bundles before counting Intel slices. macOS can inspect XML and binary resource dictionaries. Linux skips sealed entries.
+
+## RC 25 changes
 
 - On macOS, interactive `clean` can move a user-owned file older than seven days to private Trash after a separate confirmation. This covers direct `.cache`, `.tmp` and `.log` files in `/Library/Caches` and direct `.ips` and `.crash` files in `/Library/Logs/DiagnosticReports`. The user must already have permission to move it. Root-owned files, nested files and other system logs stay review-only. Restore by moving the file back to the original path printed during confirmation. No space is freed until Trash is emptied.
 - The analyzer opens the local Library folder from Home. Refreshing Top Files preserves the current filter and sort order and clears stale selections.
@@ -14,7 +20,7 @@ The current comparison target is [Mole at e1180cc](https://github.com/tw93/Mole/
 - The app inventory rejects invalid Homebrew cask tokens, resolves relative Caskroom links and previews additional preference files for apps with spaces in their names. JetBrains app previews include matching IDE data directories when a unique product selector is available.
 - Preview older Claude, Cursor and Copilot versions. The active launcher target and the newest inactive version are kept by default. Set `MOLE_AI_AGENTS_KEEP` to change the inactive count. These entries are review-only.
 
-The [first RC 25 development build](https://github.com/iarmankhan/sweep/commit/c71703e51100c09a1e7958b185a718acd2b57058) passed 28 Blood tests, five native harnesses, 128 selected upstream cases and the Go analyzer comparison on Apple silicon. The isolated run excluded live status and PAM checks. It validated 308 timing samples, some under concurrent load. Use RC 24 for the published timing comparison.
+The [first RC 25 development build](https://github.com/iarmankhan/sweep/commit/c71703e51100c09a1e7958b185a718acd2b57058) passed 28 Blood tests, five native harnesses, 128 selected upstream cases and the Go analyzer comparison on Apple silicon. The isolated run excluded live status and PAM checks. It validated 308 timing samples, some under concurrent load. The [released RC 25](https://github.com/iarmankhan/sweep/releases/tag/v0.3.0-rc.25) used separate benchmark runs.
 
 ## RC 24 changes
 
@@ -206,6 +212,8 @@ Cleanup and quarantine read protection paths from `~/.config/mole/whitelist`. Te
 Use `sweep history --receipts` and then `sweep restore RECEIPT --apply` to restore quarantined items. For an external move, keep the printed receipt path. If the mount name changes, use the new path, for example `sweep restore "/Volumes/New Name/.sweep-quarantine/TICKET" --apply`. Sweep checks the volume UUID and file identities before restoring. App and installer moves go straight to Finder Trash, where they can be recovered manually.
 
 ## Evidence
+
+[Released RC 25](https://github.com/iarmankhan/sweep/commit/f2823511bd6672fe1f03ddd8c3fe7fa105451281) passed 29 Blood tests, 128 unchanged upstream cases, eight isolated Python suites, five native harnesses and the Go analyzer comparison on Apple silicon. The same revision passed 136 upstream cases locally on Linux and 133 on each hosted Linux architecture. The published archives and 792 timing samples came from those Mac and hosted Linux builds. Live Mac status, PAM, real app changes and physical media were excluded. The SQLite safeguard skipped compaction.
 
 On Apple silicon running macOS 27.2.1, [f52e8c8](https://github.com/iarmankhan/sweep/commit/f52e8c8b88d86dddd5b26aebbc36757d9436c2b3) passed 29 Blood tests, five native harnesses, eight isolated Python suites, 128 unchanged upstream cases and the Go analyzer comparison. All 308 benchmark samples validated. The isolated run omitted live status and PAM checks. The ownership check skipped SQLite compaction. Missing offline dependencies prevented building the full upstream status package. Four synthetic CPU cases ran against the extracted calculation functions.
 

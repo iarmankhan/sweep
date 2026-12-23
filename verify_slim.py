@@ -13,6 +13,45 @@ from verify import BIN, slim, snapshot
 from verify_quarantine import interact
 
 
+def verify_seals(home, env, app):
+    # Plain resources must stay intact even if their own nested bundle
+    # designates the same file as its main executable.
+    clone = home / "Seals.app"
+    shutil.copytree(app, clone, symlinks=True)
+    contents = clone / "Contents"
+    main = contents / "MacOS/app"
+    nested = contents / "PlugIns/Test.bundle/Contents"
+    (nested / "MacOS").mkdir(parents=True)
+    (nested / "_CodeSignature").mkdir()
+    (nested / "_CodeSignature/CodeResources").write_bytes(plistlib.dumps({"files2": {}}))
+    (nested / "Info.plist").write_bytes(plistlib.dumps({"CFBundleExecutable": "nested"}))
+    (contents / "Info.plist").write_bytes(plistlib.dumps({"CFBundleExecutable": "app"}))
+    helper = contents / "MacOS/A & B"
+    for target in (helper, contents / "MacOS/plain", contents / "MacOS/unlisted", nested / "MacOS/nested"):
+        shutil.copyfile(main, target)
+    # Cross the seal cache limit. A refreshed outer seal must still
+    # exclude the original nested executable while admitting its siblings.
+    siblings = set()
+    for i in range(5):
+        sibling = nested.parent.parent / f"Tool{i}.bundle/Contents"
+        shutil.copytree(nested, sibling)
+        siblings.add(sibling / "MacOS/nested")
+    resources = contents / "_CodeSignature/CodeResources"
+    resources.parent.mkdir()
+    files = {"MacOS/A & B": {"cdhash": bytes(20)}, "MacOS/plain": {"hash2": bytes(32)},
+             "PlugIns/Test.bundle/Contents/MacOS/nested": {"hash2": bytes(32)}}
+    for fmt in (plistlib.FMT_XML, plistlib.FMT_BINARY):
+        resources.write_bytes(plistlib.dumps({"files2": files}, fmt=fmt))
+        before = snapshot(clone)
+        result = json.loads(subprocess.check_output([BIN, "slim", "-n", clone, "--json"], env=env))
+        expected = {main, helper, *siblings} if sys.platform == "darwin" else set()
+        assert {Path(row["path"]) for row in result["items"]} == expected, result
+        assert result["bytes"] == len(expected) * 1024 and snapshot(clone) == before
+    resources.write_bytes(b"malformed")
+    result = json.loads(subprocess.check_output([BIN, "slim", "-n", clone, "--json"], env=env))
+    assert not result["items"] and result["bytes"] == 0
+
+
 def verify_selection(home, env, app):
     subprocess.run(["git", "init", "-q", home], env=env, check=True)
     apps = app.parent
@@ -65,6 +104,7 @@ def verify(home):
     (home / ".Trash").mkdir(mode=0o700)
     with patch.dict(os.environ, HOME=str(home)):
         slim(apps)
+    verify_seals(home, env, app)
     (app / "Contents/Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": "org.fixture.slim"}))
     before = snapshot(apps)
     command = [BIN, "slim", app]

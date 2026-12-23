@@ -13,6 +13,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 static int app_leaf(char out[NAME_MAX + 1], const uint8_t *name, size_t n) {
@@ -22,15 +23,24 @@ static int app_leaf(char out[NAME_MAX + 1], const uint8_t *name, size_t n) {
     return strcmp(out, ".") && strcmp(out, "..");
 }
 
-// The caller pins Contents with Directory.open. Reject pipes, symlinks,
-// oversized plists and short reads without interpreting partial data.
+static int readable_info(const struct stat *st, size_t cap) {
+#ifdef __APPLE__
+    if (st->st_flags & SF_DATALESS) return 0;
+#endif
+    return S_ISREG(st->st_mode) && st->st_size > 0 && (uint64_t)st->st_size <= cap;
+}
+
+// Avoid opening a cloud placeholder. Recheck the opened file in case the
+// directory entry was replaced or evicted after preflight.
 int64_t sweep_app_info(uint64_t dir, uint8_t *out, size_t cap) {
-    int fd = openat(dirfd((DIR *)(uintptr_t)dir), "Info.plist",
-                    O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    int parent = dirfd((DIR *)(uintptr_t)dir);
+    struct stat before, st;
+    if (fstatat(parent, "Info.plist", &before, AT_SYMLINK_NOFOLLOW) || !readable_info(&before, cap)) return 0;
+    int fd = openat(parent, "Info.plist", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return 0;
-    struct stat st;
     size_t used = 0;
-    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size > 0 && (uint64_t)st.st_size <= cap) {
+    if (!fstat(fd, &st) && readable_info(&st, cap) && st.st_dev == before.st_dev &&
+        st.st_ino == before.st_ino && st.st_size == before.st_size) {
         while (used < (size_t)st.st_size) {
             ssize_t n = read(fd, out + used, st.st_size - used);
             if (n < 0 && errno == EINTR) continue;
@@ -66,7 +76,6 @@ int64_t sweep_app_link(uint64_t dir, const uint8_t *name, size_t n, uint8_t *buf
 #ifdef __APPLE__
 #include <CoreServices/CoreServices.h>
 #include <dispatch/dispatch.h>
-#include <time.h>
 
 struct app_date {
     CFURLRef url;
@@ -90,12 +99,8 @@ static void read_app_date(void *context) {
 #endif
 
 uint64_t sweep_app_now(void) {
-#ifdef __APPLE__
     time_t now = time(NULL);
     return now > 0 ? (uint64_t)now : 0;
-#else
-    return 0;
-#endif
 }
 
 // Spotlight can stall. The caller shares one deadline across all apps.

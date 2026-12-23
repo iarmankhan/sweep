@@ -445,6 +445,25 @@ def interactive_analyzer(root):
             assert b'"Library"/' in frame(b"\r")
             files = frame(b"t")
             assert b'"~/Library/local.bin"' in files and b"remote.bin" not in files
+            # The shortcut estimates old downloads but opens the complete
+            # directory for inspection, even under a non-preview invocation.
+            frame(b"t")
+            archive = root / "Downloads/old.zip"
+            put(archive, b"old")
+            age = time.time() - 100 * 86400
+            os.utime(archive, (age, age))
+            put(root / "Downloads/new.zip", b"new")
+            put(root / "Library/Logs/entry", b"log")
+            screen = frame(b"b")
+            assert b"System Logs" in screen
+            line, = [line for line in screen.splitlines() if b"Old Downloads" in line]
+            frame(line.strip(b"> ").split(b".", 1)[0], b"Enter open")
+            opened = frame(b"\r")
+            assert b"Read-only preview" in opened and b"old.zip" in opened and b"new.zip" in opened
+            assert b"Read-only preview" in frame(b"r")
+            assert b"Old Downloads" in frame(b"b")
+            archive.unlink()
+            assert b"Old Downloads" not in frame(b"r")
         os.write(master, b"q")
         assert proc.wait(timeout=5) == 0
         restored = termios.tcgetattr(slave)
@@ -549,6 +568,7 @@ def overview(home):
     assert orb["path"] == str(groups / "A.dev.orbstack/data") and not orb["cleanable"]
     assert any(row["name"] == "Xcode DerivedData" and row["cleanable"] for row in insights)
     assert result["total_size"] == sum(row["size"] for row in result["entries"] if not row["insight"])
+    assert sum(row["bytes"] for row in result["items"]) == result["total_size"]
     assert snapshot(home) == before
 
 

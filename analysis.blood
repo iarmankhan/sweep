@@ -289,7 +289,6 @@ priv fn overview_browse(base: str, top: Report) -> u8 needs { Directory, std.sys
             report.bytes = analysis_walk(dir, path, device, 0, false, mut scan, mut report)
             rank(mut report)
         }
-        for hint in report.overview_hints { std.sys.Stdio.write_out("${hint}\n")? }
         output(report, false, true)?
         let choice = answer("Directory number  /  b back  /  q quit  > " )?
         if choice == "q" || choice.is_empty() { return 0 }
@@ -336,17 +335,21 @@ priv fn overview_scan(base: str, debug: bool, mut scan: AnalysisScan) -> Report 
         report.bytes += size
         report.items.push(Item { path: path.clone(), is_dir: true, bytes: size, partial: errors != report.errors })
     }
-    // Keep summary hints outside the numbered, selectable paths.
-    for entry in scan.entries {
-        if entry.name == "Old Downloads (90d+)" {
-            report.overview_hints.push("${entry.name}  ~${display_size(entry.size)}")
-        }
-    }
-    if scan.orb is .Some(orb) && orb.size > 0 {
-        report.overview_hints.push("OrbStack Data  ${display_size(orb.size)}")
-    }
+    if scan.orb is .Some(orb) && (orb.size > 0 || orb.scan_status != "complete") { scan.entries.push(orb.clone()) }
     rank(mut report)
     report
+}
+
+// These are shortcuts into folders already counted in the local scan.
+// Only terminal reports get overlapping rows. Keep inventory totals intact.
+priv fn overview_shortcuts(entries: Vec<Entry>, mut report: Report) {
+    for entry in entries {
+        if !entry.insight || !entry.is_dir || entry.scan_status != "complete" || entry.size == 0 { continue }
+        let label = if entry.name == "Old Downloads (90d+)" { "${entry.name} estimate" } else { entry.name.clone() }
+        report.overview_labels.insert(entry.path.clone(), label)
+        report.items.push(Item { path: entry.path.clone(), bytes: entry.size, is_dir: true })
+    }
+    rank(mut report)
 }
 
 priv fn analyze_overview(json: bool, debug: bool, preview: bool) -> u8 needs { Directory, Quarantine, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
@@ -355,7 +358,6 @@ priv fn analyze_overview(json: bool, debug: bool, preview: bool) -> u8 needs { D
     let scan = AnalysisScan { home: base.clone(), deadline: start + 15000 }
     let report = overview_scan(base, debug, mut scan)
     let entries = scan.entries
-    if scan.orb is .Some(orb) && (orb.size > 0 || orb.scan_status != "complete") { entries.push(orb.clone()) }
     for item in report.items {
         entries.push(Entry { name: overview_name(item.path, base), path: item.path.clone(), size: item.bytes,
             is_dir: true, scan_status: if item.partial { "partial" } else { "complete" } })
@@ -370,6 +372,7 @@ priv fn analyze_overview(json: bool, debug: bool, preview: bool) -> u8 needs { D
     } else {
         std.sys.Stdio.write_out("Disk overview   ${display_size(report.bytes)}   Local folders only\n")?
         if Directory.terminal() == 1 {
+            overview_shortcuts(entries, mut report)
             if Directory.menu_screen() == 0 { return overview_browse(base, report)? }
             return browser("", base, report, preview)?
         }

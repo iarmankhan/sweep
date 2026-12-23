@@ -295,6 +295,7 @@ priv fn combined(roots: Vec<str>, mode: str, optional: bool, debug: bool, includ
                 problem(item.path, mut report)
                 continue
             }
+            if part.show_ages && part.purge_ages.lookup(item.path) is .Some(age) { report.purge_ages.insert(item.path.clone(), age.clone()) }
             if part.identities.lookup(item.path) is .Some(id) { report.identities.insert(item.path.clone(), id.clone()) }
             report.bytes += item.bytes
             report.items.push(move item)
