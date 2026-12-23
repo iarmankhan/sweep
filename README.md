@@ -1,34 +1,79 @@
 # Sweep
 
-A read-only developer disk inventory for macOS and Linux, written in Blood. This project is porting a subset of the artifact discovery and disk analysis features in [Mole](https://github.com/tw93/Mole). It is independent of the upstream project.
+Find build artifacts, explore large directories, and move individual caches aside with a way back. Sweep is an independent, open-source CLI inspired by [Mole](https://github.com/tw93/Mole). Written in Blood with C adapters for operating-system calls.
 
-## Try it
+![Sweep scanning four sample projects](docs/scan.png)
 
-Build with [Blood](https://blood-lang.org/) 0.0.19 and a C compiler. Blood handles discovery rules, traversal, accounting and output. A small POSIX adapter opens directories relative to their parents and reads metadata.
+## Install
+
+Download a matching archive from [Releases](https://github.com/iarmankhan/sweep/releases) and verify its SHA-256 before extracting. Linux builds target Ubuntu 24.04 or compatible glibc. Apple silicon requires macOS 15+. Only platforms with a verified release artifact are listed in the release assets.
+
+To build from source, install [Blood](https://blood-lang.org/) 0.0.19 and a C compiler, then run `scripts/build-release.sh`. Install `git` and `lsof` for the cleanup checks. Do not run Sweep with sudo.
+
+## Find the space
 
 ```sh
-scripts/build-release.sh
-./sweep scan "$PWD"
-./sweep analyze "$PWD" --json
+./sweep status
+./sweep analyze "$PWD"
+./sweep browse "$PWD"
+./sweep scan "$PWD" --json
+./sweep clean --dry-run
+./sweep large "$HOME/Downloads" 250
+./sweep installer "$HOME/Downloads"
+./sweep apps /Applications
 ```
 
-Use a physical directory path. On macOS, `pwd -P` resolves aliases such as `/tmp`. The scanner refuses symlinks in the supplied path and skips symlink entries. Start with one local project tree. Directory traversal may cross mounts and touch cloud-backed paths.
+| Command | What it shows |
+| --- | --- |
+| status [PATH] | Volume capacity and space available to the current user |
+| analyze ROOT | Immediate children ranked by recursive size |
+| browse ROOT | Pick a directory by number, go back with b, quit with q |
+| scan ROOT or purge ROOT | Outermost project artifacts with supporting markers |
+| clean [HOME] | Known developer caches under a home directory, including Xcode DerivedData, Playwright, pip, npm and Homebrew |
+| large ROOT [MiB] | Individual files at or above the threshold, default 100 MiB |
+| installer ROOT | DMG, PKG, MPKG, XIP, DEB, RPM and AppImage packages |
+| apps ROOT | Outermost macOS app bundles by size |
 
-- `scan` lists the outermost recognized artifacts, largest first. `purge` is a read-only alias. Neither command removes anything.
-- `analyze` totals the immediate children of the root recursively, including hidden files.
-- `--json` returns the mode, total bytes, items with paths and byte counts, and the number of errors. Status 1 means an incomplete scan or output failure. Status 2 means invalid arguments. Directory depth is limited to 128 and names must be UTF-8.
+Inventories are read-only. Add `--json` for structured output except in the interactive browser. Use physical paths such as `pwd -P`. Symlinks in the supplied path are refused and symlink entries are skipped. Directory depth is limited to 128 and names must be UTF-8. An incomplete scan exits 1. Invalid arguments exit 2. Scans can cross mounts and touch cloud-backed paths, so prefer a specific local project tree. Hard links, sparse files and APFS clones can make logical size very different from recoverable space.
 
-Sizes are logical file lengths counted per directory entry. Hard links, sparse files and APFS clones can make this very different from recoverable space.
+## Move one item and restore it
 
-## Which directories qualify?
+Review the exact path and stop any build using it. For example, from a Next.js project you can preview the move.
+
+```sh
+./sweep quarantine "$(pwd -P)/.next"
+```
+
+Repeat with `--apply` to move it to a private directory under `$HOME/.sweep-quarantine`. The command prints a receipt path. List active receipts with `./sweep history` or `./sweep history --json`. Set `receipt` to the absolute path for the item you want to recover.
+
+```sh
+./sweep restore "$receipt"
+./sweep restore "$receipt" --apply
+```
+
+Restore refuses to overwrite a replacement directory. On macOS, `./sweep trash "$receipt"` previews a handoff to the user's existing private Trash. Add `--apply` to move it there. After handoff use Finder to recover the item manually. Sweep does not empty Trash or permanently delete files. Moving items on the same volume does **not** release disk space. Linux supports quarantine and restore only.
+
+### Safeguards and limits
+
+- Only selected names from the original project rules and exact [cache paths](inventory.blood) are eligible. The project list is `node_modules`, `target`, `.venv`, `venv`, `.next`, `.nuxt`, `.turbo`, `.parcel-cache`, `.pytest_cache`, `.mypy_cache`, and `.ruff_cache`. App bundles, installers, arbitrary large files and whole projects cannot be moved.
+- Moves require absolute paths, checked ownership and permissions, same-volume atomic rename without replacement, and checks for tracked files, open handles, nested Git metadata, project manifests and deployment keys. Ineligible moves fail closed.
+- The checks cannot prove a directory is disposable. Git and lsof only see what their environment permits. Local edits in ignored files, processes that reopen files, and changes deep in a tree during the scan can go undetected. Keep a backup. Receipt checks detect selected changes and do not authenticate against someone controlling your account.
+- Sweep does not implement Mole's full purge rules, automatic age policy, uninstaller, system optimization, architecture slimming, or live system monitor.
+
+## Project discovery rules
 
 | Directory | Evidence required |
 | --- | --- |
 | node_modules | package.json plus matching lockfile and npm, pnpm or Yarn installation metadata |
 | target | Cargo.toml or pom.xml |
-| .next, .nuxt, .turbo, .parcel-cache | package.json |
-| .pytest_cache, .mypy_cache, .ruff_cache | pyproject.toml or requirements.txt |
+| .next, .nuxt, .turbo, .parcel-cache, .output, .expo, .angular, .svelte-kit, .astro, dist | package.json |
+| .pytest_cache, .mypy_cache, .ruff_cache, .tox, .nox, __pycache__ | pyproject.toml or requirements.txt |
 | venv, .venv | pyvenv.cfg inside the environment |
+| build, .gradle, .cxx | Gradle build file |
+| .build, .dart_tool, .terragrunt-cache | Corresponding Swift, Dart or Terragrunt manifest |
+| .zig-cache, zig-out | build.zig |
+| Pods | Podfile and Podfile.lock |
+| vendor | composer.json, composer.lock and autoload.php |
 
 Discovery skips Git metadata and excludes candidates containing nested Git metadata, deployment keypair filenames or selected root project manifests. Sweep does not check the Git index, recent activity, running processes or local changes. Never pipe these results into a removal command.
 
@@ -38,6 +83,7 @@ Discovery skips Git metadata and excludes candidates containing nested Git metad
 blood check && blood lint && blood test
 scripts/build-release.sh
 python3 verify.py
+python3 verify_quarantine.py
 git clone https://github.com/tw93/Mole.git reference
 git -C reference checkout --detach e1180cc9e61de3461f4179e51d8da640848784bc
 python3 benchmark.py --mole reference > samples.csv
@@ -53,11 +99,11 @@ The [reference workflow](.github/workflows/reference.yml) runs the five upstream
 
 | Projects | Files per artifact | Sweep scan | Sweep analyze | Mole discovery via find |
 | ---: | ---: | ---: | ---: | ---: |
-| 3 | 10 | 0.765 | 0.727 | 122.802 |
-| 60 | 10 | 2.205 | 2.206 | 477.343 |
-| 3 | 2,000 | 8.260 | 8.256 | 124.200 |
+| 3 | 10 | 1.018 | 1.073 | 166.787 |
+| 60 | 10 | 2.206 | 2.129 | 474.651 |
+| 3 | 2,000 | 8.429 | 7.996 | 117.703 |
 
-[macOS 15 raw samples](benchmarks/macos.csv) from [the same checks on GitHub Actions](https://github.com/iarmankhan/sweep/actions/runs/51299803361), also in milliseconds.
+Earlier scanner build (0.1.0) [macOS 15 raw samples](benchmarks/macos.csv) from [the same checks on GitHub Actions](https://github.com/iarmankhan/sweep/actions/runs/51299803361), also in milliseconds.
 
 | Projects | Files per artifact | Sweep scan | Sweep analyze | Mole discovery via find |
 | ---: | ---: | ---: | ---: | ---: |

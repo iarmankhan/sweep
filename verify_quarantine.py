@@ -70,6 +70,16 @@ def verify(home):
     assert "Would move" in cli("restore", receipt)
     assert not target.exists()
 
+    metadata = receipt / "origin.json"
+    original = metadata.read_bytes()
+    altered = json.loads(original)
+    altered["path"] = str(project / ".next")
+    metadata.write_text(json.dumps(altered))
+    cli("history", "--json", ok=False)
+    cli("restore", receipt, "--apply", ok=False)
+    assert payload.is_dir() and not (project / ".next").exists()
+    metadata.write_bytes(original)
+
     # Even an empty directory may be a fresh build. Never replace it.
     target.mkdir()
     cli("restore", receipt, "--apply", ok=False)

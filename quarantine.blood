@@ -83,6 +83,7 @@ priv fn refuse(reason: str) -> u8 needs { std.sys.Stdio } {
 @derive(std.Json)
 priv struct Origin {
     ticket: str,
+    leaf: str,
     path: str,
     project: Vec<u64>,
     artifact: Vec<u64>,
@@ -124,7 +125,7 @@ priv fn place(home: u64, base: str, path: str, apply: bool) -> u8 needs { Direct
     if folder == 0 { return refuse("cannot open receipt") }
     defer Directory.close(folder)
     let .Some(id) = snapshot(folder, 1) else { return refuse("unsafe receipt permissions") }
-    let receipt = Origin { ticket: ticket.clone(), path: path.clone(), project: project.clone(), artifact: data.clone(), folder: id.clone() }
+    let receipt = Origin { ticket: ticket.clone(), leaf: a.name.clone(), path: path.clone(), project: project.clone(), artifact: data.clone(), folder: id.clone() }
     let location = "${base}/${STORE}/${ticket}"
     if Quarantine.write(folder, std.json.encode(receipt)) != 1 { return refuse("could not save receipt before moving") }
     if !pinned(a.parent, project, 0) || !pinned(location, id, 1) ||
@@ -144,7 +145,9 @@ priv fn read_origin(base: str, folder: u64, ticket: str) -> Option<Origin> needs
         std.json.Bad { .. } => { return .None },
         std.Malformed { .. } => { return .None },
     }
-    if result.ticket != ticket || !same(folder, result.folder, 1) || artifact(base, result.path).is_none() { return .None }
+    // Parent identity alone cannot detect an accidental basename edit.
+    let .Some(destination) = artifact(base, result.path) else { return .None }
+    if result.ticket != ticket || !same(folder, result.folder, 1) || destination.name != result.leaf { return .None }
     .Some(result)
 }
 

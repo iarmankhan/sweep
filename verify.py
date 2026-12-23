@@ -115,6 +115,10 @@ def inventory(root):
         assert [row["path"] for row in data["items"]] == expected
     space = json.loads(subprocess.check_output([BIN, "status", home, "--json"]))
     assert 0 <= space["available"] <= space["capacity"] and space["capacity"] > 0
+    root_browser = home / "Applications"
+    listing = subprocess.check_output([BIN, "browse", root_browser], input=b"1\nb\nq\n")
+    assert b"Examples.app/Contents" in listing and listing.count(b"Directory number") == 3
+    assert subprocess.run([BIN, "browse", home / "missing"], input=b"", capture_output=True).returncode == 1
     assert snapshot(home) == before
 
     for manifest, name in [("Package.swift", ".build"), ("build.gradle.kts", ".gradle"),
