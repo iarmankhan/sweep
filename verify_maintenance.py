@@ -202,6 +202,11 @@ fi
         assert subprocess.run([binary, command], env=env, capture_output=True).returncode
         subprocess.check_output([binary, command, "-n"], env=env)
         subprocess.check_output([binary, command], env=dict(env, MOLE_DRY_RUN="1"))
+    for flag in ("-f", "--force"):
+        preview = subprocess.check_output([binary, "update", flag, "-n"], env=env)
+        assert b"brew upgrade iarmankhan/tap/sweep" in preview
+    nightly = subprocess.run([binary, "update", "--nightly", "--force"], env=env, capture_output=True)
+    assert nightly.returncode == 1 and b"Homebrew installs follow stable releases" in nightly.stderr
     assert not changes.exists()
     if os.geteuid() == 0:
         return

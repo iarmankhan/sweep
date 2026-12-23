@@ -64,6 +64,7 @@ pub extern service Directory {
     fn slim_close(fd: i32) = "sweep_slim_close"
     fn terminal() -> i32 = "sweep_terminal"
     fn inactive(dir: u64) -> i32 = "sweep_inactive"
+    fn identity(dir: u64, mut out: [u64]) -> i32 = "sweep_directory_identity"
     fn modified(dir: u64) -> u64 = "sweep_modified"
     fn probe(path: [u8]) -> i32 = "sweep_probe"
     fn save(home: u64, key: i32, previous: [u8], data: [u8]) -> i32 = "sweep_settings_save"
@@ -393,6 +394,7 @@ priv fn walk(dir: u64, path: str, task: Task, depth: u64, mut report: Report) ->
                     if defaults { report.identities.insert(file.clone(), move identity) }
                     report.items.push(Item { path: move file, bytes: size, review_only: !defaults || meta[13] != 1 })
                 },
+                .Candidate | .Nested(_) if report.mode == "clean" => { report.files += 1 },
                 .Size | .Candidate | .Nested(_) | .Activity(_) => {},
             }
         }

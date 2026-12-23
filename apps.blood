@@ -796,6 +796,9 @@ priv fn uninstall_selection(report: Report, apps: Vec<AppListing>, chosen: Vec<u
                 std.sys.Stdio.eprintln("sweep: changed or protected item, move refused ${terminal_path(item.path)}")
                 return removal_failed(moved)
             }
+            if !arrived(trash, item.destination, item.stamp) || !pinned(trash_path, target, 1) {
+                return refuse("move completed but identity changed. Check Trash for ${terminal_path(item.destination)}. ${moved} earlier moves verified")
+            }
             moved += 1
             record_move(base, "uninstall")
             std.sys.Stdio.write_out("Moved ${terminal_path(item.path)} to Trash as ${terminal_path(item.destination)}\n")?
@@ -938,7 +941,7 @@ priv fn permanent_uninstall(base: str, app: AppListing, item: TrashEntry, trash:
        Quarantine.relocate(source, leaf, stage, item.destination, item.stamp) != 1 {
         return refuse("staging refused. Original retained")
     }
-    if !pinned(path, id, 1) || Quarantine.idle(path) != 1 {
+    if !arrived(stage, item.destination, item.stamp) || !pinned(path, id, 1) || Quarantine.idle(path) != 1 {
         return refuse("staging changed or in use. Recover staged files from Trash")
     }
     let .Some(current) = configured_paths(base, true) else { return refuse("cannot verify rules. Recover the app from staging in Trash") }

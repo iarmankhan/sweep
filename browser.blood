@@ -5,6 +5,7 @@ namespace sweep
 // never on a cursor movement, and the highlight follows its path across sorts.
 priv struct BrowseLevel { path: str, focus: str = "" }
 priv struct BrowseView {
+    preview: bool = false, downloads: bool = false,
     rows: Vec<u64> = [], cursor: u64 = 0, page: u64 = 1,
     by_name: bool = false, hidden: bool = true, editing: bool = false,
     // Keys index the immutable report, never the sorted/filtered viewport.
@@ -91,7 +92,12 @@ priv fn browse_draw(path: str, report: Report, mut view: BrowseView) needs { Dir
         let suffix = if item.is_dir { "/" } else { "" }
         out.push("${marker}${lead}${browse_label(label, room)}${suffix}${reset}\n")
     }
-    out.push("Space mark  o open  f reveal  p Quick Look  c copy paths\n")
+    if view.preview { out.push("Read-only preview  Space mark\n") }
+    else if std.os.macos() {
+        let remove = if view.downloads { "  Del Trash" } else { "" }
+        out.push("Space mark  o open  f reveal  p preview  c copy${remove}\n")
+    }
+    else { out.push("Space mark  o open  f reveal  p Quick Look  c copy paths\n") }
     if !view.editing && !view.notice.is_empty() { out.push("${view.notice}\n") }
     else if view.editing || !view.filter.is_empty() {
         out.push("Filter: ${browse_label(browse_query(view), if width > 12 { width-12 } else { 8 })}\n")
@@ -120,7 +126,7 @@ priv fn edit_filter(key: i32, report: Report, mut view: BrowseView) {
     browse_rows(report, "", mut view)
 }
 
-priv enum BrowseAction { Quit, Back, Refresh, Top, Enter(str) }
+priv enum BrowseAction { Quit, Back, Refresh, Top, Enter(str), Trash(Vec<str>) }
 
 priv fn browse_input(path: str, report: Report, mut view: BrowseView) -> BrowseAction needs { Directory, std.sys.Stdio } fails { std.sys.IoError } {
     loop {
@@ -167,7 +173,15 @@ priv fn browse_input(path: str, report: Report, mut view: BrowseView) -> BrowseA
             continue
         }
         let action = if key >= 'A' && key <= 'Z' { key+32 } else { key }
+        if key == 8 || key == 127 || key == 262 {
+            if !number.is_empty() { continue }
+            if view.preview { view.notice = "Read-only preview"; continue }
+            if !std.os.macos() { view.notice = "Finder Trash requires macOS"; continue }
+            if !view.downloads { view.notice = "Open a fully scanned ~/Downloads folder"; continue }
+            return .Trash(browse_targets(key, report, view))
+        }
         if action == 'o' || action == 'f' || action == 'p' || action == 'c' {
+            if view.preview { view.notice = "Read-only preview"; continue }
             view.notice = browse_files(action, report, view)?
             continue
         }
@@ -203,7 +217,7 @@ priv fn browse_directory(path: str, report: Report, large: Vec<FileEntry>, mut v
                 top.items.push(Item { path: file.path.clone(), bytes: file.size })
                 top.bytes += file.size
             }
-            let files = BrowseView {}
+            let files = BrowseView { preview: view.preview }
             browse_rows(top, "", mut files)
             let response = browse_input(path, top, mut files)?
             if response is .Back | .Top { continue }
@@ -213,10 +227,12 @@ priv fn browse_directory(path: str, report: Report, large: Vec<FileEntry>, mut v
     }
 }
 
-priv fn browser(root: str, home: str, top: Report) -> u8 needs { Directory, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn browser(root: str, home: str, top: Report, preview: bool) -> u8 needs { Directory, Quarantine, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     let stack: Vec<BrowseLevel> = [BrowseLevel { path: root.clone() }]
-    let view = BrowseView {}
+    let view = BrowseView { preview: preview }
     let first = true
+    let exit_code: u8 = 0
+    let downloads = join(home_path() ?? "", "Downloads")
     loop {
         let index = stack.len()-1
         let path = stack[index].path.clone()
@@ -235,18 +251,25 @@ priv fn browser(root: str, home: str, top: Report) -> u8 needs { Directory, std.
             rank(mut report)
         }
         first = false
+        view.downloads = path == downloads && report.errors == 0
         view.selected = Set.new<u64>()
         view.selected_bytes = 0
         browse_rows(report, stack[index].focus, mut view)
         let action = browse_directory(path, report, scan.large, mut view)?
         match action {
-            .Quit => { std.sys.Stdio.write_out("\n")?; return 0 },
+            .Quit => { std.sys.Stdio.write_out("\n")?; return exit_code },
+            .Trash(paths) => {
+                if preview { continue }
+                if browse_trash(path, report, paths)? != 0 { exit_code = 1 }
+                let _ = answer("Press Enter to rescan > ")?
+                continue
+            },
             .Refresh => {
                 if !view.rows.is_empty() { stack[index].focus = report.items[view.rows[view.cursor]].path.clone() }
                 continue
             },
             .Back | .Top => {
-                if index == 0 { std.sys.Stdio.write_out("\n")?; return 0 }
+                if index == 0 { std.sys.Stdio.write_out("\n")?; return exit_code }
                 let _ = stack.pop() ?? BrowseLevel { path: "" }
             },
             .Enter(child) => {

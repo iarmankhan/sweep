@@ -133,9 +133,10 @@ priv fn skip_analysis_dir(path: str, name: str) -> bool {
 // nested insight rows during that walk, without counting their bytes twice.
 priv fn analysis_walk(dir: u64, path: str, device: u64, depth: u64, track_large: bool, mut scan: AnalysisScan, mut report: Report) -> u64 needs { Directory } {
     let buf = std.bytes.Bytes.zeroed(1024)
-    let meta: Vec<u64> = [0,0,0,0,0,0,0,0,0,0,0]
+    let meta: Vec<u64> = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
     let trash = report.mode == "trash_size"
-    let fields = if scan.details { 11u64 } else { 2u64 }
+    let browser_files = depth == 0 && report.mode == "browse" && scan.details && basename(path) == "Downloads"
+    let fields = if browser_files { 16u64 } else if scan.details { 11u64 } else { 2u64 }
     let total = 0u64
     loop {
         if !scan.explicit && (scan.remaining == 0 || Directory.clock_ms() >= scan.deadline) {
@@ -211,6 +212,9 @@ priv fn analysis_walk(dir: u64, path: str, device: u64, depth: u64, track_large:
         if total > 18446744073709551615u64 - size { report.errors += 1; break }
         if depth == 0 && (scan.explicit || report.mode == "browse") {
             let partial = errors != report.errors
+            if browser_files && meta[15] == 1 && meta[10] == 0 && meta[8] == device && download_candidate(name) {
+                report.identities.insert(join(path, name), [meta[8], meta[7], meta[11], meta[12], meta[13], meta[14]])
+            }
             report.items.push(Item { path: join(path, name), bytes: size, is_dir: meta[0] == 2, partial: partial })
             if scan.details {
                 scan.entries.push(Entry { name: name.clone(), path: join(path, name), size: scan.measured - before,
@@ -289,7 +293,7 @@ priv fn overview_scan(base: str, debug: bool, mut scan: AnalysisScan) -> Report 
     report
 }
 
-priv fn analyze_overview(json: bool, debug: bool) -> u8 needs { Directory, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+priv fn analyze_overview(json: bool, debug: bool, preview: bool) -> u8 needs { Directory, Quarantine, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     let .Some(base) = home_path() else { return usage_error("invalid HOME") }
     let start = Directory.clock_ms()
     let scan = AnalysisScan { home: base.clone(), deadline: start + 15000 }
@@ -310,7 +314,7 @@ priv fn analyze_overview(json: bool, debug: bool) -> u8 needs { Directory, std.s
         std.sys.Stdio.write_out("Disk overview   ${display_size(report.bytes)}   Local folders only\n")?
         if Directory.terminal() == 1 {
             if Directory.menu_screen() == 0 { return overview_browse(base, report)? }
-            return browser("", base, report)?
+            return browser("", base, report, preview)?
         }
         for e in entries {
             let marker = if e.insight { " (included in total)" } else { "" }
@@ -332,14 +336,14 @@ priv fn target_error(raw: str, root: str) -> str needs { Directory } {
     "open ${root}: inaccessible or unsafe directory"
 }
 
-priv fn analyze(words: Vec<str>, json: bool, debug: bool) -> u8 needs { Directory, std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+priv fn analyze(words: Vec<str>, json: bool, debug: bool, preview: bool) -> u8 needs { Directory, Quarantine, std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     let override = if std.os.env_bytes("MO_ANALYZE_PATH") is .Some(bytes) {
         try { bytes.to_str()? } catch { std.Malformed { .. } => { return usage_error("invalid MO_ANALYZE_PATH") }, }
     } else { "" }
     let roots: Vec<str> = if override.is_empty() { words.clone() } else { [override.clone()] }
-    if roots.is_empty() { return analyze_overview(json, debug)? }
+    if roots.is_empty() { return analyze_overview(json, debug, preview)? }
     if !json && roots.len() > 1 { return usage_error("multiple paths require --json") }
-    if !json && Directory.terminal() == 1 { return browse(roots[0])? }
+    if !json && Directory.terminal() == 1 { return browse(roots[0], preview)? }
     let code: u8 = 0
     for raw in roots {
         let root = std.path.normalize(if raw.starts_with("/") { raw.clone() } else { join(std.sys.Fs.resolve(".")?, raw) })

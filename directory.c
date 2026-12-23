@@ -209,7 +209,22 @@ int64_t sweep_next(uint64_t dir, uint8_t *name, size_t cap, uint64_t *meta, size
             meta[11] = t.tv_sec < 0 || (uint64_t)t.tv_sec > (UINT64_MAX - t.tv_nsec) / 1000000000
                 ? UINT64_MAX : (uint64_t)t.tv_sec * 1000000000 + (uint64_t)t.tv_nsec;
         }
-        if (count == 11) {
+        if (count == 16) {
+            // Bind a browser action to the original direct child, without
+            // replacing the allocated-byte or clone fields used for display.
+#ifdef __APPLE__
+            struct timespec m = st.st_mtimespec, c = st.st_ctimespec;
+            int local = !(st.st_flags & (SF_DATALESS | UF_IMMUTABLE | SF_IMMUTABLE | UF_APPEND | SF_APPEND));
+#else
+            struct timespec m = st.st_mtim, c = st.st_ctim;
+            int local = 1;
+#endif
+            meta[11] = m.tv_sec; meta[12] = m.tv_nsec;
+            meta[13] = c.tv_sec; meta[14] = c.tv_nsec;
+            meta[15] = local && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
+                !(st.st_mode & 07133) && st.st_nlink == 1;
+        }
+        if (count == 11 || count == 16) {
             meta[10] = 0;
             if (S_ISLNK(st.st_mode)) {
                 meta[0] = 3;
@@ -259,6 +274,14 @@ int32_t sweep_probe(const uint8_t *path, size_t len) {
     uint64_t dir = sweep_open(0, path, len);
     if (!dir) return errno == ENOENT ? 0 : -1;
     sweep_close(dir);
+    return 1;
+}
+
+int32_t sweep_directory_identity(uint64_t dir, uint64_t *out, size_t count) {
+    struct stat st;
+    if (count != 2 || fstat(dirfd((DIR *)(uintptr_t)dir), &st)) return 0;
+    out[0] = st.st_dev;
+    out[1] = st.st_ino;
     return 1;
 }
 

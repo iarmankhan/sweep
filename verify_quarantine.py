@@ -40,6 +40,56 @@ def interact(home, env, args, prompts, expected=0):
         os.close(master)
 
 
+def verify_analyzer_trash(home):
+    downloads = home / "Downloads"
+    downloads.mkdir(mode=0o700)
+    trash = home / ".Trash"
+    trash.mkdir(mode=0o700)
+    env = dict(HOME=str(home), TERM="xterm", NO_COLOR="1", PATH="/usr/bin:/bin:/usr/sbin:/sbin")
+    movie = downloads / "clip.mov"
+    movie.write_bytes(b"fixture")
+    movie.chmod(0o600)
+    view = ("analyze", str(downloads) + "/")
+    delete = (b"q quit", b"\x1b[3~")
+    interact(home, env, (*view, "-n"), [delete, (b"Read-only preview", b"q")])
+    assert movie.exists() and not list(trash.iterdir())
+    if sys.platform != "darwin":
+        interact(home, env, view, [delete, (b"Finder Trash requires macOS", b"q")])
+        return
+
+    def review(*prompts, expected=1):
+        interact(home, env, view, [delete, *prompts, (b"Press Enter to rescan", b"\n"), (b"q quit", b"q")], expected=expected)
+
+    def replace_before_confirm():
+        movie.rename(home / "original")
+        movie.write_bytes(b"changed")
+        movie.chmod(0o600)
+        return b"yes\n"
+
+    def protect_before_confirm():
+        rules = home / ".config/mole/whitelist"
+        rules.parent.mkdir(parents=True)
+        rules.write_text(str(movie) + "\n")
+        return b"yes\n"
+
+    review((b"Type yes", b"\n"), expected=0)
+    review((b"Type yes", replace_before_confirm))
+    review((b"Type yes", protect_before_confirm))
+    assert movie.read_bytes() == b"changed" and not list(trash.iterdir())
+    (home / ".config/mole/whitelist").unlink()
+    os.link(movie, home / "shared")
+    review()
+    (home / "shared").unlink()
+    (trash / movie.name).write_bytes(b"keep")
+    review()
+    assert movie.exists() and (trash / movie.name).read_bytes() == b"keep"
+    (trash / movie.name).unlink()
+    review((b"Type yes", b"yes\n"), expected=0)
+    assert not movie.exists() and (trash / movie.name).read_bytes() == b"changed"
+    moves = json.loads(subprocess.check_output([BINARY, "history", "--json"], env=env))["sessions"]
+    assert len(moves) == 1 and moves[0]["command"] == "analyze" and moves[0]["actions"]["trashed"] == 1
+
+
 def verify_installer_index(home):
     downloads = home / "Downloads"
     nested = downloads / "nested"
@@ -388,6 +438,19 @@ def verify(home):
     cli("restore", entry["receipt"], "--apply")
     assert (http / "index").read_bytes() == b"cache" and token.read_bytes() == b"keep"
 
+    # Keep certificate stores in place through a real cache quarantine and restore.
+    sonar = home / ".sonar"
+    (sonar / "cache").mkdir(parents=True)
+    (sonar / "cache/download").write_bytes(b"fixture")
+    (sonar / "ssl").mkdir()
+    store = sonar / "ssl/keystore"
+    store.write_bytes(b"private")
+    cli("quarantine", sonar / "cache", "--apply")
+    [entry] = history()
+    assert not (sonar / "cache").exists() and store.read_bytes() == b"private"
+    cli("restore", entry["receipt"], "--apply")
+    assert (sonar / "cache/download").read_bytes() == b"fixture" and store.read_bytes() == b"private"
+
     # Only hand off to a private fixture Trash, never a user's system Trash.
     trash = home / ".Trash"
     trash.mkdir(mode=0o700)
@@ -462,6 +525,8 @@ if __name__ == "__main__":
     os.umask(0o077)
     with tempfile.TemporaryDirectory() as tmp:
         verify_permanent_purge(Path(tmp).resolve())
+    with tempfile.TemporaryDirectory() as tmp:
+        verify_analyzer_trash(Path(tmp).resolve())
     with tempfile.TemporaryDirectory() as tmp:
         verify_installer_index(Path(tmp).resolve())
     with tempfile.TemporaryDirectory() as tmp:

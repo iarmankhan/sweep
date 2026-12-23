@@ -8,7 +8,7 @@ revision=e1180cc9e61de3461f4179e51d8da640848784bc
 test "$(git -C "$reference" rev-parse HEAD)" = "$revision"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-git -C "$reference" archive "$revision" tests/cli.bats tests/installer.bats tests/purge.bats tests/clean_core.bats tests/completion.bats tests/zsh_completion_pty.py tests/history.bats tests/helpers tests/purge_guards.bats tests/purge_config_paths.bats tests/slim.bats tests/optimize_summary.bats lib | tar -xf - -C "$work"
+git -C "$reference" archive "$revision" tests/cli.bats tests/installer.bats tests/purge.bats tests/clean_core.bats tests/completion.bats tests/zsh_completion_pty.py tests/history.bats tests/helpers tests/purge_guards.bats tests/purge_config_paths.bats tests/manage_whitelist.bats tests/slim.bats tests/optimize_summary.bats lib | tar -xf - -C "$work"
 mkdir "$work/bin"
 cp ./sweep "$work/mole"
 ln -s mole "$work/mo"
@@ -53,7 +53,8 @@ bats --formatter tap --filter "$history_filter" "$work/tests/history.bats"
 bats --formatter tap --filter '^(MOLE_DRY_RUN enables the complete clean preview|mo clean --dry-run (reports user cache|writes no probe)|mo clean rejects removed cleanup selection flags|mo clean honors whitelist entries)' "$work/tests/clean_core.bats"
 
 bats --formatter tap --filter '^mo slim is routed and listed in help' "$work/tests/slim.bats"
-bats --formatter tap --filter '^purge paths preserves a single custom path' "$work/tests/purge_config_paths.bats"
+bats --formatter tap --filter '^(clean, purge and optimize refuse|whitelist entrypoints refuse)' "$work/tests/manage_whitelist.bats"
+bats --formatter tap --filter '^(purge paths preserves a single custom path|purge refuses unreadable custom paths|purge refuses a config path)' "$work/tests/purge_config_paths.bats"
 bats --formatter tap --filter '^mo purge run from inside a project' "$work/tests/purge_guards.bats"
 
 purge_filter='^mo purge(: shows in help text| --help includes| -h shows)'

@@ -2,6 +2,7 @@ name: Mole reference
 on:
   workflow_dispatch:
   push:
+    branches: ["**"]
     paths: [.github/workflows/reference.yml]
 permissions:
   contents: read

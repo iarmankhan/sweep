@@ -1,6 +1,49 @@
 // SPDX-License-Identifier: GPL-3.0-only
 namespace sweep
 
+// Explain a failed settings read without opening a symlink target or retrying the action.
+priv fn setting_refusal(base: str, key: i32, fallback: str) -> u8 needs { Directory, std.sys.Stdio } {
+    let title = if key == 0 { "purge paths" } else if key == 1 { "whitelist" } else { "optimization whitelist" }
+    for app in ["sweep", "mole"] {
+        let parent = join(base, ".config/${app}")
+        if Directory.probe(parent) == 0 { continue }
+        let dir = Directory.open(0, parent)
+        if dir == 0 {
+            return refuse("Cannot access your ${title} directory: ${terminal_path(parent)}. Check for links and permissions (chmod u+rx for directories you own).")
+        }
+        defer Directory.close(dir)
+        let names: Vec<str> = [setting_filename(key)]
+        if app == "mole" && key == 2 { names.push("whitelist_checks") }
+        for name in names {
+            let path = join(parent, name)
+            let readable = Directory.file(dir, name)
+            if readable == 1 { continue }
+            if readable < 0 {
+                return refuse("Cannot read your ${title}: ${terminal_path(path)}. Check permissions (chmod u+r for files you own).")
+            }
+            let meta: Vec<u64> = [0, 0, 0]
+            if Directory.app_entry(dir, name, mut meta.items.slice_mut(0, 3)) == 0 {
+                let buf = std.bytes.Bytes.zeroed(4096)
+                let n = Directory.app_link(dir, name, mut buf.slice_mut(0, 4096))
+                if n <= 0 { continue }
+                let target = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+                    std.Malformed { .. } => { return refuse("Cannot inspect your ${title} path: ${terminal_path(path)}. Invalid symlink encoding.") },
+                }
+                if target == path || target == name {
+                    return refuse("Cannot inspect your ${title} path: ${terminal_path(path)}. Symlink loop.")
+                }
+            }
+            return refuse("Cannot read your ${title}: invalid path or broken link: ${terminal_path(path)}")
+        }
+    }
+    if key == 0 { return usage_error(fallback) }
+    refuse(fallback)
+}
+
+priv fn setting_filename(key: i32) -> str {
+    if key == 0 { "purge_paths" } else if key == 1 { "whitelist" } else { "whitelist_optimize" }
+}
+
 priv fn optimization_rules(base: str) -> Option<Vec<str>> needs { Directory } {
     let .Some(local) = setting(base, "sweep", 2) else { return .None }
     let .Some(upstream) = setting(base, "mole", 2) else { return .None }
@@ -25,7 +68,7 @@ priv const OPTIMIZATIONS: str = "cache_refresh saved_state_cleanup fix_broken_co
 
 priv fn edit_settings(base: str, key: i32) -> u8 needs { Directory, std.sys.Stdio } fails { std.sys.IoError } {
     let .Some(previous) = setting(base, "sweep", key) else { return refuse("cannot safely read Sweep settings") }
-    let filename = if key == 0 { "purge_paths" } else if key == 1 { "whitelist" } else { "whitelist_optimize" }
+    let filename = setting_filename(key)
     std.sys.Stdio.write_out("\nEdit ~/.config/sweep/${filename}. Mole files stay unchanged.\n")?
     if key == 0 {
         std.sys.Stdio.write_out("Custom roots replace discovery defaults. Clear the list to use imported roots.\n")?

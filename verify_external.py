@@ -35,6 +35,7 @@ def check_external(home):
         report = json.loads(subprocess.check_output(
             [BIN, "clean", "--external", target, "--dry-run", "--json"], env=env))
         assert not report["errors"] and report["bytes"] == sum(expected.values()), report
+        assert report["files"] == len(expected), report  # One staged file plus selected metadata.
         assert {Path(i["path"]).relative_to(target).as_posix(): i["bytes"]
                 for i in report["items"]} == expected, report
         assert snapshot(home) == before

@@ -78,6 +78,7 @@ static int32_t read_key(int browser) {
                 int arrow = read_byte(70);
                 if (!browser) key = arrow == 'A' ? 'k' : arrow == 'B' ? 'j' : 0;
                 else if (arrow >= 'A' && arrow <= 'D') key = 256 + arrow - 'A';
+                else if (arrow == '3' && read_byte(70) == '~') key = 262;
                 else if ((arrow == '5' || arrow == '6') && read_byte(70) == '~')
                     key = arrow == '5' ? 260 : 261;
                 else key = 0;

@@ -79,6 +79,15 @@ priv fn pinned(path: str, expected: Vec<u64>, private_mode: i32) -> bool needs {
     same(dir, expected, private_mode)
 }
 
+// An exclusive rename protects the destination, but a source can change
+// between the last check and rename. Verify the destination before claiming
+// success or deleting a staged tree. Never undo a mismatch blindly.
+priv fn arrived(dir: u64, name: str, expected: Vec<u64>) -> bool needs { Directory } {
+    let entry: Vec<u64> = [0,0,0]
+    Directory.app_entry(dir, name, mut entry.items.slice_mut(0, 3)) > 0 &&
+        entry[0] == expected[0] && entry[1] == expected[1]
+}
+
 priv fn refuse(reason: str) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("sweep: ${reason}")
     1
@@ -153,6 +162,9 @@ priv fn place(home: u64, command: str, permanent: bool, base: str, path: str, ap
         !editor_idle(base, path) || Quarantine.relocate(parent, a.name, folder, "data", data) != 1 {
         return refuse("source changed or atomic quarantine failed")
     }
+    if !arrived(folder, "data", data) || !pinned(location, id, 1) {
+        return refuse("move completed but identity changed. Inspect the source and ${terminal_path(location)} before recovery")
+    }
     record_move(base, command)
     std.sys.Stdio.write_out("Quarantined ${terminal_path(path)}\nReceipt: ${terminal_path(location)}\n")?
     0
@@ -208,6 +220,9 @@ priv fn release_payload(home: u64, base: str, path: str, apply: bool, trash: boo
     if !pinned(destination, target, if trash { 1 } else { 0 }) || !pinned(path, origin.folder, 1) ||
         Quarantine.relocate(folder, "data", parent, name, data) != 1 {
         return refuse("source changed or atomic move failed")
+    }
+    if !arrived(parent, name, data) || !pinned(destination, target, if trash { 1 } else { 0 }) {
+        return refuse("move completed but identity changed. Inspect ${label} and the receipt before recovery")
     }
     record_move(base, if trash { "trash" } else { "restore" })
     if trash {
@@ -362,7 +377,7 @@ priv fn purge_output(home: u64, base: str, a: Artifact, path: str, parent: u64, 
        Quarantine.relocate(parent, a.name, stage, a.name, data) != 1 {
         return refuse("cannot safely stage project output")
     }
-    if !pinned(location, id, 1) || Quarantine.idle(location) != 1 || !purge_unprotected(base, path) ||
+    if !arrived(stage, a.name, data) || !pinned(location, id, 1) || Quarantine.idle(location) != 1 || !purge_unprotected(base, path) ||
        !pinned(a.parent, project, 0) || !agents_clear(base, a.parent) ||
        Quarantine.present(parent, a.name) != 0 || Quarantine.untracked(a.parent, a.name) != 1 ||
        Quarantine.ignored(a.parent, a.name) != 1 {

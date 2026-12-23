@@ -6,7 +6,7 @@ priv fn help(command: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError
         "clean" => "clean [HOME] [-n] [--json] [--whitelist]  Preview tool caches and review saved state from already-uninstalled apps. Use --external PATH -n for a volume preview. Omit -n to review reversible quarantine on an eligible external Mac volume.",
         "purge" => "purge [ROOT] [-n] [--paths] [--include-empty] [--json]  List or review build outputs.\n  mo purge [options]\n  --include-empty  Show zero-size project artifact directories\n  -h, --help       Show this help\n  --yes  Quarantine eligible inactive items under default or configured roots.\n  --yes --permanent  Irreversibly delete verified Git-ignored outputs. Preview first with -n.",
         "installer" => "installer [ROOT] [-n] [--json]  Preview installers including ISO images and ZIPs with app or installer entries. Select files for Trash on macOS.",
-        "analyze" => "analyze [--json] [PATH...]  Without a path, review local storage. Use --json for multiple paths. Alias: analyse.",
+        "analyze" => "analyze [-n] [--json] [PATH...]  Without a path, review local storage. On macOS, open Downloads and press Delete to review eligible files for Trash. -n disables file actions. Use --json for multiple paths. Alias: analyse.",
         "status" => "status [PATH] [--json | --watch [--interval 1s]]  Show system metrics.",
         "history" => "history [--limit N] [--json]  Read Mole history or use --receipts for Sweep moves. Limit is 1 to 200.",
         "uninstall" => "uninstall [--list | --dry-run] [NAME ...] [--keep-data] [--permanent]  Permanent deletion requires extra confirmation and only removes a bundle in ~/Applications. It cannot be combined with --with-data. Use --with-data to preselect eligible personal files. Review each selection before moving to Trash. If the app is already gone, use mo clean to review leftovers.",
@@ -14,7 +14,8 @@ priv fn help(command: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError
         "optimize" => "optimize [--dry-run]  Review macOS maintenance or use --whitelist to protect actions. Alias: optimise.",
         "completion" => "completion [bash|zsh|fish]  Print a script.\nUsage: mole completion [bash|zsh|fish]\n  Auto-install after confirmation when the shell is omitted. Use -n to preview.",
         "touchid" => "touchid [status | enable | disable] [-n]  Review Touch ID for sudo. Changing the standard local rule requires administrator confirmation.",
-        "update" | "remove" => "${command} -n  Preview Homebrew management. Omit -n to confirm for Homebrew installs.",
+        "update" => "update [-n] [-f | --force] [--nightly]\nUsage: mo update [--force] [--nightly]\n  Homebrew uses its stable upgrade path even with --force. Sweep has no nightly installer.",
+        "remove" => "${command} -n  Preview Homebrew management. Omit -n to confirm for Homebrew installs.",
         _ => { std.sys.Stdio.write_out(USAGE)?; return 0 },
     }
     std.sys.Stdio.write_out("Usage: sweep ${details}\n")?

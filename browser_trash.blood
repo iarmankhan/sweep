@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+// Restrict analyzer Trash to ordinary, non-executable downloads. A suffix
+// never bypasses the file checks, recorded scan identity or user review.
+priv fn download_candidate(name: str) -> bool {
+    if name.is_empty() || name.starts_with(".") || protected(name, true) { return false }
+    for ch in name.chars() { if ch < 32 || ch == 127 { return false } }
+    for suffix in [".dmg", ".pkg", ".mpkg", ".xip", ".iso", ".zip", ".tar.gz", ".tgz",
+                   ".tar.xz", ".7z", ".mp4", ".mov", ".mkv", ".webm", ".m4v", ".mp3", ".wav"] {
+        if suffix_matches(name, suffix) { return true }
+    }
+    false
+}
+
+priv fn browse_trash(path: str, report: Report, paths: Vec<str>) -> u8
+    needs { Directory, Quarantine, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(base) = home_path() else { return refuse("invalid HOME") }
+    if !std.os.macos() || Directory.terminal() != 1 || path != join(base, "Downloads") ||
+       report.mode != "browse" || report.errors > 0 || paths.is_empty() || paths.len() > 20 {
+        return refuse("Select up to 20 files directly in ~/Downloads on macOS")
+    }
+    let home = Directory.open(0, base)
+    if home == 0 { return refuse("cannot verify HOME") }
+    defer Directory.close(home)
+    if snapshot(home, 0).is_none() || Directory.local(home) != 1 { return refuse("unsafe HOME") }
+    let chosen = Report { mode: "analyze" }
+    let numbers = Set.new<u64>()
+    for target in paths {
+        let .Some(identity) = report.identities.lookup(target) else {
+            return refuse("Select only eligible installers, archives or media files directly in ~/Downloads")
+        }
+        let item = for entry in report.items {
+            if entry.path == target { break entry.clone() }
+        } else { return refuse("selection changed") }
+        chosen.items.push(move item)
+        chosen.identities.insert(target.clone(), identity.clone())
+        let _ = numbers.insert(chosen.items.len())
+    }
+    trash_selection(chosen, base, numbers)?
+}

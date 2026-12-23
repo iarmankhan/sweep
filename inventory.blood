@@ -65,6 +65,13 @@ priv fn editor_idle(home: str, path: str) -> bool needs { Directory } {
     owner.is_empty() || Directory.editor_idle(owner) == 1
 }
 
+// Only named cache directories, never their owner roots (which can hold
+// SonarScanner SSL stores, CI workflows, installed tools or credentials).
+priv fn developer_cache_leaves() -> Vec<str> {
+    [".composer/cache", ".cache/zig", ".grafana/cache", ".github/cache",
+     ".circleci/cache", ".sonar/cache", ".cache/curl", ".cache/wget", ".hex/cache"]
+}
+
 // A cache path must match a whole, known home-relative location.
 pub fn cache_path(home: str, path: str) -> bool {
     if home.is_empty() || home == "/" { return false }
@@ -72,6 +79,7 @@ pub fn cache_path(home: str, path: str) -> bool {
     if !path.starts_with(base) { return false }
     if std.os.macos() && !editor_owner(home, path).is_empty() { return true }
     let relative = path[base.len()..]
+    if developer_cache_leaves().contains(relative) { return true }
     // Keep virtualenvs, credential plugin state, signing keys and package
     // stores outside the move. Only these individual caches are rebuildable.
     match relative {

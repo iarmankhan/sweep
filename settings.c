@@ -376,6 +376,7 @@ int32_t sweep_q_event(uint64_t home, int32_t event) {
         case 6: command = "restore"; action = "RESTORED"; break;
         case 7: command = "trash"; action = "TRASHED"; break;
         case 8: command = "quarantine"; action = "QUARANTINED"; break;
+        case 9: command = "analyze"; action = "TRASHED"; break;
         default: return 0;
     }
     struct timespec now;

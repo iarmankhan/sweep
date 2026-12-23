@@ -8,6 +8,7 @@ import tempfile
 import time
 
 from verify import BIN, put, snapshot
+from verify_quarantine import interact
 
 
 def check_clean(home):
@@ -38,9 +39,18 @@ def check_clean(home):
         home / ".turbo/cache": 21,
         home / ".expo/native-modules-cache": 22,
         home / ".android/build-cache": 23,
+        caches / "Codex/Default/Cache": 24,
+        caches / "Codex/Default/Partitions/demo/Code Cache": 25,
+        support / "t3code-v2/Partitions/t3code-preview-demo/Cache": 26,
+        caches / "ms-playwright-mcp/mcp-test/Default/GPUCache": 27,
+        home / ".cache/chrome-devtools-mcp/chrome-profile/Default/DawnCache": 28,
+        home / ".sonar/cache": 29,
+        home / ".cache/zig": 30,
+        home / ".cache/bazel": 31,
     }
     for path, size in expected.items():
         put(path if path.suffix == ".ips" else path / "sample", b"x" * size)
+    put(home / ".sonar/cache/nested/empty")
 
     for path in [
         caches / "Homebrew/api/formula_names.txt",
@@ -62,30 +72,42 @@ def check_clean(home):
         home / ".kube/config", home / ".kube/cache/oidc-login/token", caches / "pdm/packages/env/bin/python",
         home / ".cache/poetry/virtualenvs/env/bin/python",
         home / ".expo/state.json", home / ".android/debug.keystore",
+        caches / "Codex/Default/Local Storage/db", caches / "Codex/Default/Cookies",
+        support / "t3code-v2/Partitions/t3code-preview-demo/IndexedDB/db",
+        support / "t3code-v2/Partitions/not-a-preview/Cache/db",
+        caches / "ms-playwright-mcp/mcp-linked/Default/Cache/private",
+        home / ".cache/chrome-devtools-mcp/chrome-profile/Default/Local Storage/db",
+        home / ".sonar/ssl/keystore", home / ".github/cache/.git/config",
+        home / ".mix/archives/installed", home / ".hex/cache/keep",
     ]:
         put(path, b"private")
+    (caches / "ms-playwright-mcp/mcp-linked/Default/GPUCache").symlink_to(home)
     (caches / "shortcut").symlink_to(home)
     put(home / "unrelated/cache2/document", b"private")
     (support / "Firefox/Profiles/linked").symlink_to(home / "unrelated")
     whitelist = home / ".config/mole/whitelist"
     put(whitelist, b"# mole_whitelist_format=2\nDS_STORE\nFINDER_METADATA\n"
                    b"~/Library/Caches/Keep/private\n$HOME/.npm/_cacache/*\n"
-                   b"${HOME}/Library/Caches/KeepPrefix*\n")
+                   b"${HOME}/Library/Caches/KeepPrefix*\n~/.hex/cache/keep\n")
     whitelist.chmod(0o600)
     env = dict(HOME=str(home), CARGO_HOME=str(caches / "MovedRust/tools"))
     before = snapshot(home)
     data = json.loads(subprocess.check_output([BIN, "clean", "-n", "--json"], env=env))
     assert data["errors"] == 0 and data["bytes"] == sum(expected.values()), data
+    assert data["files"] == len(expected) + 1, data
     assert {Path(item["path"]): item["bytes"] for item in data["items"]} == expected, data
     eligible = {Path(row["path"]) for row in data["items"] if not row["review_only"]}
     editors = {support / "Qoder/Cache", support / "Code/CachedExtensionVSIXs"}
     checked = {caches / "Homebrew/downloads", home / ".bun/install/cache", home / ".cache/pip",
                home / ".kube/cache/http", caches / "pdm/wheels", home / ".turbo/cache",
-               home / ".expo/native-modules-cache", home / ".android/build-cache"}
+               home / ".expo/native-modules-cache", home / ".android/build-cache",
+               home / ".sonar/cache", home / ".cache/zig"}
     if sys.platform == "darwin":
         checked.update(editors)
     assert eligible == checked, eligible
-    for target in [home / ".kube/cache", home / ".kube/cache/oidc-login", caches / "pdm/packages",
+    for target in [home / ".sonar", home / ".sonar/ssl", home / ".github/cache", home / ".hex/cache",
+                   caches / "Codex/Default/Cache", support / "t3code-v2/Partitions/t3code-preview-demo/Cache",
+                   home / ".kube/cache", home / ".kube/cache/oidc-login", caches / "pdm/packages",
                    home / ".cache/poetry/virtualenvs", home / ".expo", caches / "Example", support / "Code/Code Cache", support / "Claude/logs",
                    support / "Google/Chrome/Profile 1/GPUCache", caches / "Microsoft Edge/Default/Cache"]:
         refused = subprocess.run([BIN, "quarantine", target, "--apply"], env=env, capture_output=True)
@@ -145,6 +167,23 @@ def check_clean(home):
     whitelist.write_text("~/Library/*/Keep\n")
     unsupported = subprocess.run([BIN, "clean", "-n", "--json"], env=env, capture_output=True)
     assert unsupported.returncode != 0 and not unsupported.stdout, unsupported
+
+
+def check_replaced_cache(home):
+    cache = home / ".sonar/cache"
+    put(cache / "original", b"sample")
+    cache.chmod(0o700)
+
+    def replace_before_selection():
+        cache.rename(home / "reviewed")
+        put(cache / "replacement", b"sample")
+        cache.chmod(0o700)
+        # Decline any unexpected second prompt on builds that accept the swap.
+        return b"1\nno\n"
+
+    interact(home, dict(HOME=str(home)), ["clean"], [(b"by number", replace_before_selection)], expected=1)
+    assert (home / "reviewed/original").read_bytes() == (cache / "replacement").read_bytes() == b"sample"
+    assert not (home / ".sweep-quarantine").exists()
 
 
 def check_device_support(home):
@@ -219,6 +258,8 @@ def check_system_preview(home):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check_clean(Path(tmp).resolve())
+    with tempfile.TemporaryDirectory() as tmp:
+        check_replaced_cache(Path(tmp).resolve())
     with tempfile.TemporaryDirectory() as tmp:
         check_system_preview(Path(tmp).resolve())
     # A real Xcode/Simulator process on macOS deliberately suppresses this inventory.

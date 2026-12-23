@@ -14,7 +14,10 @@ priv fn external_system(name: str) -> bool {
 
 // Keep zero-length metadata rows. A zero-byte file can still be selected.
 priv fn external_add(path: str, bytes: u64, directory: bool, mut report: Report) needs { std.sys.Stdio } {
-    if bytes == 0 { report.items.push(Item { path: path.clone(), bytes: 0, is_dir: directory }) }
+    if bytes == 0 {
+        report.items.push(Item { path: path.clone(), bytes: 0, is_dir: directory })
+        if !directory { report.files += 1 }
+    }
     else { clean_add(path, bytes, directory, mut report) }
 }
 
@@ -39,6 +42,7 @@ priv fn external_tree(dir: u64, path: str, policy: ExternalPolicy, rules: Vec<st
             if temporary {
                 if meta[1] > 18446744073709551615u64 - total { problem(target, mut report); break }
                 total += meta[1]
+                report.files += 1
             } else if ((policy.ds && name == ".DS_Store") || (policy.apple && name.starts_with("._"))) && !excluded(target, rules) {
                 external_add(target, meta[1], false, mut report)
             }
@@ -215,6 +219,9 @@ priv fn external_place(root: u64, root_id: Vec<u64>, uuid: str, volume: str, ite
     if Quarantine.untracked(parent_path, leaf) != 1 || !pinned(volume, root_id, 0) ||
         !pinned(parent_path, project, 0) || !pinned(location, id, 1) ||
         Quarantine.relocate(parent, leaf, folder, "data", data) != 1 { return refuse("selection changed or external move failed") }
+    if !arrived(folder, "data", data) || !pinned(location, id, 1) {
+        return refuse("move completed but identity changed. Check the original location and ${terminal_path(location)}")
+    }
     record_move(base, "clean")
     std.sys.Stdio.write_out("Quarantined ${terminal_path(item.path)}. Space is still in use.\nRestore receipt: ${terminal_path(location)}\n")?
     0
@@ -291,6 +298,9 @@ priv fn external_restore(base: str, path: str, apply: bool) -> u8 needs { Direct
     }
     if (external_id(root) ?? "") != record.uuid || !pinned(volume, id, 0) || !pinned(parent_path, origin.project, 0) || !pinned(path, origin.folder, 1) ||
         Quarantine.relocate(folder, "data", parent, origin.leaf, data) != 1 { return refuse("external restore failed") }
+    if !arrived(parent, origin.leaf, data) || !pinned(parent_path, origin.project, 0) {
+        return refuse("move completed but identity changed. Check the receipt and ${terminal_path(origin.path)}")
+    }
     record_move(base, "restore")
     std.sys.Stdio.write_out("Restored ${terminal_path(origin.path)}\n")?
     0

@@ -16,7 +16,7 @@ priv fn clean_cache_protected(name: str) -> bool {
         "com.ardia.browser" | "dew" | "com.dewbrowser.macos" | "mbx" | "mise" |
         "homebrew" | "typescript" | "deno" | "kitty" | "llama.cpp" | "buzz" |
         "pypoetry" | "org.r-project.r" | "pnpm" | "pdm" | "tealdeer" | "tlrc" |
-        "huggingface" | "ollama" | "mole" | "sweep" => true,
+        "huggingface" | "ollama" | "mole" | "sweep" | "codex" => true,
         _ => false,
     }
 }
@@ -28,6 +28,7 @@ priv fn clean_add(path: str, bytes: u64, directory: bool, mut report: Report) ne
         return
     }
     report.items.push(Item { path: path.clone(), bytes: bytes, is_dir: directory })
+    if !directory && report.mode == "clean" { report.files += 1 }
     report.bytes += bytes
 }
 
@@ -41,9 +42,19 @@ priv fn clean_folder(path: str, protected_paths: Vec<str>, mut report: Report) n
         return
     }
     defer Directory.close(dir)
-    let before = report.errors
-    let .Some(size) = walk(dir, path, Task.Candidate, 0, mut report) else { return }
-    if before == report.errors { clean_add(path, size, true, mut report) }
+    let identity: Vec<u64> = [0, 0]
+    if Directory.identity(dir, mut identity.items.slice_mut(0, 2)) != 1 { problem(path, mut report); return }
+    // Keep provisional counts local: a protected descendant rejects the whole tree.
+    let tree = Report { mode: "clean" }
+    let size = walk(dir, path, Task.Candidate, 0, mut tree) ?? 0
+    report.errors += tree.errors
+    if tree.errors != 0 || size == 0 { return }
+    let before = report.items.len()
+    clean_add(path, size, true, mut report)
+    if report.items.len() > before {
+        report.files += tree.files
+        report.identities.insert(path.clone(), move identity)
+    }
 }
 
 priv fn clean_children(base: str, relative: str, protected_paths: Vec<str>, mut report: Report) needs { Directory, std.sys.Stdio } {
@@ -139,9 +150,12 @@ priv fn clean_inventory(base: str, protected_paths: Vec<str>, debug: bool) -> Re
         ".bun/install/cache", ".cargo/registry/cache", ".bundle/cache",
         ".local/share/pnpm/store", ".local/share/NuGet/http-cache",
         ".local/share/containers/storage/tmp", ".config/gcloud/logs", ".vagrant.d/tmp",
+        // Cache roots that may hold live build workers or dependency state.
+        ".cache/bazel", ".cache/terraform", ".cache/gitlab-runner",
     ] {
         clean_folder(join(base, relative), keep, mut report)
     }
+    for relative in developer_cache_leaves() { clean_folder(join(base, relative), keep, mut report) }
     xcode_preview(base, keep, mut report)
     for app in editor_names() {
         let support = join(base, "Library/Application Support/${app}")
@@ -156,10 +170,11 @@ priv fn clean_inventory(base: str, protected_paths: Vec<str>, debug: bool) -> Re
                      "Microsoft/Teams/GPUCache", "Microsoft/Teams/logs", "Microsoft/Teams/tmp"] {
         clean_folder(join(support, relative), keep, mut report)
     }
-    profile_caches(join(support, "Firefox/Profiles"), ["cache2"], false, keep, mut report)
+    profile_caches(join(support, "Firefox/Profiles"), ["cache2"], .All, keep, mut report)
     profile_caches(join(support, "Figma/DesktopProfile"),
-                   ["Cache", "Code Cache", "GPUCache", "DawnGraphiteCache", "DawnWebGPUCache"], false, keep, mut report)
+                   ["Cache", "Code Cache", "GPUCache", "DawnGraphiteCache", "DawnWebGPUCache"], .All, keep, mut report)
     browser_caches(base, keep, mut report)
+    agent_browser_caches(base, keep, mut report)
     system_preview(base, keep, mut report)
     report.review_only = orphan_review(base, keep)
     rank(mut report)
@@ -180,9 +195,9 @@ priv fn browser_caches(base: str, keep: Vec<str>, mut report: Report) needs { Di
     let leaves: Vec<str> = ["Cache", "Code Cache", "GPUCache", "DawnCache", "GrShaderCache", "GraphiteDawnCache"]
     for browser in ["Google/Chrome", "BraveSoftware/Brave-Browser", "Microsoft Edge", "Chromium", "Arc/User Data"] {
         let path = join(join(base, "Library/Application Support"), browser)
-        profile_caches(path, leaves, true, keep, mut report)
+        profile_caches(path, leaves, .Chromium, keep, mut report)
         if browser != "Arc/User Data" {
-            profile_caches(join(join(base, "Library/Caches"), browser), leaves, true, keep, mut report)
+            profile_caches(join(join(base, "Library/Caches"), browser), leaves, .Chromium, keep, mut report)
         }
         if browser == "Chromium" || browser == "Microsoft Edge" { continue }
         for leaf in ["ShaderCache", "GrShaderCache", "GraphiteDawnCache", "component_crx_cache", "Crashpad/completed"] {
@@ -191,7 +206,35 @@ priv fn browser_caches(base: str, keep: Vec<str>, mut report: Report) needs { Di
     }
 }
 
-priv fn profile_caches(path: str, leaves: Vec<str>, chromium: bool, keep: Vec<str>, mut report: Report) needs { Directory, std.sys.Stdio } {
+// Inspect only regenerable browser leaves. These tools can be running in the
+// background, so the profile paths stay outside the quarantine allowlist.
+priv fn agent_browser_caches(base: str, keep: Vec<str>, mut report: Report) needs { Directory, std.sys.Stdio } {
+    let codex = join(base, "Library/Caches/Codex")
+    let web: Vec<str> = ["Cache", "Code Cache"]
+    if Directory.probe(codex) == 1 {
+        for profile in ["Default", "codex-browser-app"] {
+            for leaf in web { clean_folder(join(codex, "${profile}/${leaf}"), keep, mut report) }
+        }
+        profile_caches(join(codex, "Default/Partitions"), web, .All, keep, mut report)
+    }
+    for app in ["t3code-v2", "T3 Code (Alpha)"] {
+        profile_caches(join(base, "Library/Application Support/${app}/Partitions"), web, .T3, keep, mut report)
+    }
+    let browser: Vec<str> = ["Cache", "Code Cache", "GPUCache", "DawnGraphiteCache", "DawnWebGPUCache"]
+    profile_caches(join(base, "Library/Caches/ms-playwright-mcp"), browser, .Playwright, keep, mut report)
+    let chrome = join(base, ".cache/chrome-devtools-mcp/chrome-profile")
+    if Directory.probe(chrome) != 1 { return }
+    for leaf in browser { clean_folder(join(chrome, "Default/${leaf}"), keep, mut report) }
+    for leaf in ["Default/DawnCache", "Default/GrShaderCache", "Default/GraphiteDawnCache",
+                 "GraphiteDawnCache", "component_crx_cache", "extensions_crx_cache"] {
+        clean_folder(join(chrome, leaf), keep, mut report)
+    }
+}
+
+@derive(Copy)
+priv enum ProfileScope { All, Chromium, T3, Playwright }
+
+priv fn profile_caches(path: str, leaves: Vec<str>, scope: ProfileScope, keep: Vec<str>, mut report: Report) needs { Directory, std.sys.Stdio } {
     let dir = Directory.open(0, path)
     if dir == 0 {
         if Directory.probe(path) < 0 { problem(path, mut report) }
@@ -209,8 +252,18 @@ priv fn profile_caches(path: str, leaves: Vec<str>, chromium: bool, keep: Vec<st
             std.Malformed { .. } => { problem(path, mut report); continue },
         }
         if profile.starts_with(".") || protected(profile, true) { continue }
-        if chromium && profile != "Default" && !(profile.starts_with("Profile ") && positive(profile[8..]) > 0) { continue }
+        if scope is .Chromium && profile != "Default" && !(profile.starts_with("Profile ") && positive(profile[8..]) > 0) { continue }
+        if scope is .T3 && !profile.starts_with("t3code-preview-") { continue }
         let root = join(path, profile)
+        if scope is .Playwright {
+            if !profile.starts_with("mcp-") { continue }
+            root = join(root, "Default")
+            // Mole skips the entire profile when any cache leaf is linked.
+            let unsafe = for leaf in leaves {
+                if Directory.probe(join(root, leaf)) < 0 { break true }
+            } else { false }
+            if unsafe { continue }
+        }
         for leaf in leaves {
             clean_folder(join(root, leaf), keep, mut report)
         }

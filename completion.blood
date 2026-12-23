@@ -21,6 +21,8 @@ priv fn completion(shell: str, install: bool, preview: bool) -> u8 needs { std.s
         "            status) choices='--json --watch --ndjson --interval --help' ;;",
         "            uninstall) choices='--list --with-data --keep-data --permanent --dry-run -n --json --help' ;;",
         "            optimize|optimise) choices='--whitelist --dry-run -n --debug --help' ;;",
+        "            update) choices='--force -f --dry-run -n --help' ;;",
+        "            remove) choices='--dry-run -n --help' ;;",
         "            touchid) choices='status enable disable --dry-run --help' ;;",
         "            completion) choices='bash zsh fish' ;;",
         "            quarantine|restore|trash) choices='--apply --dry-run --help' ;;",
@@ -72,6 +74,8 @@ priv fn completion(shell: str, install: bool, preview: bool) -> u8 needs { std.s
         "        analyze|analyse) _arguments '--json[JSON lines]' '*:path:_files -/' ;;",
         "        history) _arguments '--json[JSON]' '--limit[Maximum rows]:count:' '--receipts[Recovery receipts]' ;;",
         "        completion) _values shell bash zsh fish ;;",
+        "        update) _arguments '--force[Use Homebrew upgrade]' '-f[Use Homebrew upgrade]' '--dry-run[Preview]' ;;",
+        "        remove) _arguments '--dry-run[Preview]' ;;",
         "        touchid) _values action status enable disable ;;",
         "        status) _arguments '--json[JSON]' '--watch[Stream]' '--interval[Refresh interval]:duration:' ;;",
         "        uninstall) _arguments '--list[Show bundles]' '--permanent[Irreversible removal]' '--keep-data[Retain personal data]' '--with-data[Select personal data]' '--dry-run[Preview]' '*:bundle:_files -/' ;;",
@@ -134,7 +138,7 @@ priv fn fish_completion() -> Vec<str> {
     for cmd in ["mole", "mo", "sweep"] {
         lines.push("complete -f -c ${cmd} -n '__fish_mole_no_subcommand' -a '${NAMES}'")
         for group in ["clean:dry-run,external,whitelist,debug", "purge:paths,include-empty,yes,permanent,dry-run", "history:limit,json,receipts",
-                      "analyze analyse:json", "uninstall:list,with-data,keep-data,permanent,dry-run", "status:json,interval,watch,ndjson"] {
+                      "analyze analyse:json", "update:force,dry-run", "remove:dry-run", "uninstall:list,with-data,keep-data,permanent,dry-run", "status:json,interval,watch,ndjson"] {
             let pair = group.split(":")
             for flag in pair[1].split(",") {
                 if flag == "yes" {
