@@ -259,9 +259,9 @@ priv struct AppPreview { app: AppListing, disposable: Vec<str>, personal: Vec<st
 
 // Match complete leaves only, never shell globs or arbitrary identifier prefixes.
 // Look up metadata without opening, sizing or descending into any personal data.
-priv fn related_paths(base: str, app: AppListing, owners: Map<str, str>, with_data: bool) -> AppPreview needs { Directory } {
+priv fn related_paths(base: str, app: AppListing, owners: Map<str, str>, with_data: bool, exact: bool) -> AppPreview needs { Directory } {
     let result = AppPreview { app: app.clone(), disposable: [], personal: [] }
-    let keys = app_keys(app)
+    let keys: Vec<str> = if exact { [app.bundle_id.clone()] } else { app_keys(app) }
     let seen = Set.new<str>()
     let folders: Vec<str> = ["Library/Caches", "Library/Logs"]
     if with_data {
@@ -300,7 +300,7 @@ priv fn related_paths(base: str, app: AppListing, owners: Map<str, str>, with_da
     result
 }
 
-priv fn app_preview(report: Report, apps: Vec<AppListing>, chosen: Vec<u64>, list: bool, json: bool, with_data: bool) -> u8 needs { Directory, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn app_preview(report: Report, apps: Vec<AppListing>, chosen: Vec<u64>, list: bool, json: bool, with_data: bool, permanent: bool) -> u8 needs { Directory, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     let .Some(base) = home_path() else { return usage_error("invalid HOME") }
     if list {
         let rows: Vec<AppListing> = []
@@ -314,7 +314,14 @@ priv fn app_preview(report: Report, apps: Vec<AppListing>, chosen: Vec<u64>, lis
     } else {
         let owners = app_owners(apps)
         let rows: Vec<AppPreview> = []
-        for i in chosen { rows.push(related_paths(base, apps[i], owners, with_data)) }
+        for i in chosen {
+            if permanent {
+                if apps[i].path != join(join(base, "Applications"), basename(apps[i].path)) {
+                    return refuse("permanent removal is limited to ~/Applications")
+                }
+                rows.push(AppPreview { app: apps[i].clone(), disposable: [], personal: [] })
+            } else { rows.push(related_paths(base, apps[i], owners, with_data, false)) }
+        }
         if json { std.sys.Stdio.write_out("${std.json.encode(rows)}\n")? }
         else {
             std.sys.Stdio.write_out("Preview only. No app or related data will be moved.\n")?
@@ -401,7 +408,7 @@ priv fn vendor_protected(id: str, name: str) -> bool {
     false
 }
 
-priv fn uninstall_selection(report: Report, apps: Vec<AppListing>, chosen: Vec<u64>, with_data: bool, keep_data: bool) -> u8 needs { Directory, Quarantine, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn uninstall_selection(report: Report, apps: Vec<AppListing>, chosen: Vec<u64>, with_data: bool, keep_data: bool, permanent: bool) -> u8 needs { Directory, Quarantine, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     if report.errors > 0 { return refuse("incomplete application inventory") }
     if chosen.is_empty() { return 0 }
     let .Some(base) = home_path() else { return refuse("invalid HOME") }
@@ -409,7 +416,8 @@ priv fn uninstall_selection(report: Report, apps: Vec<AppListing>, chosen: Vec<u
         let app = apps[chosen[i]]
         std.sys.Stdio.write_out("${i+1}. ${terminal_path(app.name)}  ${terminal_path(app.path)}\n")?
     }
-    let raw = answer("Move one app to Trash by number, or Enter to cancel > ")?
+    let operation = if permanent { "Permanently remove" } else { "Move to Trash" }
+    let raw = answer("${operation} by number, or Enter to cancel > ")?
     if raw.is_empty() || raw == "q" { return 0 }
     let n = positive(raw)
     if n == 0 || n > chosen.len() { return usage_error("invalid selection") }
@@ -429,11 +437,17 @@ priv fn uninstall_selection(report: Report, apps: Vec<AppListing>, chosen: Vec<u
     let .Some(target) = snapshot(trash, 1) else { return refuse("unsafe Trash") }
     let .Some(rules) = configured_paths(base, true) else { return refuse("cannot verify protection rules") }
     let .Some(bundle) = trash_entry(app.path, true, trash, target[0], rules) else { return refuse("app protected, in use or already in Trash") }
+    if permanent {
+        if with_data || parent != join(base, "Applications") {
+            return refuse("permanent removal is limited to the bundle in ~/Applications. Omit --with-data")
+        }
+        return permanent_uninstall(base, app, bundle, trash, trash_path, target)?
+    }
     let plan: Vec<TrashEntry> = [move bundle]
     let selected: Vec<bool> = [true]
     // Only exact, uniquely owned IDs
     // are eligible, even if a different installed app shares a filename.
-    let row = related_paths(base, app, app_owners(apps), !keep_data)
+    let row = related_paths(base, app, app_owners(apps), !keep_data, true)
     for paths in [row.disposable.clone(), row.personal] {
         for path in paths {
             if live_leftover(base, app, path) {
@@ -449,10 +463,10 @@ priv fn uninstall_selection(report: Report, apps: Vec<AppListing>, chosen: Vec<u
     loop {
         std.sys.Stdio.write_out("App  ${terminal_path(app.path)}\n")?
         for i in 1..plan.len() {
-            let state = if selected[i] { "Trash" } else { "Keep" }
+            let state = if !selected[i] { "Keep" } else { "Trash" }
             std.sys.Stdio.write_out("${i}. ${state}  ${terminal_path(plan[i].path)}\n")?
         }
-        let response = answer("Type yes to move selected items to Trash, a data number to toggle, or Enter to cancel > ")?
+        let response = answer("Type yes to approve selected items, a data number to toggle, or Enter to cancel > ")?
         if response == "yes" { break }
         let i = positive(response)
         if i == 0 || i >= plan.len() { return 0 }
@@ -460,7 +474,10 @@ priv fn uninstall_selection(report: Report, apps: Vec<AppListing>, chosen: Vec<u
     }
     let .Some(current) = configured_paths(base, true) else { return refuse("cannot verify protection rules") }
     let buf = std.bytes.Bytes.zeroed(262144)
-    if app_info(app.path, mut buf).id != app.bundle_id { return refuse("bundle identity changed") }
+    let info = app_info(app.path, mut buf)
+    if info.id != app.bundle_id || vendor_protected(info.id, info.name) {
+        return refuse("bundle identity or protection changed")
+    }
     if plan.len() > 1 {
         // Repeat discovery after confirmation. A copy installed since the
         // preview or outside the selected root can share these data files.
@@ -471,7 +488,9 @@ priv fn uninstall_selection(report: Report, apps: Vec<AppListing>, chosen: Vec<u
            !state_owners("/Applications", 0, false, app.path, mut others, mut buf, mut budget) ||
            others.contains(folded(app.bundle_id)) || Directory.app_unique(app.path, app.bundle_id) != 1 {
             std.sys.Stdio.write_out("Cannot establish unique ownership. Keeping all associated data.\n")?
-            for i in 1..plan.len() { selected[i] = false }
+            for i in 1..plan.len() {
+                selected[i] = false
+            }
         }
     }
     for i in 0..plan.len() {
@@ -492,5 +511,57 @@ priv fn uninstall_selection(report: Report, apps: Vec<AppListing>, chosen: Vec<u
         }
         std.sys.Stdio.write_out("Moved ${terminal_path(item.path)} to Trash as ${terminal_path(item.destination)}\n")?
     }
+    0
+}
+
+// Only the explicitly selected bundle can be permanently removed. Its
+// self-reported identifier never authorizes deleting a second path.
+priv fn permanent_uninstall(base: str, app: AppListing, item: TrashEntry, trash: u64,
+    trash_path: str, target: Vec<u64>) -> u8 needs { Directory, Quarantine, std.sys.Stdio } fails { std.sys.IoError } {
+    if answer("Keep all associated data. Type yes to review permanent removal of ${terminal_path(item.path)} > ")? != "yes" { return 0 }
+    let manifest = Directory.app_plan(trash)
+    if manifest == 0 { return refuse("cannot start a private uninstall") }
+    defer Directory.app_release(manifest)
+    let leaf = basename(item.path)
+    let source = Directory.open(0, join(base, "Applications"))
+    if source == 0 { return refuse("cannot pin selection") }
+    defer Directory.close(source)
+    if Directory.app_add(manifest, source, leaf, item.destination, item.stamp) != 1 {
+        return refuse("unsafe, linked, shared or oversized uninstall tree. Nothing moved")
+    }
+    let phrase = "DELETE ${app.bundle_id}"
+    std.sys.Stdio.write_out("Permanent deletion cannot be undone. An interruption can leave a partial removal.\n")?
+    if answer("Type ${phrase} to permanently delete this bundle > ")? != phrase { return 0 }
+    let .Some(rules) = configured_paths(base, true) else { return refuse("cannot verify protection rules") }
+    let metadata = std.bytes.Bytes.zeroed(262144)
+    let info = app_info(item.path, mut metadata)
+    if info.id != app.bundle_id || vendor_protected(info.id, info.name) {
+        return refuse("bundle identity or protection changed")
+    }
+    let .Some(check) = trash_entry(item.path, true, trash, target[0], rules) else { return refuse("selection no longer safe") }
+    if item.stamp != check.stamp { return refuse("selection changed") }
+    let buf = std.bytes.Bytes.zeroed(32)
+    if !pinned(trash_path, target, 1) || Quarantine.new_ticket(trash, mut buf.slice_mut(0, 32)) != 1 {
+        return refuse("cannot allocate private staging in Trash")
+    }
+    let ticket = try { buf.to_str()? } catch { std.Malformed { .. } => { return refuse("invalid ticket") }, }
+    let stage = Directory.open(trash, ticket)
+    if stage == 0 { return refuse("cannot open staging directory") }
+    defer Directory.close(stage)
+    let .Some(id) = snapshot(stage, 1) else { return refuse("unsafe staging directory") }
+    let path = join(trash_path, ticket)
+    std.sys.Stdio.write_out("Private staging folder: ${terminal_path(path)}\n")?
+    if !pinned(path, id, 1) || Quarantine.relocate(source, leaf, stage, item.destination, item.stamp) != 1 {
+        return refuse("staging refused. Original retained")
+    }
+    if !pinned(path, id, 1) || Quarantine.idle(path) != 1 {
+        return refuse("staging changed or in use. Recover staged files from Trash")
+    }
+    let .Some(current) = configured_paths(base, true) else { return refuse("cannot verify rules. Recover the app from staging in Trash") }
+    if excluded(item.path, current) { return refuse("protection changed. Recover the app from staging in Trash") }
+    let result = Directory.app_purge(manifest, trash, ticket, stage)
+    if result == 0 { return refuse("staged files changed. Recover staged files from Trash") }
+    if result != 1 { return refuse("permanent removal interrupted. Some files may be gone. Check staging in Trash for remaining files") }
+    std.sys.Stdio.write_out("Permanently removed selected items.\n")?
     0
 }

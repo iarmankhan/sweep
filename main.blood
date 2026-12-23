@@ -2,16 +2,22 @@
 namespace sweep
 
 pub extern service Directory {
+    fn app_plan(trash: u64) -> u64 = "sweep_app_plan"
+    fn app_add(plan: u64, source: u64, name: [u8], dest: [u8], stamp: [u64]) -> i32 = "sweep_app_add"
+    fn app_purge(plan: u64, trash: u64, ticket: [u8], stage: u64) -> i32 = "sweep_app_purge"
+    fn app_release(plan: u64) = "sweep_app_release"
     fn app_unique(path: [u8], id: [u8]) -> i32 = "sweep_app_unique"
     fn app_info(dir: u64, mut buf: [u8]) -> i64 = "sweep_app_info"
     fn app_entry(dir: u64, name: [u8], mut meta: [u64]) -> i32 = "sweep_app_entry"
     fn app_link(dir: u64, name: [u8], mut buf: [u8]) -> i64 = "sweep_app_link"
     fn flush_allowed() -> i32 = "sweep_flush_allowed"
     fn device(dir: u64) -> u64 = "sweep_external_device"
+    fn local(dir: u64) -> i32 = "sweep_external_local"
     fn mounted(dir: u64) -> i32 = "sweep_external_mounted"
     fn fixture_root(home: [u8], root: [u8], mut buf: [u8]) -> i64 = "sweep_external_fixture_root"
     fn pam_admin() -> i32 = "sweep_pam_admin"
     fn pam_save(policy: [u8], old: [u8], data: [u8]) -> i32 = "sweep_pam_save"
+    fn install_completion(home: u64, shell: i32, script: [u8]) -> i32 = "sweep_completion_install"
     fn debug_log(home: u64, items: u64, bytes: u64, errors: u64, preview: i32) -> i32 = "sweep_debug_log"
     fn cwd_valid() -> i32 = "sweep_cwd_valid"
     fn clock_ms() -> u64 = "sweep_clock_ms"

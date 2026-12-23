@@ -7,11 +7,11 @@ revision=e1180cc9e61de3461f4179e51d8da640848784bc
 test "$(git -C "$reference" rev-parse HEAD)" = "$revision"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-git -C "$reference" archive "$revision" tests/cli.bats tests/clean_core.bats tests/history.bats tests/helpers | tar -xf - -C "$work"
+git -C "$reference" archive "$revision" tests/cli.bats tests/clean_core.bats tests/completion.bats tests/zsh_completion_pty.py tests/history.bats tests/helpers | tar -xf - -C "$work"
 mkdir "$work/bin"
 cp ./sweep "$work/mole"
 ln -s mole "$work/mo"
-for command in status analyze optimize touchid; do
+for command in status analyze optimize touchid completion; do
     printf '#!/bin/sh\nexec "$(dirname "$0")/../mole" %s "$@"\n' "$command" > "$work/bin/$command.sh"
     chmod +x "$work/bin/$command.sh"
 done
@@ -28,3 +28,7 @@ history_filter='^(mo history (text|summarizes|--json|preserves|keeps|reads each|
 bats --formatter tap --filter "$history_filter" "$work/tests/history.bats"
 
 bats --formatter tap --filter '^(MOLE_DRY_RUN enables the complete clean preview|mo clean rejects removed cleanup selection flags)' "$work/tests/clean_core.bats"
+
+shell_filter='^(completion (bash |zsh |fish (generates|includes|completes|confirmation)|accepts its shell operand|confirmation cancels|--dry-run previews|script handles invalid|subcommand supports|auto-install does not mistake)|bash analyze completion)'
+if [[ -x /bin/zsh ]]; then shell_filter="$shell_filter|^zsh analyze completion"; fi
+bats --formatter tap --filter "$shell_filter" "$work/tests/completion.bats"

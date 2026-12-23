@@ -10,19 +10,19 @@ On a macOS 15 GitHub runner, both commands found the expected paths in every tim
 
 | Projects | Files per artifact | Sweep `purge -n --json` | Mole Bash scanner with `find` |
 | ---: | ---: | ---: | ---: |
-| 3 | 10 | 3.17 | 452.28 |
-| 60 | 10 | 8.14 | 4,304.28 |
-| 3 | 2,000 | 15.55 | 623.10 |
+| 3 | 10 | 5.85 | 591.08 |
+| 60 | 10 | 9.35 | 5,023.68 |
+| 3 | 2,000 | 18.19 | 608.16 |
 
-[Raw RC 1 samples](benchmarks/rc1-macos-arm64.csv) · [Benchmark script](benchmark.py) · [CI run](https://github.com/iarmankhan/sweep/actions/runs/51328323723)
+[Raw RC 3 samples](benchmarks/rc3-macos-arm64.csv) · [Benchmark script](benchmark.py) · [CI run](https://github.com/iarmankhan/sweep/actions/runs/51334320240)
 
 This comparison includes process startup and path discovery on generated projects. It does not measure deleting files, interactive use or a full Mac cleanup. Discovery rules differ outside these fixtures.
 
 ## Trying the Mole command interface
 
-[Download the 0.3.0 RC 1 prerelease](https://github.com/iarmankhan/sweep/releases/tag/v0.3.0-rc.1) for Apple silicon or Linux. It includes `mo` and `mole` entry points, a Blood-themed menu, live status, multi-path JSON Lines analysis and reversible project cleanup. It runs without a Mole installation. Homebrew v0.2.0 predates these changes.
+[Download the 0.3.0 RC 3 prerelease](https://github.com/iarmankhan/sweep/releases/tag/v0.3.0-rc.3) for Apple silicon or Linux. It includes `mo` and `mole` entry points, a Blood-themed menu, live status, multi-path JSON Lines analysis and reversible project cleanup. It runs without a Mole installation. Homebrew v0.2.0 predates these changes.
 
-[Check the migration guide](docs/compatibility.md) before using existing scripts. RC 1 passed [48 selected upstream tests on macOS and Linux](https://github.com/iarmankhan/sweep/actions/runs/51328323723) (20 CLI and 28 history). The source branch includes additional interactive actions. Review the [command map](docs/compatibility.md#command-map) before using it. Cleanup behavior and some JSON formats differ.
+[Check the migration guide](docs/compatibility.md) before using existing scripts. RC 3 passed [59 selected upstream tests on macOS and Linux](https://github.com/iarmankhan/sweep/actions/runs/51334320240) (29 CLI, 28 history and 2 cleanup). The source branch includes additional interactive actions. Review the [command map](docs/compatibility.md#command-map) before using it. Cleanup behavior and some JSON formats differ.
 
 ```sh
 scripts/build-release.sh
@@ -64,7 +64,7 @@ To build from source, install [Blood](https://blood-lang.org/) 0.0.19 and a C co
 | Command | What it shows |
 | --- | --- |
 | status [PATH] | Volume capacity and space available to the current user |
-| analyze ROOT | Immediate children ranked by recursive size |
+| analyze [ROOT] | Local storage overview or immediate children ranked by recursive size |
 | browse ROOT | Pick a directory by number, go back with b, quit with q |
 | scan ROOT or purge ROOT | Outermost project artifacts with supporting markers |
 | clean [HOME] | Known developer caches under a home directory, including Xcode DerivedData, Playwright, pip, npm and Homebrew |
@@ -72,7 +72,7 @@ To build from source, install [Blood](https://blood-lang.org/) 0.0.19 and a C co
 | installer ROOT | DMG, PKG, MPKG, XIP, DEB, RPM and AppImage packages |
 | apps ROOT | Outermost macOS app bundles by size |
 
-Use `-n` for previews. Interactive clean, purge, installer and uninstall commands can offer a move after confirmation. `purge --yes` requests unattended quarantine. Add `--json` for structured output except in the interactive browser. Use physical paths such as `pwd -P`. Except for macOS system aliases /var, /tmp and /etc, symlinks in the supplied path are refused and symlink entries are skipped. Directory depth is limited to 128 and names must be UTF-8. An incomplete scan exits 1. Invalid arguments exit nonzero. Scans can cross mounts and touch cloud-backed paths, so prefer a specific local project tree. Hard links, sparse files and APFS clones can make logical size very different from recoverable space.
+Use `-n` for previews. Interactive clean, purge, installer and uninstall commands can offer a move after confirmation. On the source branch, `uninstall --permanent` irreversibly deletes only an eligible bundle directly under `~/Applications` after a second confirmation. It leaves associated data alone and refuses `--with-data`. `purge --yes` requests unattended quarantine. Add `--json` for structured output except in the interactive browser. Use physical paths such as `pwd -P`. Except for macOS system aliases /var, /tmp and /etc, symlinks in the supplied path are refused and symlink entries are skipped. Directory depth is limited to 128 and names must be UTF-8. An incomplete scan exits 1. Invalid arguments exit nonzero. Scans can cross mounts and touch cloud-backed paths, so prefer a specific local project tree. Hard links, sparse files and APFS clones can make logical size very different from recoverable space.
 
 ## Move one item and restore it
 
@@ -89,7 +89,7 @@ Repeat with `--apply` to move it to a private directory under `$HOME/.sweep-quar
 ./sweep restore "$receipt" --apply
 ```
 
-Restore refuses to overwrite a replacement directory. On macOS, `./sweep trash "$receipt"` previews a handoff to the user's existing private Trash. Add `--apply` to move it there. After handoff use Finder to recover the item manually. Sweep does not empty Trash or permanently delete files. Moving items on the same volume does **not** release disk space. Linux supports quarantine and restore only.
+Restore refuses to overwrite a replacement directory. On macOS, `./sweep trash "$receipt"` previews a handoff to the user's existing private Trash. Add `--apply` to move it there. After handoff use Finder to recover the item manually. This handoff never empties Trash. Moving items on the same volume does **not** release disk space. Linux supports quarantine and restore only.
 
 ### Safeguards and limits
 

@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import struct
 import subprocess
+import sys
 import tempfile
 
 BIN = Path(__file__).resolve().with_name("sweep")
@@ -82,6 +83,13 @@ def check(root):
     output = subprocess.check_output([BIN, "analyse", "--json", dev, dev / "web"])
     parent, child = map(json.loads, output.splitlines())
     assert parent["total_size"] == sum(sizes.values()) and child["total_size"] == sizes[dev / "web"]
+    chosen = json.loads(subprocess.check_output([BIN, "analyze", "--json", "missing", "."], cwd=dev,
+                                                env=dict(HOME=str(root), MO_ANALYZE_PATH="web")))
+    assert chosen["path"] == str(dev / "web") and not chosen["overview"]
+    mixed = subprocess.run([BIN, "analyze", "--json", "missing", "web"], cwd=dev,
+                           env=dict(HOME=str(root)), capture_output=True)
+    error, valid = map(json.loads, mixed.stdout.splitlines())
+    assert mixed.returncode == 1 and error["error"] and valid["path"] == str(dev / "web")
     assert child["path"] == str(dev / "web") and child["total_files"] > 0
     assert any(e["name"] == "web" and e["is_dir"] for e in parent["entries"])
     for args in (["clean", dev, "--apply"], ["scan", dev, "--delete"], ["scan", dev / "link"],
@@ -143,6 +151,18 @@ def inventory(root):
         assert report(project) == {project / name: 4}
 
 
+def overview(home):
+    # Linux has no machine-wide macOS roots. Scan the isolated fixture only.
+    put(home / "Documents/DropboxNotes/note", b"one")
+    put(home / "Library/Logs/a", b"two")
+    put(home / "Library/CloudStorage/skip", b"cloud")
+    put(home / "Library/Mobile Documents/skip", b"icloud")
+    (home / "shortcut").symlink_to(home / "Documents")
+    data = json.loads(subprocess.check_output([BIN, "analyze", "--json"], cwd=home, env=dict(HOME=str(home))))
+    assert data["overview"] and data["path"] == "/" and data["total_size"] == 6 and data["total_files"] == 2
+    assert {e["name"]: e["size"] for e in data["entries"]} == {"Home": 3, "User Library": 3, "System Logs": 3}
+
+
 def slim(root):
     # A universal Mach-O with a 1 KiB Intel slice next to a 4 KiB arm64 slice.
     data = bytearray(9216)
@@ -171,6 +191,8 @@ if __name__ == "__main__":
             assert subprocess.run([BIN, "scan", alias / "link", "--json"], capture_output=True).returncode
             (physical / "link").unlink()
         check(physical)
+        if sys.platform.startswith("linux"):
+            overview(physical / "overview")
         inventory(Path(tmp).resolve())
         slim(Path(tmp).resolve())
     print("Artifact selection, sizes, symlink boundaries and unchanged files passed")

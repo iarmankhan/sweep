@@ -124,3 +124,53 @@ int32_t sweep_debug_log(uint64_t home, uint64_t items, uint64_t bytes, uint64_t 
     close(fd);
     return ok;
 }
+
+// Append generated completion code only after confirmation. Never replace
+// existing startup files or follow aliases into a managed dotfiles tree.
+int32_t sweep_completion_install(uint64_t home, int32_t shell, const uint8_t *script, size_t size) {
+    if (!geteuid() || shell < 0 || shell > 2 || !size || size > 65536) return 0;
+    int parent = dup(dirfd((DIR *)(uintptr_t)home));
+    if (parent < 0) return 0;
+    struct stat st;
+    if (fstat(parent, &st) || st.st_uid != geteuid() || (st.st_mode & 0022)) {
+        close(parent);
+        return 0;
+    }
+    const char *file = shell == 0 ? ".bashrc" : ".zshrc";
+    if (shell == 2) {
+        const char *dirs[] = {".config", "fish", "conf.d"};
+        for (size_t i = 0; i < 3; i++) {
+            int next = owned_child(parent, dirs[i]);
+            close(parent);
+            if (next < 0) return 0;
+            parent = next;
+        }
+        file = "sweep.fish";
+    }
+    int fd = openat(parent, file, O_RDWR | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
+    close(parent);
+    if (fd < 0) return 0;
+    int result = 0;
+    if (flock(fd, LOCK_EX | LOCK_NB) || fstat(fd, &st) || !S_ISREG(st.st_mode) ||
+        st.st_uid != geteuid() || st.st_nlink != 1 || (st.st_mode & 0022) || st.st_size > 1048576) goto done;
+    int reader = dup(fd);
+    if (reader < 0) goto done;
+    FILE *stream = fdopen(reader, "r");
+    if (!stream) { close(reader); goto done; }
+    char line[1024];
+    while (fgets(line, sizeof line, stream)) {
+        if (!strcmp(line, "# Sweep shell completion\n")) { result = 2; break; }
+    }
+    int bad = ferror(stream);
+    fclose(stream);
+    if (bad || result || (shell == 2 && st.st_size)) goto done;
+    ssize_t n = write(fd, script, size);
+    if (n == (ssize_t)size) result = 1;
+    else if (n > 0) {
+        struct stat now;
+        if (!fstat(fd, &now) && now.st_size == st.st_size + n) (void)ftruncate(fd, st.st_size);
+    }
+done:
+    close(fd);
+    return result;
+}

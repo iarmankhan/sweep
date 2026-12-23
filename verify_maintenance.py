@@ -52,6 +52,16 @@ fi
     assert not changes.exists()
     if os.geteuid() == 0:
         return
+    if Path("/bin/zsh").exists():
+        shell = dict(env, SHELL="/bin/zsh", ZDOTDIR=str(home))
+        rc = home / ".zshrc"
+        rc.write_text("export PRESERVED=yes\n")
+        for _ in range(2):
+            verify_quarantine.interact(home, shell, ("completion",), [(b"[y/N]", b"y\n")])
+        assert rc.read_text().count("# Sweep shell completion") == 1
+        subprocess.run(["/bin/zsh", "-f", "-c",
+                        'source "$HOME/.zshrc" && [[ $PRESERVED == yes && ${_comps[mo]} == _mole ]]'],
+                       cwd=home, env=shell, timeout=15, check=True)
     original = verify_quarantine.BINARY
     try:
         verify_quarantine.BINARY = binary

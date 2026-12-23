@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+priv fn completion(shell: str, install: bool, preview: bool) -> u8 needs { std.sys.Stdio, std.sys.Env, Directory } fails { std.sys.IoError } {
+    let lines: Vec<str> = match shell {
+        "bash" => [
+        "_mole_completions() {",
+        "    local word=\"$${COMP_WORDS[COMP_CWORD]}\" cmd=\"$${COMP_WORDS[1]}\" choices=\"\" literal=0 i item",
+        "    COMPREPLY=()",
+        "    for ((i=2; i<COMP_CWORD; i++)); do",
+        "        if [[ $${COMP_WORDS[i]} == -- ]]; then literal=1; fi",
+        "    done",
+        "    if (( COMP_CWORD == 1 )); then",
+        "        choices='${NAMES}'",
+        "    elif (( !literal )); then",
+        "        case \"$$cmd\" in",
+        "            clean) choices='--dry-run -n --external --whitelist --debug --help -h --json' ;;",
+        "            analyze|analyse) choices='--json --help -h --debug' ;;",
+        "            history) choices='--json --limit --help -h --receipts' ;;",
+        "            purge) choices='--paths --dry-run -n --yes --include-empty --debug --help -h --json' ;;",
+        "            status) choices='--json --watch --ndjson --interval --help' ;;",
+        "            uninstall) choices='--list --with-data --keep-data --permanent --dry-run -n --json --help' ;;",
+        "            optimize|optimise) choices='--whitelist --dry-run -n --debug --help' ;;",
+        "            touchid) choices='status enable disable --dry-run --help' ;;",
+        "            completion) choices='bash zsh fish' ;;",
+        "            quarantine|restore|trash) choices='--apply --dry-run --help' ;;",
+        "            *) choices='--help --debug' ;;",
+        "        esac",
+        "    fi",
+        "    if [[ -n \"$$choices\" ]]; then",
+        "        while IFS= read -r item; do COMPREPLY+=(\"$$item\"); done < <(compgen -W \"$$choices\" -- \"$$word\")",
+        "    fi",
+        "    if (( COMP_CWORD > 1 )) && [[ $$literal == 1 || $$word != -* ]]; then",
+        "        case \"$$cmd\" in",
+        "            clean|scan|analyze|analyse|purge|browse|large|apps|slim|installer|uninstall|restore|trash|quarantine)",
+        "                while IFS= read -r item; do COMPREPLY+=(\"$$(printf '%q' \"$$item\")\"); done < <(compgen -f -- \"$$word\")",
+        "                ;;",
+        "        esac",
+        "    fi",
+        "    return 0",
+        "}",
+        "complete -F _mole_completions mole mo sweep",
+        ],
+        "zsh" => [
+        "#compdef mole mo sweep",
+        "_mole() {",
+        "    local -a commands",
+        "    local name i",
+        "    if (( CURRENT == 2 )); then",
+        "        for name in ${NAMES}; do",
+        "            case $$name in",
+        "                clean) commands+=('clean:Free up disk space with reviewed cleanup') ;;",
+        "                optimize) commands+=('optimize:Refresh caches and services') ;;",
+        "                history) commands+=('history:Review cleanup activity') ;;",
+        "                *) commands+=(\"$$name\") ;;",
+        "            esac",
+        "        done",
+        "        _describe command commands",
+        "        return",
+        "    fi",
+        "    for ((i=3; i<CURRENT; i++)); do",
+        "        if [[ $$words[i] == -- ]]; then",
+        "            case $$words[2] in",
+        "                history|touchid|optimize|optimise) return 1 ;;",
+        "                *) _files; return ;;",
+        "            esac",
+        "        fi",
+        "    done",
+        "    case $$words[2] in",
+        "        clean) _arguments '--external[Mounted volume]:directory:_files -/' '--whitelist[Edit protected paths]' '--dry-run[Preview]' '--json[JSON]' ;;",
+        "        purge) _arguments '--paths[Review roots]' '--dry-run[Preview]' '--yes[Confirm unattended cleanup of eligible artifacts]' '--include-empty[Include empty directories]' '*:root:_files -/' ;;",
+        "        analyze|analyse) _arguments '--json[JSON lines]' '*:path:_files -/' ;;",
+        "        history) _arguments '--json[JSON]' '--limit[Maximum rows]:count:' '--receipts[Recovery receipts]' ;;",
+        "        completion) _values shell bash zsh fish ;;",
+        "        touchid) _values action status enable disable ;;",
+        "        status) _arguments '--json[JSON]' '--watch[Stream]' '--interval[Refresh interval]:duration:' ;;",
+        "        uninstall) _arguments '--list[Show bundles]' '--permanent[Irreversible removal]' '--keep-data[Retain personal data]' '--with-data[Select personal data]' '--dry-run[Preview]' '*:bundle:_files -/' ;;",
+        "        *) _arguments '--help[Show help]' '--debug[Diagnostics]' '*:path:_files' ;;",
+        "    esac",
+        "}",
+        "if ! (( $$+functions[compdef] )); then autoload -Uz compinit && compinit -i -D; fi",
+        "if (( $$+functions[compdef] )); then compdef _mole mole mo sweep; fi",
+        ],
+        "fish" => fish_completion(),
+        _ => { return refuse("Usage: mo completion [bash|zsh|fish]") },
+    }
+    if install {
+        let .Some(base) = home_path() else { return refuse("invalid HOME") }
+        let target = if shell == "fish" { ".config/fish/conf.d/sweep.fish" } else { ".${shell}rc" }
+        if preview {
+            std.sys.Stdio.write_out("DRY RUN MODE  Would install completion in ~/${target}\n")?
+            return 0
+        }
+        if Directory.terminal() == 0 { return refuse("Cancelled. Use sweep completion SHELL to print a script") }
+        let reply = folded(answer("Install Sweep completion for sweep, mo and mole in ~/${target}? [y/N] ")?)
+        if reply != "y" && reply != "yes" { return refuse("Cancelled") }
+        let home = Directory.open(0, base)
+        if home == 0 { return refuse("cannot open HOME") }
+        defer Directory.close(home)
+        let code = std.text.join(lines, "\n")
+        let script = "\n# Sweep shell completion\n# Equivalent to mole completion ${shell}\n${code}\n# End Sweep shell completion\n"
+        let kind: i32 = if shell == "bash" { 0 } else if shell == "zsh" { 1 } else { 2 }
+        let result = Directory.install_completion(home, kind, script)
+        if result == 0 { return refuse("cannot safely install. Use sweep completion SHELL for manual setup") }
+        if result == 2 { std.sys.Stdio.write_out("Already configured\n")?; return 0 }
+        std.sys.Stdio.write_out("Installed completion in ~/${target}\n")?
+        return 0
+    }
+    for line in lines { std.sys.Stdio.write_out("${line}\n")? }
+    0
+}
+
+priv fn fish_completion() -> Vec<str> {
+    let lines: Vec<str> = ["function __fish_mole_no_subcommand", "    __fish_use_subcommand", "end"]
+    for cmd in ["mole", "mo", "sweep"] {
+        lines.push("complete -f -c ${cmd} -n '__fish_mole_no_subcommand' -a '${NAMES}'")
+        for group in ["clean:dry-run,external,whitelist,debug", "purge:paths,include-empty,yes,dry-run", "history:limit,json,receipts",
+                      "analyze analyse:json", "uninstall:list,with-data,keep-data,permanent,dry-run", "status:json,interval,watch,ndjson"] {
+            let pair = group.split(":")
+            for flag in pair[1].split(",") {
+                if flag == "yes" {
+                    lines.push("complete -f -c ${cmd} -n \"__fish_seen_subcommand_from purge\" -l yes -d \"Confirm unattended cleanup of eligible artifacts\"")
+                    continue
+                }
+                let extra = if flag == "external" { " -r -a '(__fish_complete_directories)'" }
+                    else if flag == "limit" || flag == "interval" { " -r" } else { "" }
+                lines.push("complete -f -c ${cmd} -n '__fish_seen_subcommand_from ${pair[0]}' -l ${flag}${extra}")
+            }
+        }
+        for name in ["bash", "zsh", "fish"] {
+            lines.push("complete -f -c ${cmd} -n \"__fish_seen_subcommand_from completion; and not __fish_seen_subcommand_from bash zsh fish\" -a ${name} -d \"generate ${name} completion\"")
+        }
+    }
+    lines
+}

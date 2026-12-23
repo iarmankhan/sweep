@@ -3,21 +3,11 @@ namespace sweep
 
 priv const NAMES: str = "clean purge analyze analyse status installer apps uninstall history scan browse large quarantine restore trash completion help version slim optimize optimise touchid update remove"
 
-priv fn completion(shell: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let script = match shell {
-        "bash" => "complete -W '${NAMES}' sweep mo mole",
-        "zsh" => "compdef '_arguments \"1:command:(${NAMES})\" \"*:path:_files\"' sweep mo mole",
-        "fish" => "for name in sweep mo mole\n  complete -c $$name -n '__fish_use_subcommand' -a '${NAMES}'\nend",
-        _ => { return usage_error("expected bash, zsh or fish") },
-    }
-    std.sys.Stdio.write_out("${script}\n")?
-    0
-}
 
 priv struct Options {
     json: bool = false, debug: bool = false, preview: bool = false, apply: bool = false,
     yes: bool = false, whitelist: bool = false, paths: bool = false, include_empty: bool = false, list: bool = false,
-    external: str = "", receipts: bool = false, keep_data: bool = false, with_data: bool = false,
+    external: str = "", permanent: bool = false, receipts: bool = false, keep_data: bool = false, with_data: bool = false,
     watch: bool = false, interval: str = "", limit: u64 = 0,
     words: Vec<str> = [],
 }
@@ -75,6 +65,7 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, Direc
         else if (command == "clean" || command == "optimize") && arg == "--whitelist" { opts.whitelist = true }
         else if command == "purge" && arg == "--paths" { opts.paths = true }
         else if command == "purge" && arg == "--include-empty" { opts.include_empty = true }
+        else if command == "uninstall" && arg == "--permanent" { opts.permanent = true }
         else if command == "uninstall" && arg == "--keep-data" { opts.keep_data = true }
         else if command == "uninstall" && arg == "--with-data" { opts.with_data = true }
         else if command == "history" && arg == "--receipts" { opts.receipts = true }
@@ -88,6 +79,7 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, Direc
     if command.is_empty() { command = menu()? }
     if command.is_empty() { return 0 }
     if command == "help" { return help("")? }
+    if opts.permanent && opts.with_data { return usage_error("permanent removal is bundle-only. Omit --with-data") }
     if opts.with_data && (opts.keep_data || opts.list) {
         return usage_error("--with-data conflicts with --keep-data or --list")
     }
@@ -102,7 +94,7 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, Direc
     if opts.apply { return usage_error("--apply requires quarantine, restore or trash") }
     if command == "version" {
         if count > 0 || opts.preview || opts.json { return usage_error("unexpected version argument") }
-        std.sys.Stdio.write_out("sweep 0.3.0-rc.3\n")?
+        std.sys.Stdio.write_out("sweep 0.3.0-rc.4\n")?
         return 0
     }
     if Directory.cwd_valid() == 0 { return refuse("Cannot access the current directory. Run cd ~ and retry") }
@@ -112,11 +104,12 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, Direc
         }
         return history(opts.json, opts.limit)?
     }
+    if command == "completion" && (count > 1 || opts.json) { return refuse("Usage: mo completion [bash|zsh|fish]") }
     if command == "completion" && count <= 1 && !opts.json {
         let shell = if count == 1 { opts.words[0].clone() } else {
             try { basename(std.os.env("SHELL")?) } catch { std.NotFound { .. } => "zsh", }
         }
-        return completion(shell)?
+        return completion(shell, count == 0, opts.preview)?
     }
     if command == "status" { return status_command(opts.words, opts.json, opts.watch, opts.interval, opts.debug)? }
     if command == "slim" {

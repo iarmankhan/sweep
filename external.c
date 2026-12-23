@@ -48,3 +48,13 @@ int64_t sweep_external_fixture_root(const uint8_t *home, size_t hlen,
     memcpy(out, path, len);
     return (int64_t)len;
 }
+
+int32_t sweep_external_local(uint64_t dir) {
+#ifdef __APPLE__
+    struct statfs fs;
+    return !fstatfs(dirfd((DIR *)(uintptr_t)dir), &fs) && (fs.f_flags & MNT_LOCAL);
+#else
+    (void)dir;
+    return 1;
+#endif
+}

@@ -57,6 +57,10 @@ def verify(home):
     assert kept["disposable"] == [str(cache)] and not kept["personal"], kept
     [full] = invoke(app, "--with-data", "--dry-run", "--json")
     assert full["disposable"] == [str(cache)] and set(full["personal"]) == {str(prefs), str(support)}, full
+    [preview] = invoke(app, "--permanent", "-n", "--json")
+    assert not preview["disposable"] and not preview["personal"]
+    assert subprocess.run([BIN, "uninstall", app, "--permanent", "--with-data", "-n", "--json"],
+                          env=env, capture_output=True).returncode == 2
     assert before == {p: p.lstat().st_mtime_ns for p in home.rglob("*")}
     assert prefs.read_bytes() == b"fixture" and (data / "Containers/org.demo.fixture").is_symlink()
 
@@ -94,6 +98,48 @@ def verify(home):
     (trash / f"Sweep - Preferences - {prefs.name}").rename(trash / "older")
     interact(home, env, ("uninstall", app, "--keep-data"), prompts)
     assert not app.exists() and keep_cache.is_dir() and prefs.read_bytes() == b"keep"
+
+    # Permanent removal gets an independent, irreversible approval. Only
+    # newly staged roots are eligible. Prior Trash contents stay untouched.
+    permanent = ("uninstall", sibling, "--permanent")
+    phrase = b"DELETE org.demo.fixture.beta"
+    saved = set(trash.iterdir())
+    beta = data / "Caches/org.demo.fixture.beta"
+    payload = sibling / "Contents/metadata"
+    payload.write_bytes(b"sample")
+    interact(home, env, permanent, prompts + [(phrase, b"yes\n")])
+    assert payload.exists() and beta.is_dir() and set(trash.iterdir()) == saved
+    link = sibling / "Contents/outside"
+    link.symlink_to(support)
+    interact(home, env, permanent, prompts, expected=1)
+    assert link.is_symlink() and support.is_dir() and set(trash.iterdir()) == saved
+    link.unlink()
+
+    plist = sibling / "Contents/Info.plist"
+    original = plist.read_bytes()
+
+    def replace_identity():
+        plist.write_bytes(plistlib.dumps({"CFBundleIdentifier": "com.apple.changed"}))
+        return b"yes\n"
+
+    interact(home, env, permanent, prompts[:-1] + [(b"Type yes", replace_identity),
+             (phrase, phrase + b"\n")], expected=1)
+    assert sibling.exists() and set(trash.iterdir()) == saved
+    plist.write_bytes(original)
+
+    def change_child():
+        payload.write_bytes(b"changed")
+        return phrase + b"\n"
+
+    interact(home, env, permanent, prompts + [(phrase, change_child)], expected=1)
+    [stage] = set(trash.iterdir()) - saved
+    assert (stage / sibling.name / "Contents/metadata").read_bytes() == b"changed"
+    (stage / sibling.name).rename(sibling)
+    assert beta.is_dir()
+    stage.rmdir()
+    interact(home, env, permanent, prompts + [(phrase, phrase + b"\n")])
+    assert not sibling.exists() and beta.is_dir() and set(trash.iterdir()) == saved
+    assert prefs.read_bytes() == b"keep" and protected.is_dir()
 
 
 if __name__ == "__main__":

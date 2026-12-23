@@ -28,7 +28,7 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Install open file inspector
         if: runner.os == 'Linux'
-        run: command -v lsof || (sudo apt-get update && sudo apt-get install -y lsof)
+        run: command -v lsof && test -x /bin/zsh || (sudo apt-get update && sudo apt-get install -y lsof zsh)
       - name: Build and verify
         env:
           BLOOD_CPU: generic
