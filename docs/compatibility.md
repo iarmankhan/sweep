@@ -59,12 +59,14 @@ Use `sweep history --receipts` and then `sweep restore RECEIPT --apply` to resto
 
 [The upstream test runner](../scripts/verify-mole.sh) extracts unchanged CLI tests from the pinned Git commit, replaces the launcher with Sweep and gives its analyzer and status entry points the command names they need. The selected 29 of 80 CLI cases cover dispatch, diagnostics, JSONL analysis, Touch ID status and dry-run behavior, and live metrics. Another 28 of 47 history cases check imported logs, rotation, rendering and option handling. Two cleanup tests check dry-run behavior and retired options. Three purge help checks and 22 shell completion checks run alongside these cases plus an interactive Zsh test when /bin/zsh is available. These 85 cases cover only part of the upstream suite. The separate reference workflow tests Mole itself.
 
-[Raw Linux x86-64 measurements](../benchmarks/cli-linux.csv) include CLI startup and output collection. Every sample checks candidate paths on generated fixtures. Medians in milliseconds for 11 measured rounds after warmup are shown below.
+The macOS verification job builds Mole’s Go analyzer from the same commit. It runs both executables on a directory containing a nested large file, a missing path and a valid target after the error. It compares paths, entry types, counts, sizes, scan state, large files and the exit code. This check excludes timing and enumeration order. Sweep skips symbolic links, emits extra fields and returns a nonzero exit code for incomplete scans. It does not deduplicate APFS clones.
+
+[Raw Linux x86-64 measurements for bf9795c](../benchmarks/rc4-linux-x86_64.csv) include CLI startup and output collection. Every sample checks candidate paths on generated fixtures. Medians in milliseconds for 11 measured rounds after warmup are shown below.
 
 | Projects | Files per artifact | Sweep purge -n --json | Sweep scan | Mole discovery via find |
 | ---: | ---: | ---: | ---: | ---: |
-| 3 | 10 | 0.918 | 0.812 | 119.897 |
-| 60 | 10 | 2.482 | 2.303 | 487.745 |
-| 3 | 2,000 | 8.612 | 8.768 | 119.453 |
+| 3 | 10 | 0.894 | 0.849 | 114.465 |
+| 60 | 10 | 2.485 | 2.362 | 566.947 |
+| 3 | 2,000 | 8.326 | 8.460 | 114.844 |
 
 Mole timings include starting Bash, sourcing the scanner and running `scan_purge_targets` with the find backend. Sweep and Mole have different discovery policies outside these fixtures. This measures a shared operation on Linux. It does not establish a general macOS speedup or equivalent end-to-end cleanup.
