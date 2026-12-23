@@ -49,11 +49,14 @@ priv fn pick_items(report: Report, base: str, title: str) -> Option<Set<u64>> ne
             let item = report.items[i]
             let flag = if item.review_only { "-" } else if choices.contains(i+1) { "x" } else { " " }
             let arrow = if cursor == row { ">" } else { " " }
-            let label = if item.path.starts_with(join(base, "")) { item.path[base.len()+1..].clone() } else { item.path.clone() }
+            let source = if report.mode == "installer" { installer_source(base, item.path) } else { "" }
+            let label = if !source.is_empty() { installer_label(item.path, source) }
+                else if item.path.starts_with(join(base, "")) { item.path[base.len()+1..].clone() }
+                else { item.path.clone() }
             let prefix = "${arrow} [${flag}] ${row+1}. ${display_size(item.bytes)}  "
-            if prefix.len()+8 >= width { prefix = "${arrow} [${flag}] " }
             let date = if i < report.app_dates.len() && width >= 46 { report.app_dates[i].label.clone() } else { "" }
-            let suffix = if date.is_empty() { "" } else { "  ${date}" }
+            let suffix = if !source.is_empty() { " | ${source}" } else if date.is_empty() { "" } else { "  ${date}" }
+            if prefix.len()+suffix.len()+8 >= width { prefix = "${arrow} [${flag}] " }
             let room = width-prefix.len()-suffix.len()-1
             let text = browse_label(label, room)
             if !suffix.is_empty() { while text.len() < room { text.push(" ") } }

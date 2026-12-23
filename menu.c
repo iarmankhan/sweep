@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -63,6 +64,15 @@ void sweep_menu_state(int32_t state) {
     const char *app = sweep_menu_mole_alias() ? "mole" : "sweep";
     const char *value = state == 1 ? "idle" : state == 2 ? "working" : "clear";
     fprintf(stderr, "\033]7501;state=%s:app=%s\033\\", value, app);
+}
+
+// --yes permits unattended purge only with non-terminal input. Redirecting
+// output or failing to inspect stdin must never bypass the picker.
+int32_t sweep_menu_purge_input(void) {
+    if (!isatty(STDIN_FILENO)) return errno == ENOTTY ? 0 : -1;
+    struct stat input, output;
+    if (!isatty(STDOUT_FILENO) || fstat(STDIN_FILENO, &input) || fstat(STDOUT_FILENO, &output)) return -1;
+    return input.st_rdev == output.st_rdev ? 1 : -1;
 }
 
 // 0 is a dumb terminal, 1/2 compact and 3/4 full (plain/color).

@@ -16,7 +16,7 @@ priv fn valid_cask_token(token: str) -> bool {
 // no-follow directory chain already scanned. Reject child/../ shortcuts
 // (the child could be a symlink) and compare only against inventoried paths.
 priv fn receipt_target(parent: str, raw: str) -> str {
-    if raw.starts_with("/") { return raw.clone() }
+    if raw.starts_with("/") { return if physical(raw) { raw.clone() } else { "" } }
     let end = parent.len()
     let start = 0u64
     while raw[start..].starts_with("../") || raw[start..].starts_with("./") {
@@ -40,15 +40,32 @@ priv struct CaskScan {
 
 // A partial scan cannot establish unique ownership. Keep the application
 // inventory available but discard all receipt-derived names on failure.
-priv fn cask_owners(prefix: str) -> Map<str, str> needs { Directory } {
-    if !physical(prefix) { return Map.new<str, str>() }
-    let path = join(prefix, "Caskroom")
-    let room = Directory.open(0, path)
-    if room == 0 { return Map.new<str, str>() }
-    defer Directory.close(room)
+priv fn cask_owners() -> Option<Map<str, str>> needs { Directory, std.sys.Env } {
+    let custom = std.sys.Env.var("HOMEBREW_PREFIX") ?? ""
+    let prefixes: Vec<str> = []
+    if !custom.is_empty() { prefixes.push(custom.clone()) }
+    let base = std.sys.Env.var("HOME") ?? ""
+    if custom.is_empty() || Directory.login_home(base) == 1 {
+        for root in ["/opt/homebrew", "/usr/local"] {
+            if !prefixes.contains(root) { prefixes.push(root.clone()) }
+        }
+    }
     let scan = CaskScan { deadline: Directory.clock_ms()+2000 }
-    if !cask_links(room, path, 0, "", mut scan) { return Map.new<str, str>() }
-    move scan.owners
+    for prefix in prefixes {
+        if !physical(prefix) { return .None }
+        let path = join(prefix, "Caskroom")
+        if Directory.probe(path) == 0 { continue }
+        let room = Directory.open(0, path)
+        if room == 0 { return .None }
+        defer Directory.close(room)
+        if !cask_links(room, path, 0, "", mut scan) { return .None }
+    }
+    .Some(move scan.owners)
+}
+
+priv fn unmanaged_bundle(path: str) -> bool needs { Directory, std.sys.Env } {
+    let .Some(owners) = cask_owners() else { return false }
+    owners.lookup(folded(path)).is_none()
 }
 
 priv fn cask_links(dir: u64, path: str, depth: u64, token: str, mut scan: CaskScan) -> bool needs { Directory } {
@@ -79,10 +96,9 @@ priv fn cask_links(dir: u64, path: str, depth: u64, token: str, mut scan: CaskSc
             let raw = try { std.text.from_utf8_slice(buf.view_range(0, len.to_u64()))? } catch {
                 std.Malformed { .. } => { return false },
             }
-            if basename(raw) != name { continue }
             let target = receipt_target(path, raw)
-            if target.is_empty() { continue }
-            remember_link(mut scan.owners, target, token)
+            if target.is_empty() { return false }
+            remember_link(mut scan.owners, folded(target), if basename(raw) == name { token } else { "" })
         }
     }
 }

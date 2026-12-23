@@ -268,6 +268,16 @@ def verify_installer_index(home):
               (b"2 selected", b"\n")])
     assert sparse.stat().st_size == 10485760 and (downloads / "keep.pkg").read_bytes() == b"protected"
 
+    # Only the picker abbreviates a Homebrew download. The scan still identifies the original file.
+    brew = home / "Library/Caches/Homebrew/downloads"
+    brew.mkdir(parents=True)
+    hashed = brew / ("a" * 64 + "--Setup.dmg")
+    hashed.write_bytes(b"fixture")
+    env["MOLE_INSTALLER_SCAN_MAX_DEPTH"] = "2"
+    interact(home, env, ("installer", "-n"), [(b'"Setup.dmg"', b" "), (b"| Homebrew", b"q")])
+    data = json.loads(subprocess.check_output([BINARY, "installer", "-n", "--json"], env=env))
+    assert any(row["path"] == str(hashed) for row in data["items"])
+
 
 def verify_installers(home, env, trash):
     env = dict(env, TERM="xterm")
@@ -319,7 +329,7 @@ def verify(home):
 
     def cli(*args, ok=True):
         result = subprocess.run([BINARY, *args], env=env, cwd=home, capture_output=True,
-                                timeout=45, text=True)
+                                stdin=subprocess.DEVNULL, timeout=45, text=True)
         assert (result.returncode == 0 if ok else result.returncode in (1, 2)), (args, result)
         return result.stdout
 
@@ -623,7 +633,7 @@ def verify_permanent_purge(home, binary, reversible=False):
     def run(*args, expected=0):
         flags = ["--permanent"] if binary == BINARY else []
         result = subprocess.run([binary, "purge", *flags, *args], env=env, cwd=home,
-                                timeout=45, capture_output=True)
+                                stdin=subprocess.DEVNULL, timeout=45, capture_output=True)
         assert result.returncode == expected, result
         return result.stdout
 
@@ -637,6 +647,24 @@ def verify_permanent_purge(home, binary, reversible=False):
     if not reversible:
         run("--yes", expected=1)  # Not ignored by Git.
     (project / ".gitignore").write_text("/target/\n")
+    if (reversible and binary == BINARY) or (not reversible and binary != BINARY):
+        # --yes still offers selection on a terminal. Refuse an invisible
+        # prompt even when the candidate would pass unattended removal.
+        args = ["purge", "--yes"]
+        interact(home, dict(env, TERM="xterm"), args, [(b"X skip project", b"q")], binary=binary)
+        action = b"to private quarantine?" if reversible else b"without a restore copy?"
+        interact(home, dict(env, TERM="dumb"), args, [(b"by number", b"1\n"), (action, b"no\n")],
+                 binary=binary)
+        master, slave = pty.openpty()
+        try:
+            result = subprocess.run([binary, *args], env=env, cwd=home, stdin=slave,
+                                    capture_output=True, timeout=10)
+            assert result.returncode == 1 and b"cannot safely prompt" in result.stderr, result
+        finally:
+            os.close(slave)
+            os.close(master)
+        assert data.read_bytes() == b"fixture" and not list(trash.iterdir())
+        assert not (home / ".sweep-quarantine").exists()
     if binary != BINARY and not reversible:
         # A server can close its source and still need lazily loaded assets.
         # This process names the path without opening it or entering the tree.
@@ -665,7 +693,8 @@ def verify_permanent_purge(home, binary, reversible=False):
     if reversible:
         # Even a wrapper overriding argv[0] must not turn a direct invocation
         # of sweep into a permanent purge.
-        result = subprocess.check_output([binary, "purge", "--yes"], executable=BINARY, env=env, cwd=home)
+        result = subprocess.check_output([binary, "purge", "--yes"], executable=BINARY, env=env, cwd=home,
+                                         stdin=subprocess.DEVNULL)
         assert b"Quarantined: 1" in result and not target.exists(), result
         receipt, = json.loads(subprocess.check_output([BINARY, "history", "--receipts", "--json"], env=env))
         subprocess.check_output([BINARY, "restore", receipt["receipt"], "--apply"], env=env, cwd=home)

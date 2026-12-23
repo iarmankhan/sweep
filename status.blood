@@ -104,12 +104,11 @@ priv fn dashboard(m: Metrics, screen: i32, partial: bool, prefs: DashboardPrefs,
     let title = if color { "\x1b[1;38;5;203m◆  SWEEP\x1b[0m" } else { "SWEEP" }
     let face = if prefs.hidden { "" } else if blink { "  (= -.- =)" } else { "  (= ^.^ =)" }
     let count = if prefs.cores == 0 { "all" } else { "${prefs.cores}" }
-    let controls = if screen < 3 { "c cores (${count})  k cat  q quit" } else { "c cores (${count})   k mascot   q quit" }
     let diagnosis = status_diagnosis(m, partial)
     let alert = cpu_alert_bar(m.process_alerts, m.process_stale)
-    if screen < 3 {
-        return "${title}${face}  /  ${m.health_score}/100\n${diagnosis}${alert}\nCPU     ${m.cpu.usage.to_u64()}%\nMemory  ${m.memory.used_percent.to_u64()}%\nDisk    ${m.disks[0].used_percent.to_u64()}%\n${controls}"
-    }
+    let compact = "${title}${face}  /  ${m.health_score}/100\n${diagnosis}${alert}\nCPU     ${m.cpu.usage.to_u64()}%\nMemory  ${m.memory.used_percent.to_u64()}%\nDisk    ${m.disks[0].used_percent.to_u64()}%\nc cores (${count})  k cat  q quit"
+    if screen < 3 { return compact }
+    let controls = "c cores (${count})   k mascot   q quit"
     let used = display_size(m.memory.used)
     let ram = display_size(m.memory.total)
     let free = display_size(m.available)
@@ -146,12 +145,25 @@ priv fn dashboard(m: Metrics, screen: i32, partial: bool, prefs: DashboardPrefs,
     let detail = if diagnosis == m.health_score_msg { "" } else { "    ${m.health_score_msg}" }
     let processes = process_card(m.top_processes, partial)
     let head = "${title}${face}   ${name}   up ${m.uptime}\n${diagnosis}${alert}\nCPU     ${cpu}   ${m.cpu.logical_cpu} logical CPUs"
-    let tail = "${graphics}\nMemory  ${mem}   ${used} / ${ram}${pressure}\nDisk    ${disk}   ${free} available${extra}\n${throughput}${traffic}${power}${processes}\n\nHealth  ${m.health_score}/100${detail}\n\n${controls}"
-    let reserved = head.split("\n").len() + tail.split("\n").len()
+    let middle = "${graphics}\nMemory  ${mem}   ${used} / ${ram}${pressure}"
+    let io = "\nDisk    ${disk}   ${free} available${extra}\n${throughput}${traffic}${power}"
+    let tail = "${processes}\n\nHealth  ${m.health_score}/100${detail}\n\n${controls}"
+    // Reserve the trailing newline and the requested core rows before adding detail.
+    let reserved = 2 + line_breaks(head) + line_breaks(middle) + line_breaks(io) + line_breaks(tail)
+    if reserved > rows { return compact }
     let room = delta(rows, reserved)
     let cores = if m.cpu.per_core_estimated && room > 0 { "\nPer-core data unavailable, using averaged load" }
         else { busiest_cores(m.cpu.per_core, prefs.cores, room, color) }
-    "${head}${cores}${tail}"
+    let spare = delta(room, line_breaks(cores))
+    let load = if spare > 0 { spare -= 1; load_row(m.cpu) } else { "" }
+    let swap = ""
+    if spare > 0 && (m.memory.swap_total > 0 || m.memory.swap_used > 0) {
+        spare -= 1
+        let pct = percent(m.memory.swap_used, m.memory.swap_total).to_u64()
+        swap = "\nSwap    ${gauge(pct, color)}   ${display_size(m.memory.swap_used)} / ${display_size(m.memory.swap_total)}"
+    }
+    let watts = if spare > 0 { power_row(m.batteries, m.thermal) } else { "" }
+    "${head}${cores}${load}${middle}${swap}${io}${watts}${tail}"
 }
 
 priv fn delta(now: u64, before: u64) -> u64 {
@@ -517,6 +529,26 @@ test "dashboard prioritizes failing SMART and attributes load only from current 
     assert full.contains("Tunnel") && !full.contains("Proxy") && full.contains("▁▁▃▅█")
     assert !full.contains("utun4")
     assert full.contains("I/O     unavailable")
+    m.cpu.load1 = 1.058
+    m.cpu.p_core_count = 4
+    m.cpu.e_core_count = 6
+    m.memory.swap_used = 1048576
+    m.memory.swap_total = 2097152
+    m.batteries = [BatteryInfo { percent: 80, status: "charging", time_left: "0:35", health: "", cycle_count: 155, capacity: 96 }]
+    m.thermal.adapter_power = 67.0
+    m.thermal.system_power = 12.35
+    let tall = dashboard(m, 3, false, DashboardPrefs {}, 40, false)
+    assert tall.contains("1.06 / 0.00 / 0.00   4P+6E")
+    assert tall.contains("50%   1.0 MiB / 2.0 MiB")
+    assert tall.contains("67W adapter   0:35   155 cycles   12.4W draw")
+    m.batteries[0].status = "discharging"
+    assert !dashboard(m, 3, false, DashboardPrefs {}, 40, false).contains("adapter")
+    for height in 16..32 {
+        let frame = dashboard(m, 3, false, DashboardPrefs {}, height, false)
+        assert frame.split("\n").len() < height
+    }
+    let short = dashboard(m, 1, false, DashboardPrefs {}, 14, false)
+    assert !short.contains("Load    ") && !short.contains("Swap    ") && !short.contains("Power   ")
     let line = status_json(move m)
     assert line.contains("\"disk_io\":{") && line.contains("\"read_rate\":0") && line.contains("\"write_rate\":0")
 }

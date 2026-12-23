@@ -1,6 +1,33 @@
 // SPDX-License-Identifier: GPL-3.0-only
 namespace sweep
 
+// Keep source labels fixed and printable. Unknown roots retain the full picker path.
+priv fn installer_source(base: str, path: str) -> str {
+    if path.starts_with("/Users/Shared/") { return "Shared" }
+    let home = join(base, "")
+    if !path.starts_with(home) { return "" }
+    let relative = path[home.len()..]
+    for folder in ["Downloads", "Desktop", "Documents", "Public"] {
+        if relative.starts_with("${folder}/") { return folder.clone() }
+    }
+    if relative.starts_with("Library/Downloads/") { return "Library" }
+    if relative.starts_with("Library/Caches/Homebrew/") { return "Homebrew" }
+    if relative.starts_with("Library/Mobile Documents/com~apple~CloudDocs/Downloads/") { return "iCloud" }
+    if relative.starts_with("Library/Containers/com.apple.mail/") { return "Mail" }
+    if relative.starts_with("Library/Application Support/Telegram Desktop/") { return "Telegram" }
+    ""
+}
+
+priv fn installer_label(path: str, source: str) -> str {
+    let name = basename(path)
+    if source != "Homebrew" || name.len() <= 66 || name.byte(64) != '-' || name.byte(65) != '-' { return name }
+    for i in 0..64 {
+        let c = name.byte(i)
+        if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') { return name }
+    }
+    name[66..].clone()
+}
+
 // Mole takes the integer seconds from the shared installer scan budget.
 priv fn installer_deadline() -> Option<u64> needs { Directory, std.sys.Env } {
     let value = std.sys.Env.var("MOLE_TIMEOUT_DISK_VERIFY_SEC") ?? ""

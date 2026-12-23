@@ -40,16 +40,25 @@ priv fn official_vendor(app: AppListing) -> str {
     ""
 }
 
+// Moving the bundle by itself would leave Homebrew's receipt behind.
+// Continue to show related files in previews so users can inspect them.
+priv fn cask_guidance(app: AppListing) -> str {
+    if app.source == "Unknown" { return "Cannot verify Homebrew ownership. Check the installed cask receipts" }
+    if app.source != "Homebrew" { return "" }
+    if !valid_cask_token(app.uninstall_name) { return "Check Homebrew ownership before removal" }
+    "Managed by Homebrew. Review brew uninstall --cask ${app.uninstall_name}"
+}
+
 // Broader local protections still apply even where Mole would not identify
 // an official uninstaller. Never infer a vendor or an executable from them.
-priv fn uninstall_block(app: AppListing) -> str {
+priv fn uninstall_block(app: AppListing, preview: bool = false) -> str {
     let vendor = official_vendor(app)
     if !vendor.is_empty() { return "Requires the official ${vendor} uninstaller" }
     if app.bundle_id.is_empty() { return "Missing application identity" }
     if vendor_protected(app.bundle_id, basename(app.path)) || vendor_protected(app.bundle_id, app.name) {
         return "Protected application. Check the vendor's uninstall instructions"
     }
-    ""
+    if preview { "" } else { cask_guidance(app) }
 }
 
 priv fn vendor_protected(id: str, name: str) -> bool {

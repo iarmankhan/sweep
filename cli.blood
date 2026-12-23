@@ -303,9 +303,12 @@ priv fn inventory(command: str, opts: Options) -> u8 needs { std.sys.Env, std.sy
             if excluded(report.items[i].path, protected_paths) { report.items[i].review_only = true }
         }
     }
-    let select = cleanup && !opts.preview && !json && (opts.yes || Directory.terminal() == 1)
-    if !select || opts.yes || Directory.menu_screen() == 0 || report.errors > 0 || report.items.is_empty() {
-        output(report, json, select && !opts.yes)?
+    let input = if opts.yes && !opts.preview { Directory.purge_input() } else { Directory.terminal() }
+    if input < 0 { return refuse("cannot safely prompt for purge. Check stdin and keep terminal output visible") }
+    let interactive = input == 1
+    let select = cleanup && !opts.preview && !json && (opts.yes || interactive)
+    if !select || !interactive || Directory.menu_screen() == 0 || report.errors > 0 || report.items.is_empty() {
+        output(report, json, select && interactive)?
     }
     if !select && cleanup && !json { std.sys.Stdio.write_out("Preview only. Nothing moved.\n")? }
     if select {
@@ -315,7 +318,7 @@ priv fn inventory(command: str, opts: Options) -> u8 needs { std.sys.Env, std.sy
             if result == 2 { return 0 }
             if result != 0 { return result }
         }
-        return select_cleanup(report, base, opts.yes, opts.permanent, protected_paths)?
+        return select_cleanup(report, base, opts, interactive, protected_paths)?
     }
     if report.errors == 0 { 0 } else { 1 }
 }

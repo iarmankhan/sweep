@@ -112,3 +112,38 @@ test "network history scales the newest visible window and pads missing samples"
     assert traffic_graph([100.0, 6.0, 7.0, 8.0, 9.0, 10.0], 5) == "▅▅▆▇█"
     assert traffic_graph([0.01, 0.02, 0.05, 0.1], 5) == "▁▁▂▄█"
 }
+
+priv fn line_breaks(text: str) -> u64 {
+    text.split("\n").len()-1
+}
+
+priv fn load_text(value: f64) -> str {
+    let n = (value * 100.0 + 0.5).to_u64()
+    "${n/100}.${n/10%10}${n%10}"
+}
+
+priv fn load_row(cpu: CpuInfo) -> str {
+    let mix = if cpu.p_core_count > 0 && cpu.e_core_count > 0 {
+        "   ${cpu.p_core_count}P+${cpu.e_core_count}E"
+    } else { "" }
+    "\nLoad    ${load_text(cpu.load1)} / ${load_text(cpu.load5)} / ${load_text(cpu.load15)}${mix}"
+}
+
+priv fn power_row(batteries: Vec<BatteryInfo>, thermal: ThermalInfo) -> str {
+    let parts: Vec<str> = []
+    if !batteries.is_empty() {
+        let b = batteries[0]
+        if b.status != "discharging" && thermal.adapter_power > 0.0 {
+            parts.push("${thermal.adapter_power.to_u64()}W adapter")
+        }
+        if !b.time_left.is_empty() && b.time_left != "0:00" { parts.push(b.time_left.clone()) }
+        if b.cycle_count > 0 { parts.push("${b.cycle_count} cycles") }
+    }
+    if thermal.system_power > 0.0 {
+        let watts = (thermal.system_power * 10.0 + 0.5).to_u64()
+        parts.push("${watts/10}.${watts%10}W draw")
+    }
+    if parts.is_empty() { return "" }
+    let line = std.text.join(parts, "   ")
+    "\nPower   ${line}"
+}

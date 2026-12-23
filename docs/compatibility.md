@@ -172,7 +172,7 @@ On Linux x86-64, 12 Blood tests and 112 selected upstream CLI tests passed along
 | `mo purge --paths`, `mo clean --whitelist` | Prints configuration. A terminal also offers an editor. | Sweep’s built-in editor saves under ~/.config/sweep. Alias-based purge editing can change the active Mole file. Use -n or --json to avoid the editor. |
 | `mo analyze`, `mo analyse` | Local storage overview with no argument, or interactive drill-down for a supplied path. MO_ANALYZE_PATH takes precedence. `--json` produces one record per path. | Explicit JSON paths report allocated bytes capped at logical size and count hard-linked content once. Sweep’s original bytes field and the overview use logical sizes. Explicit JSON scans count fully shared APFS clones once when the filesystem reports their identity. Partially shared extents can overlap. Overview scans local home and library trees and macOS Applications, with a 15-second and one-million-entry budget. Nested insights overlap parent totals. On macOS, eligible installers, archives and media can move to Trash from Downloads, Desktop, Documents, Public, Library/Downloads or one plain non-project folder under Downloads. Open the parent folder to review a file. Synced changes can propagate to other devices. Output includes original Sweep fields alongside entries, totals, timing and scan state. |
 | `mo status` | Live terminal dashboard, automatic JSON on pipes, `--watch --interval 200ms` and `--ndjson`. | The score uses available health signals. Per-core CPU, swap, memory pressure, battery and GPU readings depend on the host. RC 5 aggregates network activity. RC 6 reports per-interface rates. SMART can be unavailable. CPU temperature is not measured. Disk throughput uses macOS storage-driver counters. When the device set changes, JSON returns zero rates and the dashboard reports unavailable. Some upstream sensors and fields are absent. |
-| `mo uninstall --list` | Lists applications, with a JSON array on pipes. `-n` previews name matches. Interactive macOS selection can send multiple eligible user-owned bundles to Trash. | Reads XML and binary bundle metadata and local cask links. Preview associated files with `-n --with-data`. Review exact bundle-ID matches individually. Eligible cache and log entries start selected. Use --with-data to preselect personal files or --keep-data to exclude them. Ambiguous owners, managed apps and privileged removals are restricted. See the permanent option below. |
+| `mo uninstall --list` | Lists applications, with a JSON array on pipes. `-n` previews name matches. Interactive macOS selection can send multiple eligible user-owned bundles to Trash. | Reads XML and binary bundle metadata and local cask links. Detected casks show a Homebrew command for review. Sweep refuses direct bundle removal to avoid orphaning the receipt. Preview associated files with `-n --with-data`. Review exact bundle-ID matches individually. Eligible cache and log entries start selected. Use --with-data to preselect personal files or --keep-data to exclude them. Ambiguous owners, managed apps and privileged removals are restricted. See the permanent option below. |
 | `mo installer -n` | Scans local folders including Desktop, Documents, Mail and Telegram downloads. Recognizes ISO files and checks the first 50 ZIP names for installers without unpacking. | Legacy non-UTF-8 member names can identify a review-only archive. Supports single-disk ZIP64 with a fixed end record. Indexes over 8 MiB are skipped. Trash supports regular local files in Downloads, Desktop, Documents, Library/Downloads, Public, Telegram Desktop and the Homebrew download cache. One level under Downloads is allowed for plain folders without project markers. Shared, iCloud and Mail paths stay review-only. |
 | `mo slim -n` | Inspects universal Mach-O binaries and estimates Intel slice bytes. | Without -n, select one or more user-owned Developer ID apps on Apple silicon. Sweep thins a private clone, checks signatures and Gatekeeper, then exchanges the app with its clone. The original stays in Trash. No re-signing. Failed staging may leave a copy in Trash. Successful replacement of a real signed app has not been verified. |
 | `mo optimize -n`, `mo optimise -n` | Reviews cache resets, Finder caches and settings, malformed preference files, overdue maintenance, Spotlight and LaunchAgents. Set MOLE_ENABLE_DISK_VERIFY=1 for disk verification. Each action needs confirmation. | Limited catalog. Reads whitelist_optimize and whitelist_checks. DNS refresh requires existing privileges and no active managed VPN and a verified direct enN default route. Third-party split tunnels can escape detection. Set `MOLE_ASSUME_VPN_ACTIVE=1` to block the refresh. After confirmation it flushes directory caches, rechecks protections and the service label, then asks launchd to reload the system DNS responder. Sweep reports partial completion if the reload fails and never signals processes by name. Privileged maintenance uses noninteractive sudo only after confirmation. |
@@ -182,6 +182,8 @@ On Linux x86-64, 12 Blood tests and 112 selected upstream CLI tests passed along
 | `mo update -n`, `mo remove -n` | Previews Homebrew management. Omit -n to confirm an upgrade or uninstall from a verified Sweep keg. Failed commands show up to 4 KiB of each output stream. | Standalone removal is supported for intact archive and versioned install layouts. Standalone updates use the newest compatible stable release or, for RC builds, a newer RC or stable release. The updater checks the GitHub asset digest, verifies the candidate version and verifies the macOS signature before exchanging the executable in place. The original directory name and PATH are preserved. The previous binary remains in a private folder for rollback. Use `--force` to reinstall the current release. Requires system curl, shasum and tar. Nightly installers are unavailable. Use Homebrew HEAD to build main. |
 
 ## Permanent project removal
+
+In the development build, `purge --yes` still asks you to select and confirm each eligible output when standard input is a terminal. Standard output must use the same terminal. With non-interactive input, `--yes` authorizes unattended cleanup. Both modes use the same restricted roots and inactivity checks.
 
 **In RC 18 and later, `mo purge --yes` and `mole purge --yes` are irreversible.** The equivalent command under the Sweep name is `sweep purge --yes --permanent`. Without the last option, `sweep purge --yes` retains a recoverable copy. Permanent purge works only with default or configured roots under HOME. It rejects explicit paths and JSON. Start with `mo purge -n` to inspect candidates. Previewing a path does not guarantee that it will pass the final checks.
 
@@ -205,6 +207,8 @@ Use `sweep history --receipts` and then `sweep restore RECEIPT --apply` to resto
 
 ## Evidence
 
+On Apple silicon running macOS 27.2.1, [f52e8c8](https://github.com/iarmankhan/sweep/commit/f52e8c8b88d86dddd5b26aebbc36757d9436c2b3) passed 29 Blood tests, five native harnesses, eight isolated Python suites, 128 unchanged upstream cases and the Go analyzer comparison. All 308 benchmark samples validated. The isolated run omitted live status and PAM checks. The ownership check skipped SQLite compaction. Missing offline dependencies prevented building the full upstream status package. Four synthetic CPU cases ran against the extracted calculation functions.
+
 [RC 23](https://github.com/iarmankhan/sweep/commit/eb46941b194cdbed2e69ba51ba993b0dd079373e) passed 21 Blood tests and 130 selected Mole tests on Apple silicon. The app picker test filled the pseudo-terminal buffer while waiting for exit. Draining the buffer fixed the test with the same executable. Native Spotlight filtering and SQLite retention ran against disposable data. Neither test edited a live setting or database.
 
 [RC 18](https://github.com/iarmankhan/sweep/commit/fa8871d0174aaeeae78091c5fc6201127e1fc47d) passed 13 Blood tests and 130 selected unchanged upstream CLI tests on Apple silicon running macOS 27.2.1. Both compatibility aliases permanently removed eligible disposable outputs. A direct Sweep invocation quarantined the same fixture and restored it from a receipt, including when a wrapper supplied `mo` as its process name. Interactive SQLite maintenance skipped the write when application activity was uncertain. A separate disposable probe passed compaction, integrity and unsafe-schema checks.
@@ -213,23 +217,23 @@ RC 17 passed 130 selected unchanged Mole CLI tests, 13 Blood tests, nine integra
 
 [RC 12 verification](https://github.com/iarmankhan/sweep/actions/runs/51381595339) passed 113 selected upstream CLI tests on hosted Apple silicon and 114 on each Linux runner. Local Linux passed 117 with an isolated /tmp. The integrated macOS database write was skipped by the application activity check. [Release assets](https://github.com/iarmankhan/sweep/releases/tag/v0.3.0-rc.12) include 627 timing samples. The native Go analyzer was faster on the 6,000-file case. No full-machine cleanup speedup is implied.
 
-[The upstream test runner](../scripts/verify-mole.sh) extracts unchanged CLI tests from Mole e1180cc and replaces the launcher with Sweep. The table shows Linux results for [RC 17](https://github.com/iarmankhan/sweep/commit/cf52b121c184ad76f0837eef5690819ab203d4c4). Both hosted Linux architectures ran the same cases. Local Linux ran three more with bubblewrap isolating /tmp.
+[The upstream test runner](../scripts/verify-mole.sh) extracts unchanged CLI tests from Mole e1180cc and replaces the launcher with Sweep. The table shows Linux results for [RC 25 development commit f52e8c8](https://github.com/iarmankhan/sweep/commit/f52e8c8b88d86dddd5b26aebbc36757d9436c2b3). Both hosted Linux architectures ran the same cases. Local Linux ran three more with bubblewrap isolating /tmp.
 
 | Pinned Mole suite | Cases declared | Hosted Linux | Local Linux x86-64 |
 | --- | ---: | ---: | ---: |
 | CLI | 80 | 33 | 36 |
-| History | 47 | 33 | 33 |
+| History | 47 | 36 | 36 |
 | Cleanup core | 91 | 12 | 12 |
 | Purge | 153 | 5 | 5 |
 | Completion | 33 | 23 | 23 |
 | Installer | 31 | 5 | 5 |
-| Slim | 41 | 1 | 1 |
+| Slim | 41 | 2 | 2 |
 | Purge guards | 62 | 1 | 1 |
 | Purge paths | 23 | 4 | 4 |
 | Purge editor | 9 | 9 | 9 |
 | Whitelist | 73 | 2 | 2 |
 | Optimize summary | 5 | 1 | 1 |
-| Total across these twelve suites | 648 | 129 | 132 |
+| Total across these twelve suites | 648 | 133 | 136 |
 
 These counts describe selected executable tests. The pinned checkout contains 3,592 Bats cases in 90 files. Many source Bash functions directly or exercise the upstream installer. Others need privileged or machine-specific fixtures. Passing the selected cases cannot establish a percentage of feature parity. No live system cleanup, PAM modification or physical external drive recovery was performed.
 

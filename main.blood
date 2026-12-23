@@ -88,6 +88,7 @@ pub extern service Directory {
     fn slim_read(fd: i32, offset: u64, mut buf: [u8]) -> i64 = "sweep_slim_read"
     fn slim_size(fd: i32) -> i64 = "sweep_slim_size"
     fn slim_close(fd: i32) = "sweep_slim_close"
+    fn purge_input() -> i32 = "sweep_menu_purge_input"
     fn terminal() -> i32 = "sweep_terminal"
     fn inactive(dir: u64) -> i32 = "sweep_inactive"
     fn identity(dir: u64, mut out: [u64]) -> i32 = "sweep_directory_identity"

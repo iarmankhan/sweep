@@ -13,7 +13,9 @@ priv fn excluded(path: str, protected_paths: Vec<str>) -> bool {
     false
 }
 
-priv fn select_cleanup(report: Report, base: str, yes: bool, permanent: bool, protected_paths: Vec<str>) -> u8 needs { Directory, Quarantine, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn select_cleanup(report: Report, base: str, opts: Options, interactive: bool, protected_paths: Vec<str>) -> u8 needs { Directory, Quarantine, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let yes = opts.yes
+    let permanent = opts.permanent
     if report.errors > 0 { return refuse("incomplete scan. No items moved") }
     if report.items.is_empty() {
         if yes { std.sys.Stdio.write_out("No artifacts found to purge\n")? }
@@ -26,15 +28,18 @@ priv fn select_cleanup(report: Report, base: str, yes: bool, permanent: bool, pr
         std.sys.Stdio.write_out("Verified cache directories go to quarantine. Eligible user-owned system files require separate confirmation to move to Trash.\n")?
     }
     let choices = Set.new<u64>()
-    if !yes && Directory.menu_screen() != 0 {
-        let title = if report.mode == "purge" { "Select project artifacts" } else { "Select caches" }
+    // Retain every --yes eligibility check even when a terminal also needs
+    // confirmation. Selection must never widen the unattended candidate set.
+    if interactive && Directory.menu_screen() != 0 {
+        let title = if permanent { "Permanent purge" } else if report.mode == "purge" { "Select project artifacts" } else { "Select caches" }
         let .Some(picked) = pick_items(report, base, title)? else { return usage_error("invalid selection or terminal too small") }
         std.sys.Stdio.write_out("\n")?
         show_orphan_review(report.review_only)?
         if picked.len() == 0 { return 0 }
         choices = move picked
-    } else if !yes {
-        let response = answer("\nQuarantine by number (comma-separated), or Enter to leave everything in place > ")?
+    } else if interactive {
+        let action = if permanent { "Permanently remove" } else { "Quarantine" }
+        let response = answer("\n${action} by number (comma-separated), or Enter to leave everything in place > ")?
         if response.is_empty() || response == "q" { return 0 }
         for value in response.split(",") {
             let choice = positive(value.trim())
@@ -51,10 +56,10 @@ priv fn select_cleanup(report: Report, base: str, yes: bool, permanent: bool, pr
     let index: u64 = 0
     for item in report.items {
         index += 1
-        if !yes && !choices.contains(index) { continue }
+        if interactive && !choices.contains(index) { continue }
         if item.review_only {
             protected_count += 1
-            if !yes { std.sys.Stdio.eprintln("sweep: review only, kept ${terminal_path(item.path)}") }
+            if interactive { std.sys.Stdio.eprintln("sweep: review only, kept ${terminal_path(item.path)}") }
             continue
         }
         if report.mode == "clean" && !item.is_dir {
@@ -89,9 +94,12 @@ priv fn select_cleanup(report: Report, base: str, yes: bool, permanent: bool, pr
             code = 1
             continue
         }
-        if !yes {
+        if interactive {
             if Directory.browse_prepare() != 1 { return refuse("cannot safely confirm selection") }
-            if answer("Move ${terminal_path(item.path)} to private quarantine? Type yes > ")? != "yes" { return code }
+            let path = terminal_path(item.path)
+            let question = if permanent { "Permanently remove ${path} without a restore copy?" }
+                           else { "Move ${path} to private quarantine?" }
+            if answer("${question} Type yes > ")? != "yes" { return code }
         }
         let .Some(rules) = configured_paths(base, true) else { return refuse("cannot verify protection rules") }
         if excluded(item.path, rules) || !pinned(item.path, identity, 0) {
@@ -107,7 +115,8 @@ priv fn select_cleanup(report: Report, base: str, yes: bool, permanent: bool, pr
         }
     }
     if yes {
-        let failed = report.items.len() - completed - recent - protected_count
+        let selected = if interactive { choices.len() } else { report.items.len() }
+        let failed = selected - completed - recent - protected_count
         let heading = if code != 0 { "Purge incomplete" } else if completed == 0 { "No items selected" } else { "Purge complete" }
         let action = if permanent { "Permanently removed" } else { "Quarantined" }
         std.sys.Stdio.write_out("\n${heading}\n${action}: ${completed} (${display_size(bytes)} logical)\nSkipped: ${recent} recent, ${protected_count} protected or review-only, ${failed} failed\n")?

@@ -293,7 +293,7 @@ def purge_build_outputs(home):
     assert all(row["review_only"] for row in data["items"])
     refused = subprocess.run([BIN, "quarantine", swift / "target"], env=env, capture_output=True)
     assert refused.returncode and b"protected" in refused.stderr, refused
-    subprocess.run([BIN, "purge", "--yes"], env=env, check=True, capture_output=True)
+    subprocess.run([BIN, "purge", "--yes"], env=env, stdin=subprocess.DEVNULL, check=True, capture_output=True)
     assert snapshot(home) == before
 
     # Recover generated directories whose project manifest is elsewhere.
@@ -324,7 +324,7 @@ def purge_build_outputs(home):
         "rust/target", "swift/.build", "cmake/build", "web/.next", "python/__pycache__", "python/.pytest_cache"}
     assert all(row["review_only"] for row in rows)
     before = snapshot(hints)
-    subprocess.run([BIN, "purge", "--yes"], env=env, check=True, capture_output=True)
+    subprocess.run([BIN, "purge", "--yes"], env=env, stdin=subprocess.DEVNULL, check=True, capture_output=True)
     assert snapshot(hints) == before
 
     # Mole's Lake fixture includes both shallow builds and packages beyond
@@ -346,7 +346,7 @@ def purge_build_outputs(home):
 
     assert lake_rows() == [(".lake/build", 3, True), (".lake/packages/mathlib/.lake/build", 4, True)]
     before = snapshot(lean)
-    subprocess.run([BIN, "purge", "--yes"], env=env, check=True, capture_output=True)
+    subprocess.run([BIN, "purge", "--yes"], env=env, stdin=subprocess.DEVNULL, check=True, capture_output=True)
     assert snapshot(lean) == before
     manifest.write_bytes(b'{"packagesDir":".lake/packages","packages":{"0":{"name":"mathlib"}}}')
     assert lake_rows() == [(".lake/build", 3, True)]

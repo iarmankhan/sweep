@@ -137,10 +137,11 @@ def verify(home):
     assert row["source"] == "Homebrew" and row["uninstall_name"] == "fixture-stable", row
     [other] = invoke("--list", sibling)
     assert other["name"] == "Fíxture Beta" and other["bundle_id"] == "org.demo.fixture.beta", other
-    assert other["source"] == "App" and other["uninstall_name"] == other["name"], other
+    assert other["source"] == "Unknown" and other["uninstall_name"] == other["name"], other
     assert invoke("--list", app, "~/Applications/Fixture Beta.app/", app) == [row, other]
     assert invoke("--list", apps / "Missing.app", "Fixture Beta") == [other]
     [kept] = invoke("-n", app, "--json", "--keep-data")
+    assert "brew uninstall --cask fixture-stable" in kept["blocked_reason"], kept
     assert kept["disposable"] == [str(cache)] and not kept["personal"] and kept["review_only"] == [str(data / "Caches/fixture_&_co")], kept
     [full] = invoke(app, "--with-data", "--dry-run", "--json")
     assert full["disposable"] == [str(cache)] and full["personal"] == [str(prefs)], full
@@ -161,11 +162,14 @@ def verify(home):
     relative.parent.mkdir(parents=True)
     target = os.path.relpath(app, relative.parent)
     relative.symlink_to(target)
-    assert invoke("--list", app)[0]["source"] == "App"
+    assert invoke("--list", app)[0]["source"] == "Unknown"
+    [uncertain] = invoke("-n", app, "--json")
+    assert "Cannot verify Homebrew ownership" in uncertain["blocked_reason"]
+    assert "brew uninstall" not in uncertain["blocked_reason"]
     if os.getuid() != 0:
         relative.parent.chmod(0)
         try:
-            assert invoke("--list", app)[0]["source"] == "App"
+            assert invoke("--list", app)[0]["source"] == "Unknown"
         finally:
             relative.parent.chmod(0o700)
     link.unlink()
@@ -188,9 +192,12 @@ def verify(home):
     (companion / "payload").unlink()
     companion.rmdir()
     relative.unlink()
-    relative.symlink_to(target.replace("Applications/", "Missing/../Applications/"))
-    assert invoke("--list", app)[0]["source"] == "App"
-    relative.unlink()
+    for malformed in (target.replace("Applications/", "Missing/../Applications/"),
+                      f"{apps}/./{app.name}", f"{apps}//{app.name}"):
+        relative.symlink_to(malformed)
+        [blocked] = invoke("-n", app, "--json")
+        assert blocked["app"]["source"] == "Unknown" and blocked["blocked_reason"]
+        relative.unlink()
     link.symlink_to(app)
 
     # Match the bundle ID, filename and display label independently. Broader
@@ -275,6 +282,10 @@ def verify(home):
     subprocess.run(["git", "init", "-q", home], check=True, env=env)
     trash = home / ".Trash"
     trash.mkdir(mode=0o700)
+    interact(home, env, ("uninstall", app, "--keep-data"), [(b"by number", b"1\n")], expected=1)
+    assert app.is_dir() and link.is_symlink() and not list(trash.iterdir())
+    link.unlink()
+    invalid.unlink()
     # All choices must be reviewed before the first Trash move. A late
     # cancellation or a changed identity must preserve the whole batch.
     pair = [apps / "First.app", apps / "Second.app"]
@@ -370,6 +381,18 @@ def verify(home):
              (phrase, phrase + b"\n")], expected=1)
     assert sibling.exists() and set(trash.iterdir()) == saved
     plist.write_bytes(original)
+
+    # A cask receipt can appear after the picker, even at the last prompt.
+    late = home / "brew/Caskroom/late/1.0" / sibling.name
+    late.parent.mkdir(parents=True)
+
+    def register_cask():
+        late.symlink_to(sibling)
+        return phrase + b"\n"
+
+    interact(home, env, permanent, prompts + [(phrase, register_cask)], expected=1)
+    assert payload.exists() and late.is_symlink() and set(trash.iterdir()) == saved
+    late.unlink()
 
     def change_child():
         payload.write_bytes(b"changed")
