@@ -39,6 +39,7 @@ pub extern service Directory {
     fn pam_save(policy: [u8], old: [u8], data: [u8]) -> i32 = "sweep_pam_save"
     fn install_completion(home: u64, shell: i32, script: [u8], mut reviewed: [u64]) -> i32 = "sweep_completion_install"
     fn optimize_log(home: u64, items: u64, failed: u64, preview: i32) -> i32 = "sweep_optimize_log"
+    fn purge_alias() -> i32 = "sweep_menu_purge_alias"
     fn mole_alias() -> i32 = "sweep_menu_mole_alias"
     fn clean_preview(home: u64, data: [u8]) -> i32 = "sweep_clean_preview"
     fn clean_summary(home: u64, count: u64) -> i32 = "sweep_clean_summary"

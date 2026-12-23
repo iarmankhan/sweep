@@ -144,7 +144,7 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, Direc
     if opts.apply { return usage_error("--apply requires quarantine, restore or trash") }
     if command == "version" {
         if count > 0 || opts.preview || opts.json { return usage_error("unexpected version argument") }
-        version_info("0.3.0-rc.17")?
+        version_info("0.3.0-rc.18")?
         return 0
     }
     if Directory.cwd_valid() == 0 { return refuse("Cannot access the current directory. Run cd ~ and retry") }
@@ -175,6 +175,11 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, Direc
         return maintenance(command, opts)?
     }
     if opts.yes && (count > 0 || opts.paths || opts.json) { return usage_error("--yes requires purge without a root, --paths or --json") }
+    // Only the two Mole entry points interpret --yes as permission to
+    // delete. All preview and conflicting-option checks take precedence.
+    if command == "purge" && opts.yes && !opts.preview && Directory.purge_alias() == 1 {
+        opts.permanent = true
+    }
     if !opts.external.is_empty() {
         if count > 0 || opts.whitelist { return usage_error("use --external PATH on its own") }
         let .Some(base) = home_path() else { return usage_error("invalid HOME") }

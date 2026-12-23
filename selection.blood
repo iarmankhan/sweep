@@ -19,6 +19,9 @@ priv fn select_cleanup(report: Report, base: str, yes: bool, permanent: bool, pr
         if yes { std.sys.Stdio.write_out("No artifacts found to purge\n")? }
         return 0
     }
+    if yes && permanent {
+        std.sys.Stdio.write_out("Permanent purge. Eligible artifacts will be deleted without a restore copy.\n")?
+    }
     if report.mode == "clean" {
         std.sys.Stdio.write_out("Only verified developer cache directories can be quarantined. Other entries are informational.\n")?
     }

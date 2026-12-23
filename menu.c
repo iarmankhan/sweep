@@ -4,6 +4,13 @@
 #else
 #define _GNU_SOURCE
 #endif
+#ifdef __APPLE__
+#include <crt_externs.h>
+#include <mach-o/dyld.h>
+#include <limits.h>
+#elif defined(__linux__)
+#include <sys/auxv.h>
+#endif
 #include <stdio.h>
 #include <errno.h>
 #include <poll.h>
@@ -22,6 +29,29 @@ int32_t sweep_menu_mole_alias(void) {
     const char *name = program_invocation_short_name;
 #endif
     return name && (!strcmp(name, "mo") || !strcmp(name, "mole"));
+}
+
+// A wrapper may set argv[0] independently of the executable it invokes.
+// For irreversible defaults require both names to identify the same alias.
+int32_t sweep_menu_purge_alias(void) {
+    if (!sweep_menu_mole_alias()) return 0;
+    const char *path = NULL, *arg = NULL;
+#ifdef __APPLE__
+    char executable[PATH_MAX];
+    uint32_t length = sizeof executable;
+    if (_NSGetExecutablePath(executable, &length)) return 0;
+    path = executable;
+    arg = (*_NSGetArgv())[0];
+#elif defined(__linux__)
+    path = (const char *)getauxval(AT_EXECFN);
+    arg = program_invocation_short_name;
+#endif
+    if (!path || !arg) return 0;
+    const char *leaf = strrchr(path, '/');
+    const char *name = strrchr(arg, '/');
+    leaf = leaf ? leaf + 1 : path;
+    name = name ? name + 1 : arg;
+    return !strcmp(leaf, name) && (!strcmp(name, "mo") || !strcmp(name, "mole"));
 }
 
 // OSC 7501 is only for interactive terminals. No user text enters the

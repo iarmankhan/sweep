@@ -505,7 +505,7 @@ def verify(home):
         assert not list(trash.iterdir()) and history() == [entry]
 
 
-def verify_permanent_purge(home):
+def verify_permanent_purge(home, binary, reversible=False):
     env = dict(HOME=str(home), PATH=os.environ["PATH"], GIT_CONFIG_GLOBAL=os.devnull)
     project = home / "dev/client"
     target = project / "target"
@@ -522,15 +522,43 @@ def verify_permanent_purge(home):
         os.utime(entry, (old, old))
 
     def run(*args, expected=0):
-        result = subprocess.run([BINARY, "purge", "--permanent", *args], env=env, cwd=home,
+        flags = ["--permanent"] if binary == BINARY else []
+        result = subprocess.run([binary, "purge", *flags, *args], env=env, cwd=home,
                                 timeout=45, capture_output=True)
         assert result.returncode == expected, result
         return result.stdout
 
-    run(expected=2)
-    run("--yes", expected=1)  # Not ignored by Git.
+    if not reversible and binary == BINARY:
+        run(expected=2)
+    elif not reversible:
+        run("--yes", "--json", expected=2)
+        run("--yes", str(project), expected=2)
+        run("--yes", "--paths", expected=2)
+        assert data.read_bytes() == b"fixture"
+    if not reversible:
+        run("--yes", expected=1)  # Not ignored by Git.
     (project / ".gitignore").write_text("/target/\n")
+    if reversible:
+        # Even a wrapper overriding argv[0] must not turn a direct invocation
+        # of sweep into a permanent purge.
+        result = subprocess.check_output([binary, "purge", "--yes"], executable=BINARY, env=env, cwd=home)
+        assert b"Quarantined: 1" in result and not target.exists(), result
+        receipt, = json.loads(subprocess.check_output([BINARY, "history", "--receipts", "--json"], env=env))
+        subprocess.check_output([BINARY, "restore", receipt["receipt"], "--apply"], env=env, cwd=home)
+        assert data.read_bytes() == b"fixture"
+        return
     run("--yes", "-n")
+    if binary != BINARY:
+        rules = home / ".config/mole/whitelist"
+        rules.parent.mkdir(parents=True, exist_ok=True)
+        rules.write_text("~/dev/client/target/build/artifact\n")
+        assert b"1 protected" in run("--yes")
+        rules.unlink()
+        os.utime(data, None)
+        assert b"1 recent" in run("--yes")
+        os.utime(data, (old, old))
+        run("--yes", "--json", expected=2)
+        assert data.read_bytes() == b"fixture" and not list(trash.iterdir())
     env["MOLE_DRY_RUN"] = "1"
     run("--yes")
     del env["MOLE_DRY_RUN"]
@@ -551,8 +579,12 @@ def verify_permanent_purge(home):
 
 if __name__ == "__main__":
     os.umask(0o077)
-    with tempfile.TemporaryDirectory() as tmp:
-        verify_permanent_purge(Path(tmp).resolve())
+    for name in (BINARY, "mo"):
+        with tempfile.TemporaryDirectory() as tmp:
+            verify_permanent_purge(Path(tmp).resolve(), name, reversible=True)
+    for executable in (BINARY, BINARY.parent / ".blood/compat/mo", BINARY.parent / ".blood/compat/mole"):
+        with tempfile.TemporaryDirectory() as tmp:
+            verify_permanent_purge(Path(tmp).resolve(), executable)
     with tempfile.TemporaryDirectory() as tmp:
         verify_analyzer_trash(Path(tmp).resolve())
     with tempfile.TemporaryDirectory() as tmp:

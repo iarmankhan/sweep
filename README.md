@@ -4,6 +4,9 @@ Find build artifacts, explore large directories, and move individual caches asid
 
 ![Sweep terminal menu](docs/menu.png)
 
+> **Breaking change in RC 18 and later**
+> `mo purge --yes` and `mole purge --yes` permanently delete eligible build artifacts. Preview first with `mo purge -n`. For a recoverable move, use `sweep purge --yes`. [Review the safeguards](docs/compatibility.md#permanent-project-removal) before upgrading scripts.
+
 ## Project discovery and analysis on Apple silicon
 
 Sweep RC 17 analyzed 6,000 generated files in **11.079 ms** on an Apple silicon Mac running macOS 27.2.1. Mole’s native Go analyzer took **35.772 ms** on the same input. These are medians over 11 rounds after warmup. Each fixture has one artifact per project. The benchmark checks paths, counts and sizes before accepting a timing.
@@ -51,9 +54,9 @@ One cleanup starts in `operations.log.old` and ends in `operations.log`. Both co
 
 ## Trying the Mole command interface
 
-[Download the 0.3.0 RC 12 prerelease](https://github.com/iarmankhan/sweep/releases/tag/v0.3.0-rc.12) for Apple silicon or Linux. It includes `mo` and `mole` entry points, a Blood-themed menu, live status, multi-path JSON Lines analysis and reversible project cleanup. It runs without a Mole installation. Homebrew v0.2.0 predates these changes.
+[Download the 0.3.0 RC 17 prerelease](https://github.com/iarmankhan/sweep/releases/tag/v0.3.0-rc.17) for Apple silicon or Linux. It includes `mo` and `mole` entry points, a Blood-themed menu, live status, multi-path JSON Lines analysis and reversible project cleanup. It runs without a Mole installation. Homebrew v0.2.0 predates these changes.
 
-[Check the migration guide](docs/compatibility.md) before using existing scripts. RC 12 passed [113 selected upstream tests on macOS and 114 on each Linux runner](https://github.com/iarmankhan/sweep/actions/runs/51381595339). The macOS job also compared JSON results with Mole’s native analyzer on a shared fixture. Review the [command map](docs/compatibility.md#command-map) before using it. Cleanup behavior and some JSON formats differ.
+[Check the migration guide](docs/compatibility.md) before using existing scripts. RC 17 passed [128 selected upstream tests on hosted macOS and 129 on each Linux runner](https://github.com/iarmankhan/sweep/actions/runs/51388411187). The macOS job also compared JSON results with Mole’s native analyzer on a shared fixture. Review the [command map](docs/compatibility.md#command-map) before using it. Cleanup behavior and some JSON formats differ.
 
 ```sh
 scripts/build-release.sh
@@ -92,13 +95,13 @@ Main adds CPU alerts, a read-only Trash preview, protected paths in optimization
 
 [Changes since RC 7](docs/compatibility.md#changes-after-rc-15) include installer selection, analyzer Trash moves, multi-volume status, additional cleanup and uninstall previews, and dashboard diagnostics. The [Linux development samples](benchmarks/rc11-linux-x86_64.csv) measure project discovery and analysis. The Apple silicon numbers above are from RC 17.
 
-In RC 12 and development builds, `mo clean -n` and `mole clean -n` save an absolute-path preview report under `~/.config/mole` and a summary in Mole’s operations log. Use `sweep clean -n` for terminal output alone or see [how to disable the reports](docs/compatibility.md#changes-after-rc-10).
+Since RC 12, `mo clean -n` and `mole clean -n` save an absolute-path preview report under `~/.config/mole` and a summary in Mole’s operations log. Use `sweep clean -n` for terminal output alone or see [how to disable the reports](docs/compatibility.md#changes-after-rc-10).
 
 ## New in RC 7
 
 RC 7 adds multi-select in the analyzer and uninstaller, process rankings, SMART readings, maintenance diagnostics and additional project cleanup rules. [See the migration guide](docs/compatibility.md#changes-since-rc-6) for the new controls, logging and JSON changes.
 
-**`purge --yes` keeps a recoverable copy. Adding `--permanent` can permanently delete eligible build outputs.** [Read the restrictions](docs/compatibility.md#permanent-project-removal) before running unattended.
+**`sweep purge --yes` keeps a recoverable copy. Adding `--permanent` deletes eligible build outputs. The `mo` and `mole` aliases default to permanent removal with `--yes` starting in RC 18.** [Read the restrictions](docs/compatibility.md#permanent-project-removal) before running unattended.
 
 ## Find the space
 
@@ -124,7 +127,7 @@ RC 7 adds multi-select in the analyzer and uninstaller, process rankings, SMART 
 | installer ROOT | DMG, PKG, MPKG, XIP, DEB, RPM and AppImage packages |
 | apps ROOT | Outermost macOS app bundles by size |
 
-Use `-n` for previews. Interactive clean, purge, installer and uninstall commands can offer a move after confirmation. On macOS, `uninstall --permanent` irreversibly deletes only an eligible bundle directly under `~/Applications` after a second confirmation. It leaves associated data alone and refuses `--with-data`. `purge --yes` requests unattended quarantine. Add `--json` for structured output except in the interactive browser. Use physical paths such as `pwd -P`. Except for macOS system aliases /var, /tmp and /etc, symlinks in the supplied path are refused and symlink entries are skipped. Directory depth is limited to 128 and names must be UTF-8. An incomplete scan exits 1. Invalid arguments exit nonzero. Scans can cross mounts and touch cloud-backed paths, so prefer a specific local project tree. Hard links, sparse files and APFS clones can make logical size very different from recoverable space.
+Use `-n` for previews. Interactive clean, purge, installer and uninstall commands can offer a move after confirmation. On macOS, `uninstall --permanent` irreversibly deletes only an eligible bundle directly under `~/Applications` after a second confirmation. It leaves associated data alone and refuses `--with-data`. `sweep purge --yes` requests unattended quarantine. Add `--json` for structured output except in the interactive browser. Use physical paths such as `pwd -P`. Except for macOS system aliases /var, /tmp and /etc, symlinks in the supplied path are refused and symlink entries are skipped. Directory depth is limited to 128 and names must be UTF-8. An incomplete scan exits 1. Invalid arguments exit nonzero. Scans can cross mounts and touch cloud-backed paths, so prefer a specific local project tree. Hard links, sparse files and APFS clones can make logical size very different from recoverable space.
 
 ## Move one item and restore it
 
