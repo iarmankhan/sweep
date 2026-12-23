@@ -1,0 +1,19 @@
+name: Mole reference
+on:
+  workflow_dispatch:
+  push:
+    paths: [.github/workflows/reference.yml]
+permissions:
+  contents: read
+jobs:
+  upstream:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: tw93/Mole
+          ref: e1180cc9e61de3461f4179e51d8da640848784bc
+          persist-credentials: false
+      - run: brew install bats-core coreutils fd
+      - run: bats --formatter tap tests/purge*.bats
