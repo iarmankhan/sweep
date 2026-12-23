@@ -23,7 +23,8 @@ After building from source, run these commands from the checkout. The parenthese
 | Invocation | What Sweep does | Differences to check |
 | --- | --- | --- |
 | `mo` | Opens a red interactive menu with arrows, Enter, number shortcuts and Vim keys. Prints help on pipes. | Menu actions open previews. The menu exits after the selection. |
-| `mo clean -n` | Lists user caches, browser data caches and developer caches. An interactive run without `-n` can quarantine one eligible directory by number after confirmation. | No full system cleanup, Trash emptying, external drive mode, orphan sweep or automatic deletion. |
+| `mo clean -n` | Lists user caches, browser data caches and developer caches. An interactive run without `-n` can quarantine one eligible directory by number after confirmation. | On main, saved state at least 30 days old with no known owner appears separately under `review_only`. It can contain unsaved work. No full system cleanup, Trash emptying or automatic deletion. |
+| `mo clean --external PATH` | On main, previews temporary files on a mounted local volume directly under /Volumes. Mole format 2 settings control Finder metadata. | Read-only. Cannot distinguish a locally mounted internal disk from an external disk. |
 | `mo purge -n` | Searches standard project and agent worktree locations, or custom paths. Supports `--debug`, `--include-empty` and `--json`. | Project markers are required. Some artifact rules and automatic project discovery differ. An explicit root uses Sweep's original scan behavior including empty candidates. |
 | `mo purge --yes` | Attempts reversible quarantine of supported inactive artifacts. Recent or unverified entries fail closed. | Does not free disk space. Files and folders must be at least seven days old. A LaunchAgents directory blocks unattended runs. Partial success is possible. Check stderr, exit status and receipts. |
 | `mo purge --paths`, `mo clean --whitelist` | Prints configuration. A terminal also offers an editor. | Saves only to ~/.config/sweep. Use -n or --json to avoid the editor. |
@@ -48,7 +49,7 @@ Use `sweep history --receipts` and then `sweep restore RECEIPT --apply` to resto
 
 ## Evidence
 
-[The upstream test runner](../scripts/verify-mole.sh) extracts unchanged CLI tests from the pinned Git commit, replaces the launcher with Sweep and gives its analyzer and status entry points the command names they need. The selected 20 of 80 CLI cases cover dispatch, diagnostics, JSONL analysis and live metrics. Another 28 of 47 history cases check imported logs, rotation, rendering and option handling. This is partial coverage. The separate reference workflow tests Mole itself.
+[The upstream test runner](../scripts/verify-mole.sh) extracts unchanged CLI tests from the pinned Git commit, replaces the launcher with Sweep and gives its analyzer and status entry points the command names they need. The selected 23 of 80 CLI cases cover dispatch, diagnostics, JSONL analysis and live metrics. Another 28 of 47 history cases check imported logs, rotation, rendering and option handling. This is partial coverage. The separate reference workflow tests Mole itself.
 
 [Raw Linux x86-64 measurements](../benchmarks/cli-linux.csv) include CLI startup and output collection. Every sample checks candidate paths on generated fixtures. Medians in milliseconds for 11 measured rounds after warmup are shown below.
 

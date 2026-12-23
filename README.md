@@ -4,11 +4,25 @@ Find build artifacts, explore large directories, and move individual caches asid
 
 ![Sweep terminal menu](docs/menu.png)
 
+## Project discovery on Apple silicon
+
+On a macOS 15 GitHub runner, both commands found the expected paths in every timed sample. The numbers below are median milliseconds over 11 rounds after warmup. Each fixture has one artifact per project.
+
+| Projects | Files per artifact | Sweep `purge -n --json` | Mole Bash scanner with `find` |
+| ---: | ---: | ---: | ---: |
+| 3 | 10 | 3.17 | 452.28 |
+| 60 | 10 | 8.14 | 4,304.28 |
+| 3 | 2,000 | 15.55 | 623.10 |
+
+[Raw RC 1 samples](benchmarks/rc1-macos-arm64.csv) · [Benchmark script](benchmark.py) · [CI run](https://github.com/iarmankhan/sweep/actions/runs/51328323723)
+
+This comparison includes process startup and path discovery on generated projects. It does not measure deleting files, interactive use or a full Mac cleanup. Discovery rules differ outside these fixtures.
+
 ## Trying the Mole command interface
 
-The development build includes `mo` and `mole` entry points, a Blood-themed menu, live status, multi-path JSON Lines analysis and reversible project cleanup. It runs without a Mole installation. Homebrew v0.2.0 predates these changes.
+[Download the 0.3.0 RC 1 prerelease](https://github.com/iarmankhan/sweep/releases/tag/v0.3.0-rc.1) for Apple silicon or Linux. It includes `mo` and `mole` entry points, a Blood-themed menu, live status, multi-path JSON Lines analysis and reversible project cleanup. It runs without a Mole installation. Homebrew v0.2.0 predates these changes.
 
-[Check the migration guide](docs/compatibility.md) before using existing scripts. Sweep passes 48 selected upstream tests on Linux (20 CLI and 28 history). Cleanup behavior and some JSON formats differ, and several system operations are preview-only.
+[Check the migration guide](docs/compatibility.md) before using existing scripts. RC 1 passed [48 selected upstream tests on macOS and Linux](https://github.com/iarmankhan/sweep/actions/runs/51328323723) (20 CLI and 28 history). Cleanup behavior and some JSON formats differ, and several system operations are preview-only.
 
 ```sh
 scripts/build-release.sh
@@ -111,6 +125,9 @@ python3 verify_quarantine.py
 python3 verify_apps.py
 python3 verify_history.py
 python3 verify_clean.py
+python3 verify_external.py
+# The orphan fixture expects no system applications on the test host.
+if [ "$(uname)" = Linux ]; then python3 verify_orphans.py; fi
 git clone https://github.com/tw93/Mole.git reference
 git -C reference checkout --detach e1180cc9e61de3461f4179e51d8da640848784bc
 scripts/verify-mole.sh reference  # requires bats-core
