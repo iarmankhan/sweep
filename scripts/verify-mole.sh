@@ -47,7 +47,7 @@ fi
 
 # Select only history tests that invoke the CLI on isolated fixture logs.
 # Other tests source Mole's Bash internals or invoke its log writers.
-history_filter='^(condensed operation runs|uninstall help and rejected flags|mo history (text|summarizes|--json|preserves|keeps|reads each|retains|attributes|orders|still|closes|adds rows|JSON repairs|--limit|handles empty|tolerates|marks|load time|early dispatch keeps|does not create logs|rejects)|rotated legacy session times)'
+history_filter='^(dry-run sessions are named|operation history keeps overlapping|new child invocations own|condensed operation runs|uninstall help and rejected flags|mo history (text|summarizes|--json|preserves|keeps|reads each|retains|attributes|orders|still|closes|adds rows|JSON repairs|--limit|handles empty|tolerates|marks|load time|early dispatch keeps|does not create logs|rejects)|rotated legacy session times)'
 bats --formatter tap --filter "$history_filter" "$work/tests/history.bats"
 
 bats --formatter tap --filter '^(MOLE_DRY_RUN enables the complete clean preview|mo clean --dry-run (reports stale login item|reports user cache|writes no probe|keeps the terminal|does not export duplicate|keeps container totals|never previews a live)|mo clean protects mediaanalysisd|mo clean rejects removed cleanup selection flags|mo clean honors whitelist entries)' "$work/tests/clean_core.bats"

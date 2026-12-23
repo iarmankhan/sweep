@@ -59,6 +59,21 @@ def check_history(home):
     assert all(row["operation_count"] == 0 for row in report["sessions"])
     assert [entry["path"] for entry in report["deletions"]] == ["/a"]
 
+    ops.unlink()
+    # An oversized rotated operation log can hold the start and most actions
+    # of a run that ends in the current file. Neither file needs a final LF.
+    with ops.with_suffix(".old").open("wb") as stream:
+        stream.write(b"# ========== clean run=long session started at 10:00 ==========\n")
+        action = b"[10:01] [clean run=long] TRASHED /tmp/" + b"p" * 3900 + b"\n"
+        stream.write(action * 4600)
+        stream.write(b"[10:02] [clean run=long] SKIPPED /tmp/last")
+    ops.write_bytes(b"[10:03] [clean run=long] REBUILT products\n"
+                    b"# ========== clean run=long session ended at 10:04, 4600 items, 7KB ==========")
+    row, = json.loads(history("--json", "--limit", "1"))["sessions"]
+    assert row["started_at"] == "10:00" and row["ended_at"] == "10:04", row
+    assert row["operation_count"] == 4602 and row["actions"]["trashed"] == 4600, row
+    assert row["actions"]["skipped"] == row["actions"]["rebuilt"] == 1, row
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:

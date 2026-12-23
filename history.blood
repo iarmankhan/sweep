@@ -39,7 +39,7 @@ priv struct LogPaths { operations: str, deletions: str }
 priv struct Audit { logs: LogPaths, limit: u64, sessions: Vec<Session>, deletions: Vec<Deletion> }
 
 priv struct Run { row: Session, seq: u64, marked: bool, generation: u64 }
-priv struct Runs { rows: Vec<Run> = [], latest: Map<str,u64>, generation: u64 = 0 }
+priv struct Runs { rows: Vec<Run> = [], latest: Map<str,u64>, generation: u64 = 0, retained: u64 = 0 }
 
 priv fn decimal_field(s: str) -> Option<u64> {
     if s.is_empty() { return .None }
@@ -94,6 +94,9 @@ priv fn record(mut runs: Runs, field: str, at: str, kind: LogRecord, tail: str) 
     }
     if kind is .Start | .End { runs.generation += 1 }
     if fresh {
+        // Charge retained strings and session/map overhead separately from
+        // the transient input window. A log may contain only unique IDs.
+        runs.retained += 512 + 2 * field.len() + at.len()
         index = runs.rows.len()
         runs.latest.insert(field.clone(), index)
         let row = Session { command: identity[0].clone(), run_id: move id, attribution: move attribution, started_at: at.clone() }
@@ -105,6 +108,7 @@ priv fn record(mut runs: Runs, field: str, at: str, kind: LogRecord, tail: str) 
         } else { count_operation(mut runs.rows[index].row, tail) }
     }
     if kind is .End {
+        runs.retained += at.len() + tail.len()
         runs.rows[index].row.ended_at = at.clone()
         let summary = tail.split(" items, ")
         if summary.len() == 2 {
@@ -156,6 +160,45 @@ priv fn read_log(path: str) -> Option<str> needs { Directory } {
     let bytes = std.bytes.Bytes.zeroed(size.to_u64())
     if Directory.slim_read(fd, 0, mut bytes.slice_mut(0, size.to_u64())) != size { return .None }
     .Some(std.text.from_utf8_lossy(bytes))
+}
+
+// A session can start in a rotated file and finish in the live log. Stream
+// each pinned file to its initial end. Re-read only an incomplete final row
+// with its next chunk, so UTF-8 and unterminated per-file rows stay intact.
+priv fn read_operations(path: str, mut runs: Runs) -> Option<bool> needs { Directory } {
+    let fd = open_log(path)
+    if fd < 0 { return .Some(false) }
+    defer Directory.slim_close(fd)
+    let size = Directory.slim_size(fd)
+    if size < 0 { return .None }
+    let end = size.to_u64()
+    let offset = 0u64
+    let window = 65536u64
+    while offset < end {
+        let n = if window < end - offset { window } else { end - offset }
+        let bytes = std.bytes.Bytes.zeroed(n)
+        if Directory.slim_read(fd, offset, mut bytes.slice_mut(0, n)) != n.to_i64() { return .None }
+        let raw = bytes.view_of()
+        let start = 0u64
+        while start < n {
+            let stop = std.bytes.find_byte(raw, start, n, 10)
+            if stop == n && offset+n < end { break }
+            if stop > start && (raw[start] == 35 || raw[start] == 91) {
+                log_line(mut runs, std.text.from_utf8_lossy(bytes.view_range(start, stop)))
+                if runs.retained > 67108864 { return .None }
+            }
+            start = if stop < n { stop+1 } else { n }
+        }
+        if start == 0 {
+            // Preserve the former 16 MiB allocation ceiling per record.
+            if window >= 16777216 { return .None }
+            window *= 2
+        } else {
+            offset += start
+            window = 65536
+        }
+    }
+    .Some(true)
 }
 
 // A deletion is self-contained, unlike a session that can span log files.
@@ -225,10 +268,12 @@ priv fn log_history(json: bool, limit: u64) -> u8 needs { std.sys.Env, Directory
         operation_files.push(join(base, "Library/Logs/sweep/operations.log"))
     }
     for path in operation_files {
-        let .Some(contents) = read_log(path) else { continue }
+        let .Some(found) = read_operations(path, mut runs) else {
+            return refuse("cannot read complete operation history. The log changed or exceeded the 16 MiB record or 64 MiB session budget")
+        }
+        if !found { continue }
         if !present && path == join(base, "Library/Logs/sweep/operations.log") { audit.logs.operations = path.clone() }
         present = true
-        for line in contents.split("\n") { log_line(mut runs, line) }
     }
     for path in [logs.deletions.clone(), "${logs.deletions}.old"] {
         if audit.deletions.len() == audit.limit { break }
