@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+priv struct SpotlightPlan { summary: str = "", original: str = "", removed: Vec<str> = [] }
+
+priv fn spotlight_plan(base: str, rules: Vec<str>, protections: Vec<str>) -> SpotlightPlan needs { Directory, std.sys.Env } {
+    if !std.os.macos() || Directory.login_home(base) != 1 || std.sys.Env.var("MOLE_TEST_MODE").is_some() ||
+       std.sys.Env.var("MOLE_TEST_NO_AUTH").is_some() || disabled(rules, "spotlight_orphan_rules_cleanup") ||
+       excluded(join(base, "Library/Preferences/com.apple.Spotlight.plist"), protections) { return SpotlightPlan {} }
+    let unavailable = SpotlightPlan { summary: "incomplete, keeping all rules" }
+    let buf = std.bytes.Bytes.zeroed(65536)
+    let n = Directory.audit_rules(mut buf.slice_mut(0, 65536))
+    if n < 0 { return unavailable }
+    if n == 0 { return SpotlightPlan { summary: "no visible rules" } }
+    let original = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+        std.Malformed { .. } => { return unavailable },
+    }
+    let deadline = Directory.clock_ms() + 3000
+    let missing: Vec<str> = []
+    for id in original.split("\n") {
+        if !spotlight_bundle(id) { continue }
+        if Directory.clock_ms() >= deadline { return unavailable }
+        let absent = Directory.app_absent(id)
+        if absent < 0 { return unavailable }
+        if absent == 1 { missing.push(id.clone()) }
+    }
+    if !missing.is_empty() {
+        let owners = Set.new<str>()
+        let plist = std.bytes.Bytes.zeroed(262144)
+        let budget = ReviewBudget {}
+        for folder in [join(base, "Applications"), "/Applications"] {
+            if !state_owners(folder, 0, false, "/", mut owners, mut plist, mut budget) { return unavailable }
+        }
+        let removed: Vec<str> = []
+        for id in missing {
+            if !owners.contains(folded(id)) { removed.push(id.clone()) }
+        }
+        if !removed.is_empty() {
+            return SpotlightPlan { summary: "${removed.len()} orphan rules", original: move original, removed: move removed }
+        }
+    }
+    SpotlightPlan { summary: "no orphan rules" }
+}
+
+priv fn prune_spotlight(base: str, reviewed: SpotlightPlan) -> bool needs { Directory, std.sys.Env } {
+    let .Some(rules) = optimization_rules(base) else { return false }
+    let .Some(paths) = optimization_paths(base, rules) else { return false }
+    let current = spotlight_plan(base, rules, paths)
+    if current.removed.is_empty() || current.original != reviewed.original || current.removed != reviewed.removed { return false }
+    Directory.prune_rules(current.original, std.text.join(current.removed, "\n")) == 1
+}

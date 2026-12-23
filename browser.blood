@@ -6,7 +6,7 @@ namespace sweep
 priv struct BrowseLevel { path: str, focus: str = "" }
 priv struct BrowseView {
     display_home: str = "",
-    preview: bool = false, downloads: bool = false,
+    preview: bool = false, can_trash: bool = false,
     rows: Vec<u64> = [], cursor: u64 = 0, page: u64 = 1,
     by_name: bool = false, hidden: bool = true, editing: bool = false,
     // Keys index the immutable report, never the sorted/filtered viewport.
@@ -121,7 +121,7 @@ priv fn browse_draw(path: str, report: Report, mut view: BrowseView) needs { Dir
     }
     if view.preview { out.push("Read-only preview  Space mark\n") }
     else if std.os.macos() {
-        let remove = if view.downloads { "  Del Trash" } else { "" }
+        let remove = if view.can_trash { "  Del Trash" } else { "" }
         out.push("Space mark  o open  f reveal  p preview  c copy${remove}\n")
     }
     else { out.push("Space mark  o open  f reveal  p Quick Look  c copy paths\n") }
@@ -164,9 +164,19 @@ priv fn edit_filter(key: i32, report: Report, mut view: BrowseView) {
 priv enum BrowseAction { Quit, Back, Refresh, Top, Enter(str), Trash(Vec<str>) }
 
 priv fn browse_input(path: str, report: Report, mut view: BrowseView) -> BrowseAction needs { Directory, std.sys.Stdio } fails { std.sys.IoError } {
+    let paste = std.bytes.Bytes.zeroed(256)
     loop {
         browse_draw(path, report, mut view)?
-        let key = Directory.browse_key()
+        let key = Directory.browse_input(mut paste.slice_mut(0, 256))
+        if key >= 512 {
+            let count = (key-512).to_u64()
+            if view.editing && count > 0 && view.filter.len()+count <= 256 {
+                for b in paste.view_range(0, count) { view.filter.push(b) }
+                clear_marks(mut view)
+                browse_rows(report, "", mut view)
+            }
+            continue
+        }
         if key < 0 || key == 3 || key == 4 { return .Quit }
         if view.editing { edit_filter(key, report, mut view); continue }
         if key == 'q' || key == 'Q' { return .Quit }
@@ -211,7 +221,7 @@ priv fn browse_input(path: str, report: Report, mut view: BrowseView) -> BrowseA
             if !number.is_empty() { continue }
             if view.preview { view.notice = "Read-only preview"; continue }
             if !std.os.macos() { view.notice = "Finder Trash requires macOS"; continue }
-            if !view.downloads { view.notice = "Open a fully scanned ~/Downloads folder"; continue }
+            if !view.can_trash { view.notice = "Open a fully scanned download or user folder"; continue }
             return .Trash(browse_targets(key, report, view))
         }
         if action == 'o' || action == 'f' || action == 'p' || action == 'c' {
@@ -257,7 +267,7 @@ priv fn browse_directory(path: str, report: Report, large: Vec<FileEntry>, mut v
                 top.items.push(Item { path: file.path.clone(), bytes: file.size })
                 top.bytes += file.size
             }
-            let files = BrowseView { preview: view.preview, display_home: view.display_home.clone() }
+            let files = BrowseView { can_trash: view.can_trash, preview: view.preview, display_home: view.display_home.clone() }
             browse_rows(top, "", mut files)
             let response = browse_input(path, top, mut files)?
             if response is .Back | .Top { continue }
@@ -274,12 +284,13 @@ priv fn browser(root: str, home: str, top: Report, preview: bool) -> u8 needs { 
     let scope = home.clone()
     let first = true
     let exit_code: u8 = 0
-    let downloads = join(home_path() ?? "", "Downloads")
+    let base = home_path() ?? ""
     loop {
         let index = stack.len()-1
         let path = stack[index].path.clone()
         let report = Report { mode: "browse" }
-        let scan = AnalysisScan { home: scope.clone(), deadline: Directory.clock_ms()+15000,
+        let can_trash = !preview && std.os.macos() && file_move_folder(base, path, true)
+        let scan = AnalysisScan { browser_files: can_trash, home: scope.clone(), deadline: Directory.clock_ms()+15000,
             explicit: scope.is_empty(), details: !path.is_empty() }
         if path.is_empty() {
             report = if first { top.clone() } else { overview_scan(scope, false, mut scan) }
@@ -293,7 +304,7 @@ priv fn browser(root: str, home: str, top: Report, preview: bool) -> u8 needs { 
             rank(mut report)
         }
         first = false
-        view.downloads = path == downloads && report.errors == 0
+        view.can_trash = can_trash && report.errors == 0
         clear_marks(mut view)
         browse_rows(report, stack[index].focus, mut view)
         let action = browse_directory(path, report, scan.large, mut view)?

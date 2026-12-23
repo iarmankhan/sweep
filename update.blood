@@ -95,7 +95,7 @@ test "release selection orders RC numbers and restricts stable installs to stabl
 }
 
 priv fn standalone_update(path: str, root: u64, compat: u64, id: Vec<u64>, aliases: Vec<u64>, files: Vec<u64>, preview: bool, force: bool)
-    -> u8 needs { std.sys.Process, Directory, Quarantine, std.sys.Stdio } fails { std.sys.IoError } {
+    -> u8 needs { std.sys.Process, Directory, Quarantine, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     if preview {
         std.sys.Stdio.write_out("Standalone update: check GitHub for a verified release and replace ${terminal_path(join(path, "sweep"))}. No changes made.\n")?
         return 0
@@ -105,6 +105,15 @@ priv fn standalone_update(path: str, root: u64, compat: u64, id: Vec<u64>, alias
     let .Some(release) = available_upgrade() else { return refuse("cannot verify GitHub release information for this platform") }
     let latest = release_rank(release.version)
     let current = release_rank(SWEEP_VERSION)
+    // A check only happens on an explicit update command. Keep the menu
+    // offline even if the user declines installation at the next prompt.
+    if home_path() is .Some(base) {
+        let home = Directory.open(0, base)
+        if home != 0 {
+            defer Directory.close(home)
+            let _ = Quarantine.notice_save(home, "# Sweep update v1\n${SWEEP_VERSION}\n${release.version}\n")
+        }
+    }
     if current == 0 || latest < current { return refuse("no matching release at or above the installed version. Refusing downgrade") }
     if latest == current && !force {
         std.sys.Stdio.write_out("Sweep ${SWEEP_VERSION} is up to date. Use --force to reinstall.\n")?

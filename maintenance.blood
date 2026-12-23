@@ -411,8 +411,12 @@ priv fn maintenance(command: str, opts: Options) -> u8 needs { std.sys.Env, std.
         std.sys.Stdio.write_out("Active Whitelist: ${terminal_path(std.text.join(rules, ", "))}\n")?
     }
     optimize_diagnostics(base)?
-    history_audits(base, rules, protections)?
+    let histories = history_audits(base, rules, protections)?
     maintenance_audits(base, rules, protections)?
+    let spotlight = spotlight_plan(base, rules, protections)
+    let rule_count = if spotlight.removed.is_empty() { 0u64 } else { 1u64 }
+    if !spotlight.summary.is_empty() { std.sys.Stdio.write_out("  Spotlight search rules: ${spotlight.summary}\n")? }
+    for id in spotlight.removed { std.sys.Stdio.write_out("    [review] ${terminal_path(id)}\n")? }
     let databases = database_plan(base, rules, protections)?
     let repairs = inspect_repairs(base, rules, protections)
     for repair in repairs.items {
@@ -438,8 +442,9 @@ priv fn maintenance(command: str, opts: Options) -> u8 needs { std.sys.Env, std.
         if marker == "unchanged" { unchanged += 1 }
         std.sys.Stdio.write_out("  [${marker}] ${action.title}\n")?
     }
+    let additional = repairs.items.len()+databases.len()+histories.len()+rule_count
     if opts.preview {
-        let changes = ready.len()+repairs.items.len()+databases.len()
+        let changes = ready.len()+additional
         let skipped = plan.len()-ready.len()-unchanged
         std.sys.Stdio.write_out("Would apply ${changes} optimizations after review, ${unchanged} unchanged, ${skipped} skipped\n")?
         maintenance_log(base, changes, 0, true)
@@ -449,6 +454,21 @@ priv fn maintenance(command: str, opts: Options) -> u8 needs { std.sys.Env, std.
     if Directory.terminal() == 0 { return refuse("interactive confirmation required. Use --dry-run to preview") }
     let completed = 0u64
     let failed = 0u64
+    if rule_count == 1 && answer("Remove these orphan Spotlight search rules? Type prune rules to confirm > ")? == "prune rules" {
+        if prune_spotlight(base, spotlight) { completed += 1 }
+        else {
+            failed += 1
+            std.sys.Stdio.eprintln("sweep: Spotlight rules changed or could not be verified. Check System Settings.")
+        }
+    }
+    for item in histories {
+        let result = prune_history_rows(base, item)?
+        if result == 1 { completed += 1 }
+        else if result != 0 {
+            failed += 1
+            if result < 0 { std.sys.Stdio.eprintln("sweep: unable to verify or safely prune ${item.title}") }
+        }
+    }
     for db in databases {
         let result = compact_database(base, db)?
         if result == 1 { completed += 1 }
@@ -521,7 +541,7 @@ priv fn maintenance(command: str, opts: Options) -> u8 needs { std.sys.Env, std.
         } else { completed += 1 }
     }
     maintenance_log(base, completed, failed, false)
-    std.sys.Stdio.write_out("Completed ${completed}, skipped or unchanged ${plan.len()+repairs.items.len()+databases.len()-completed-failed}, failed ${failed}\n")?
+    std.sys.Stdio.write_out("Completed ${completed}, skipped or unchanged ${plan.len()+additional-completed-failed}, failed ${failed}\n")?
     if failed == 0 { 0 } else { 1 }
 }
 

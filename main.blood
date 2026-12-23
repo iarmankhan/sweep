@@ -3,10 +3,12 @@ namespace sweep
 
 pub extern service Directory {
     fn same_log(a: i32, b: i32) -> i32 = "sweep_audit_same_log"
+    fn history_prune(dir: u64, home: u64, path: [u8], info: [u64]) -> i32 = "sweep_audit_prune"
     fn history_stats(dir: u64, mode: i32, mut info: [u64]) -> i32 = "sweep_audit_history"
     fn darwin_user_dir(mut path: [u8]) -> i64 = "sweep_audit_user_dir"
     fn log_age(dir: u64, name: [u8]) -> i64 = "sweep_audit_log_age"
     fn audit_login(mut counts: [u64]) -> i32 = "sweep_audit_login"
+    fn prune_rules(expected: [u8], remove: [u8]) -> i32 = "sweep_audit_prune_rules"
     fn audit_rules(mut text: [u8]) -> i64 = "sweep_audit_rules"
     fn snapshot_probe(mode: i32, mut output: [u8]) -> i64 = "sweep_audit_snapshot_probe"
     fn dns_probe(mode: i32, mut output: [u8]) -> i64 = "sweep_audit_dns_probe"
@@ -53,6 +55,7 @@ pub extern service Directory {
     fn menu_state(state: i32) = "sweep_menu_state"
     fn status_key() -> i32 = "sweep_menu_status_key"
     fn menu_key() -> i32 = "sweep_menu_key"
+    fn browse_input(mut text: [u8]) -> i32 = "sweep_menu_browse_input"
     fn browse_key() -> i32 = "sweep_menu_browse_key"
     fn browse_prepare() -> i32 = "sweep_menu_prepare"
     fn browse_action(key: i32, paths: [u8]) -> i32 = "sweep_menu_action"
@@ -353,6 +356,12 @@ priv fn walk(dir: u64, path: str, task: Task, depth: u64, mut report: Report) ->
             }
             let review = false
             if report.mode == "purge" && task is .Discover {
+                // The ordinary walk finds shallow .lake/build roots. From
+                // levels 2–4 only the workspace build fits the six-level cap.
+                if name == ".lake" && depth >= 2 && depth <= 4 {
+                    lake_outputs(dir, child, child_path, depth + 1, mut report)
+                }
+                if name == "build" && (path == ".lake" || path.ends_with("/.lake")) { review = true }
                 let tag = build_tag(child)
                 let swift = name == ".build" && (Directory.file(dir, "Package.swift") == 1 ||
                     (project_scope && (Directory.file(child, "workspace-state.json") == 1 || Directory.file(child, "build.db") == 1)))

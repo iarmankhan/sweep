@@ -27,16 +27,29 @@ priv fn history_summary(mode: i32, status: i32, size: u64, count: u64) -> str {
     "${amount}${scope}, count of entries ${age} unavailable"
 }
 
-priv fn history_audits(base: str, rules: Vec<str>, protections: Vec<str>) needs { Directory, Quarantine, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
-    if !std.os.macos() || Directory.login_home(base) != 1 { return }
-    if (std.sys.Env.var("MOLE_TEST_NO_AUTH") ?? "") == "1" || (std.sys.Env.var("MOLE_TEST_MODE") ?? "") == "1" { return }
+priv struct HistoryPrune { key: str, title: str, folder: str, name: str, info: Vec<u64> }
+
+priv fn history_protected(path: str, protections: Vec<str>) -> bool {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let file = "${path}${suffix}"
+        if excluded(file, protections) ||
+           (file.starts_with("/var/") && excluded("/private${file}", protections)) ||
+           (file.starts_with("/private/var/") && excluded(file[8..].clone(), protections)) { return true }
+    }
+    false
+}
+
+priv fn history_audits(base: str, rules: Vec<str>, protections: Vec<str>) -> Vec<HistoryPrune> needs { Directory, Quarantine, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let plans: Vec<HistoryPrune> = []
+    if !std.os.macos() || Directory.login_home(base) != 1 { return plans }
+    if std.sys.Env.var("MOLE_TEST_NO_AUTH").is_some() || std.sys.Env.var("MOLE_TEST_MODE").is_some() { return plans }
     let keys = ["notification_cleanup", "coreduet_cleanup", "quarantine_cleanup"]
     let titles = ["Notification Center", "CoreDuet Knowledge", "Gatekeeper download history"]
     let folders = ["Group Containers/group.com.apple.usernoted/db2", "Application Support/Knowledge", "Preferences"]
     let files = ["db", "knowledgeC.db", "com.apple.LaunchServices.QuarantineEventsV2"]
     for i in 0..3 {
         if disabled(rules, keys[i]) { continue }
-        let info: Vec<u64> = [0,0]
+        let info: Vec<u64> = [0,0,0,0,0,0,0,0,0,0]
         let folder = join(base, "Library/${folders[i]}")
         let result: i32 = 0
         let protected_path = false
@@ -47,24 +60,54 @@ priv fn history_audits(base: str, rules: Vec<str>, protections: Vec<str>) needs 
                 if folder.is_empty() { break }
             }
             let path = join(folder, files[i])
-            for suffix in ["", "-wal", "-shm", "-journal"] {
-                let file = "${path}${suffix}"
-                if excluded(file, protections) ||
-                   (file.starts_with("/var/") && excluded("/private${file}", protections)) ||
-                   (file.starts_with("/private/var/") && excluded(file[8..].clone(), protections)) {
-                    protected_path = true
-                    break
-                }
-            }
+            protected_path = history_protected(path, protections)
             if protected_path { break }
             let dir = Directory.open(0, folder)
             if dir == 0 { continue }
             defer Directory.close(dir)
             if Directory.local(dir) != 1 || snapshot(dir, 0).is_none() { result = -1; break }
-            result = Directory.history_stats(dir, i.to_i32(), mut info.items.slice_mut(0, 2))
+            result = Directory.history_stats(dir, i.to_i32(), mut info.items.slice_mut(0, 10))
         }
         if protected_path { continue }
         let status = history_summary(i.to_i32(), result, info[0], info[1])
-        std.sys.Stdio.write_out("  [read-only] ${titles[i]}: ${status}. History retained.\n")?
+        if i < 2 && result == 3 && info[1] > 0 && !excluded(join(base, ".sweep-history-backups"), protections) {
+            plans.push(HistoryPrune { key: keys[i].clone(), title: titles[i].clone(), folder: folder.clone(),
+                                      name: files[i].clone(), info: move info })
+            std.sys.Stdio.write_out("  [review] ${titles[i]}: ${status}. Requires a private full backup and explicit confirmation.\n")?
+        } else {
+            std.sys.Stdio.write_out("  [read-only] ${titles[i]}: ${status}. History retained.\n")?
+        }
     }
+    plans
+}
+
+priv fn prune_history_rows(base: str, item: HistoryPrune) -> i32 needs { Directory, Quarantine, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    if !std.os.macos() || Directory.terminal() == 0 { return -1 }
+    let path = join(item.folder, item.name)
+    let backup = join(base, ".sweep-history-backups")
+    let info = item.info
+    let dest = join(backup, "${item.name}.${info[3]}.${info[6]}.${info[7]}")
+    let days: u64 = if item.key == "notification_cleanup" { 30 } else { 90 }
+    let confirm = "prune ${info[1]}"
+    std.sys.Stdio.write_out("Back up ${terminal_path(path)} to ${terminal_path(dest)}. Keeping this copy can increase disk usage.\n")?
+    if answer("Remove ${info[1]} ${item.title} records older than ${days} days? Type ${confirm} to continue > ")? != confirm { return 0 }
+    let home = Directory.open(0, base)
+    if home == 0 { return -1 }
+    defer Directory.close(home)
+    let dir = Directory.open(0, item.folder)
+    if dir == 0 { return -1 }
+    defer Directory.close(dir)
+    let stamp: Vec<u64> = [0,0,0,0,0,0]
+    if Directory.local(home) != 1 || Directory.local(dir) != 1 ||
+       Quarantine.candidate(dir, item.name, path, 0, mut stamp.items.slice_mut(0, 6)) != 1 { return -1 }
+    for k in 0..6 { if stamp[k] != info[k+2] { return -1 } }
+    let .Some(rules) = optimization_rules(base) else { return -1 }
+    let .Some(paths) = optimization_paths(base, rules) else { return -1 }
+    if disabled(rules, item.key) || history_protected(path, paths) || excluded(backup, paths) { return -1 }
+    let result = Directory.history_prune(dir, home, path, info)
+    if result == -2 { std.sys.Stdio.eprintln("sweep: pruning failed after creating a private copy at ${terminal_path(dest)}. Review this backup.") }
+    if result == 2 { std.sys.Stdio.eprintln("sweep: history pruned but compaction incomplete. Kept the original database at ${terminal_path(dest)}.") }
+    if result == 1 { std.sys.Stdio.write_out("Pruned ${item.title}. Kept the original database at ${terminal_path(dest)}.\n")? }
+    result
 }

@@ -1,4 +1,5 @@
 """Verify maintenance under a disposable HOME and an isolated Homebrew prefix."""
+from contextlib import closing
 import json
 import os
 import plistlib
@@ -12,6 +13,52 @@ import time
 
 from verify import BIN, put
 import verify_quarantine
+
+
+def verify_retention(home):
+    # Exercise the native transaction directly. The CLI intentionally refuses
+    # access to history when HOME is different from the login directory.
+    if sys.platform != "darwin":
+        return
+    home.mkdir(mode=0o700)
+    driver = home / "retention"
+    source = Path(__file__).resolve().parent
+    subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", str(source / "scripts/verify-retention.c"),
+                    "-lsqlite3", "-o", driver], check=True)
+
+    for name, table, column, days, mib in (("db", "record", "delivered_date", 30, 51),
+                                          ("knowledgeC.db", "ZOBJECT", "ZCREATIONDATE", 90, 101)):
+        path = home / name
+        with closing(sqlite3.connect(path)) as conn:
+            conn.execute(f"CREATE TABLE {table}(id INTEGER PRIMARY KEY, {column} REAL, data BLOB)")
+            cutoff = int(time.time()) - 978307200 - days * 86400
+            conn.execute(f"INSERT INTO {table} VALUES (1, ?, zeroblob(?)), (2, ?, NULL), "
+                         "(3, NULL, NULL), (4, '000-invalid', NULL), (5, x'00', NULL)",
+                         (cutoff - 86400, mib * 1024**2, cutoff + 86400))
+            conn.commit()
+        original = path.read_bytes()
+        backup = home / ".sweep-history-backups"
+        if name == "db":
+            backup.symlink_to(home)
+            subprocess.run([driver, path, "refuse"], check=True, cwd=home)
+            assert path.read_bytes() == original
+            backup.unlink()
+            backup.mkdir(mode=0o700)
+            stat = path.stat()
+            sec, ns = divmod(stat.st_ctime_ns, 10**9)
+            prior = backup / f"{name}.{stat.st_ino}.{sec}.{ns}"
+            prior.write_bytes(b"existing")
+            subprocess.run([driver, path, "refuse"], check=True, cwd=home)
+            assert path.read_bytes() == original and prior.read_bytes() == b"existing"
+            prior.unlink()
+            subprocess.run([driver, path, "short-copy"], check=True, cwd=home)
+            assert path.read_bytes() == original and not list(backup.iterdir())
+        subprocess.run([driver, path, "prune"], check=True, cwd=home)
+        copy, = backup.glob(name + ".*")
+        assert copy.stat().st_mode & 0o777 == 0o600 and copy.read_bytes() == original
+        with closing(sqlite3.connect(path)) as conn:
+            assert list(conn.execute(f"SELECT id FROM {table} ORDER BY id")) == [(2,), (3,), (4,), (5,)]
+            assert conn.execute("PRAGMA integrity_check").fetchone() == ("ok",)
 
 
 def verify_databases(home):
@@ -213,6 +260,42 @@ def verify_standalone(home):
     assert subprocess.run([mo, "update"], env=env, input=b"yes\n", capture_output=True).returncode
     if os.geteuid() == 0:
         return
+
+    # Only a recent private Sweep notice can enable U. Dry-run proves
+    # dispatch through the normal update command without using the network.
+    def hidden():
+        verify_quarantine.interact(home, dict(env, MOLE_DRY_RUN="1"), [],
+                                   [(b"Q Quit", b"U"), (b"Q Quit", b"q")], binary=mo)
+
+    notice = home / ".cache/sweep/update"
+    put(home / ".cache/mole/update_message", b"Update 99.0.0 available, run mo update")
+    hidden()
+    assert not notice.exists()
+    put(notice, f"# Sweep update v1\n{version}\n{version}\n".encode())
+    hidden()
+    notice.write_text(f"# Sweep update v1\n{version}\n99.0.0\n")
+    notice.chmod(0o644)
+    hidden()
+    notice.chmod(0o600)
+    os.utime(notice, (1, 1))
+    hidden()
+    notice.touch()
+    target = home / "redirect"
+    notice.rename(target)
+    notice.symlink_to(target)
+    hidden()
+    notice.unlink()
+    target.rename(notice)
+    verify_quarantine.interact(home, dict(env, MOLE_DRY_RUN="1"), [],
+                               [(b"U Update", b"u"), (b"Standalone update:", b"")], binary=mo)
+
+    def expire_notice():
+        notice.unlink()
+        return b"U"
+
+    verify_quarantine.interact(home, dict(env, MOLE_DRY_RUN="1"), [],
+                               [(b"Q Quit", expire_notice), (b"Q Quit", b"q")], binary=mo)
+
     def confirm(reply, expected=0):
         verify_quarantine.interact(home, env, ["remove"], [(b"Type yes", reply)], expected, mo)
 
@@ -457,5 +540,6 @@ if __name__ == "__main__":
         if os.environ.get("SWEEP_VERIFY_STANDALONE_DOWNLOAD") == "1":
             verify_standalone_download(Path(tmp).resolve())
         verify_repairs(Path(tmp).resolve() / "repairs")
+        verify_retention(Path(tmp).resolve() / "retention")
         verify_databases(Path(tmp).resolve() / "databases")
     print("Maintenance protections, dry runs and confirmed Homebrew commands passed")

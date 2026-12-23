@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+@derive(std.Json)
+priv struct LakePackage { name: Option<str> }
+@derive(std.Json)
+priv struct LakeManifest { packagesDir: str, packages: Vec<LakePackage> }
+
+priv fn lake_manifest(project: u64) -> Option<LakeManifest> needs { Directory } {
+    if Directory.file(project, "lakefile.lean") != 1 && Directory.file(project, "lakefile.toml") != 1 { return .None }
+    let fd = Directory.slim_open(project, "lake-manifest.json")
+    if fd < 0 { return .None }
+    defer Directory.slim_close(fd)
+    let size = Directory.slim_size(fd)
+    if size <= 0 || size > 1048576 { return .None }
+    let bytes = std.bytes.Bytes.zeroed(size.to_u64())
+    if Directory.slim_read(fd, 0, mut bytes.slice_mut(0, size.to_u64())) != size ||
+       Directory.slim_size(fd) != size { return .None }
+    let text = try { bytes.to_str()? } catch { std.Malformed { .. } => { return .None }, }
+    try { .Some(std.json.decode<LakeManifest>(text)?) } catch { std.json.Bad { .. } => .None, }
+}
+
+// As in Mole's lake_package_build_dirs, only expand packages which lie
+// beyond ordinary discovery. Never inspect checkouts as removal candidates.
+priv fn lake_outputs(project: u64, lake: u64, path: str, depth: u64, mut report: Report) needs { Directory, std.sys.Stdio } {
+    if path.contains("/Library/CloudStorage/") || path.contains("/Library/Mobile Documents/") { return }
+    let device = Directory.device(lake)
+    let build = Directory.open(lake, "build")
+    if build == 0 { return }
+    defer Directory.close(build)
+    if device == 0 || Directory.device(build) != device { return }
+    let packages = Directory.open(lake, "packages")
+    if packages == 0 { return }
+    defer Directory.close(packages)
+    if Directory.device(packages) != device { return }
+    let .Some(manifest) = lake_manifest(project) else { return }
+    if manifest.packagesDir != ".lake/packages" { return }
+    let seen = Set.new<u64>()
+    let id: Vec<u64> = [0,0]
+    for i in 0..manifest.packages.len() {
+        if i >= 256 { break }
+        let .Some(name) = manifest.packages[i].name else { continue }
+        if name.is_empty() || name == "." || name == ".." || name.contains("/") || git_entry(name) ||
+           name == ".sweep-quarantine" || name == ".Trash" || name == "Library" || name == "Applications" { continue }
+        let safe = for c in name.chars() { if c < 32 || c == 127 { break false } } else { true }
+        if !safe { continue }
+        let package = Directory.open(packages, name)
+        if package == 0 { continue }
+        defer Directory.close(package)
+        if Directory.device(package) != device { continue }
+        let scratch = Directory.open(package, ".lake")
+        if scratch == 0 { continue }
+        defer Directory.close(scratch)
+        if Directory.device(scratch) != device { continue }
+        let child = Directory.open(scratch, "build")
+        if child == 0 { continue }
+        defer Directory.close(child)
+        if Directory.identity(child, mut id.items.slice_mut(0, 2)) != 1 || id[0] != device || !seen.insert(id[1]) { continue }
+        let target = join(path, "packages/${name}/.lake/build")
+        let errors = report.errors
+        let .Some(size) = walk(child, target, Task.Candidate, depth + 4, mut report) else { continue }
+        if report.errors == errors {
+            report.items.push(Item { path: target, bytes: size, is_dir: true, review_only: true })
+        }
+    }
+}

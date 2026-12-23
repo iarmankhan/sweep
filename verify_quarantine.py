@@ -112,6 +112,23 @@ def verify_analyzer_trash(home):
     moves = json.loads(subprocess.check_output([BINARY, "history", "--json"], env=env))["sessions"]
     assert len(moves) == 1 and moves[0]["command"] == "analyze" and moves[0]["actions"]["trashed"] == 1
 
+    desktop = home / "Desktop"
+    desktop.mkdir(mode=0o700)
+    audio = desktop / "mix.flac"
+    audio.write_bytes(os.urandom(1048576))
+    audio.chmod(0o600)
+    view = ("analyze", str(desktop))
+    top = [(b"q quit", b"t"), (b"Top files", delete[1])]
+    interact(home, env, view, [*top, (b"Type yes", b"yes\n"), (b"Press Enter to rescan", b"\n"), (b"q quit", b"q")])
+    assert not audio.exists() and (trash / audio.name).stat().st_size == 1048576
+
+    nested = desktop / "project"
+    nested.mkdir(mode=0o700)
+    source = nested / audio.name
+    (trash / audio.name).rename(source)
+    interact(home, env, view, [*top, (b"Press Enter to rescan", b"\n"), (b"q quit", b"q")], expected=1)
+    assert source.exists() and not (trash / audio.name).exists()
+
 
 def verify_installer_index(home):
     downloads = home / "Downloads"

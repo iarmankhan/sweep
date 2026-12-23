@@ -735,22 +735,28 @@ priv fn uninstall_selection(report: Report, apps: Vec<AppListing>, chosen: Vec<u
     if report.errors > 0 { return refuse("incomplete application inventory") }
     if chosen.is_empty() { return 0 }
     let .Some(base) = home_path() else { return refuse("invalid HOME") }
-    for i in 0..chosen.len() {
-        let app = apps[chosen[i]]
-        std.sys.Stdio.write_out("${i+1}. ${terminal_path(app.name)}  ${terminal_path(app.path)}\n")?
-        let reason = uninstall_block(app)
-        if !reason.is_empty() { std.sys.Stdio.write_out("   ${reason}\n")? }
-    }
-    let operation = if permanent { "Permanently remove" } else { "Move to Trash" }
-    let hint = if permanent { "one app" } else { "comma-separated" }
-    let raw = answer("${operation} by number (${hint}), or Enter to cancel > ")?
-    if raw.is_empty() || raw == "q" { return 0 }
     let indices: Vec<u64> = []
-    for value in raw.split(",") {
-        let n = positive(value.trim())
-        if n == 0 || n > chosen.len() { return usage_error("invalid selection") }
-        let index = chosen[n-1]
-        if !indices.contains(index) { indices.push(index) }
+    if !permanent && Directory.menu_screen() != 0 {
+        let .Some(picked) = pick_apps(report, apps, chosen, base)? else { return refuse("invalid or protected app selection") }
+        indices = move picked
+        if indices.is_empty() { return 0 }
+    } else {
+        for i in 0..chosen.len() {
+            let app = apps[chosen[i]]
+            std.sys.Stdio.write_out("${i+1}. ${terminal_path(app.name)}  ${terminal_path(app.path)}\n")?
+            let reason = uninstall_block(app)
+            if !reason.is_empty() { std.sys.Stdio.write_out("   ${reason}\n")? }
+        }
+        let operation = if permanent { "Permanently remove" } else { "Move to Trash" }
+        let hint = if permanent { "one app" } else { "comma-separated" }
+        let raw = answer("${operation} by number (${hint}), or Enter to cancel > ")?
+        if raw.is_empty() || raw == "q" { return 0 }
+        for value in raw.split(",") {
+            let n = positive(value.trim())
+            if n == 0 || n > chosen.len() { return usage_error("invalid selection") }
+            let index = chosen[n-1]
+            if !indices.contains(index) { indices.push(index) }
+        }
     }
     if permanent && indices.len() != 1 { return usage_error("permanent removal requires exactly one app") }
     for index in indices {
@@ -843,6 +849,7 @@ priv fn review_removal(base: str, app: AppListing, move bundle: TrashEntry, owne
         }
     }
     loop {
+        if Directory.browse_prepare() != 1 { return .None }
         std.sys.Stdio.write_out("App  ${terminal_path(app.path)}\n")?
         for i in 1..plan.len() {
             let state = if !selected[i] { "Keep" } else { "Trash" }

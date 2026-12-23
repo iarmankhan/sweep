@@ -84,9 +84,33 @@ static int read_byte(int timeout) {
     return key;
 }
 
+extern uint64_t sweep_clock_ms(void);
+
+// A bracketed paste is one filter edit. Never return individual bytes to
+// the shortcut handler. Ignore multiline, overlong and control-only input.
+static int read_paste(uint8_t *text, size_t cap) {
+    size_t n = 0;
+    int valid = 1;
+    uint64_t start = sweep_clock_ms();
+    for (; start && n < 65536 && sweep_clock_ms() - start < 1000; n++) {
+        int c = read_byte(200);
+        if (c <= 0) break;
+        if (c == 27) {
+            const char *end = "[201~";
+            while (*end && read_byte(70) == *end) end++;
+            if (!*end) return valid ? 512 + (int)n : 0;
+            break;
+        }
+        if (c < 32 || c == 127 || n >= cap) valid = 0;
+        if (valid) text[n] = (uint8_t)c;
+    }
+    tcflush(STDIN_FILENO, TCIFLUSH);
+    return -1;
+}
+
 // Only the blocking key read uses noncanonical input. Defer termination and
 // suspension until the original settings are back, even on a partial escape.
-static int32_t read_key(int browser, int ticks) {
+static int32_t read_key(int browser, int ticks, uint8_t *paste, size_t cap) {
     struct termios saved;
     if (tcgetattr(STDIN_FILENO, &saved)) return -1;
     struct termios input = saved;
@@ -100,6 +124,7 @@ static int32_t read_key(int browser, int ticks) {
     if (sigprocmask(SIG_BLOCK, &signals, &previous)) return -1;
     int key = -1;
     if (!tcsetattr(STDIN_FILENO, TCSANOW, &input)) {
+        if (paste) (void)write(STDOUT_FILENO, "\033[?2004h", 8);
         while (!(key = read_byte(100))) {
             if (sigpending(&pending)) { key = -1; break; }
             for (size_t i = 0; i < sizeof stop / sizeof *stop; i++)
@@ -112,12 +137,15 @@ static int32_t read_key(int browser, int ticks) {
                 int arrow = read_byte(70);
                 if (!browser) key = arrow == 'A' ? 'k' : arrow == 'B' ? 'j' : 0;
                 else if (arrow >= 'A' && arrow <= 'D') key = 256 + arrow - 'A';
+                else if (paste && arrow == '2' && read_byte(70) == '0' &&
+                         read_byte(70) == '0' && read_byte(70) == '~') key = read_paste(paste, cap);
                 else if (arrow == '3' && read_byte(70) == '~') key = 262;
                 else if ((arrow == '5' || arrow == '6') && read_byte(70) == '~')
                     key = arrow == '5' ? 260 : 261;
                 else key = 0;
             }
         }
+        if (paste) (void)write(STDOUT_FILENO, "\033[?2004l", 8);
         // A numeric shortcut launches immediately. Do not pass its queued
         // Enter or type-ahead to the action's first confirmation prompt.
         if (!browser && key >= '1' && key <= '5') tcflush(STDIN_FILENO, TCIFLUSH);
@@ -129,11 +157,13 @@ static int32_t read_key(int browser, int ticks) {
     return key;
 }
 
-int32_t sweep_menu_key(void) { return read_key(0, 0); }
-int32_t sweep_menu_browse_key(void) { return read_key(1, 0); }
+int32_t sweep_menu_key(void) { return read_key(0, 0, NULL, 0); }
+int32_t sweep_menu_browse_key(void) { return read_key(1, 0, NULL, 0); }
+
+int32_t sweep_menu_browse_input(uint8_t *text, size_t cap) { return read_key(1, 0, text, cap); }
 
 // Read for up to one status frame. Restore the terminal even on signals.
-int32_t sweep_menu_status_key(void) { return read_key(1, 10); }
+int32_t sweep_menu_status_key(void) { return read_key(1, 10, NULL, 0); }
 
 // Pack rows and columns in a positive signed result.
 int32_t sweep_menu_browse_size(void) {

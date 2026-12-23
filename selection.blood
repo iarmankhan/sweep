@@ -115,14 +115,20 @@ priv fn file_move_rules(base: str, analyzer: bool) -> Option<Vec<str>> needs { D
 
 priv struct FileMove { parent: str, name: str, stamp: Vec<u64>, folder: Vec<u64> }
 
-// Analyzer moves are limited to Downloads. Installer moves also allow other approved folders.
-// A recursive inventory can also include project files and package directories.
+// Analyzer also accepts ordinary archives and media, so exclude app-managed
+// caches and download stores even where installer packages may be reviewed.
+priv fn file_move_folder(base: str, parent: str, analyzer: bool) -> bool needs { Directory } {
+    if analyzer && (base.is_empty() || (parent.starts_with(join(base, "Library/")) &&
+       parent != join(base, "Library/Downloads"))) { return false }
+    return installer_folder(base, parent)
+}
+
 priv fn file_move(item: Item, base: str, rules: Vec<str>, trash: u64, device: u64, expected: Vec<u64>, analyzer: bool) -> Option<FileMove> needs { Directory, Quarantine } {
     if item.review_only || !physical(item.path) || item.is_dir || item.partial || excluded(item.path, rules) { return .None }
     let name = basename(item.path)
     let parent = item.path[..item.path.len()-name.len()-1].clone()
-    if analyzer && (parent != join(base, "Downloads") || !download_candidate(name)) { return .None }
-    if !installer_folder(base, parent) || Directory.installer_local(item.path) != 1 || Quarantine.present(trash, name) != 0 { return .None }
+    if analyzer && !download_candidate(name) { return .None }
+    if !file_move_folder(base, parent, analyzer) || Directory.installer_local(item.path) != 1 || Quarantine.present(trash, name) != 0 { return .None }
     let source = Directory.open(0, parent)
     if source == 0 { return .None }
     defer Directory.close(source)
@@ -149,7 +155,7 @@ priv fn trash_selection(report: Report, base: str, choices: Set<u64>) -> u8 need
     if trash == 0 { return refuse("private Trash unavailable") }
     defer Directory.close(trash)
     let .Some(target) = snapshot(trash, 1) else { return refuse("unsafe Trash") }
-    if analyzer && !agents_clear(base, join(base, "Downloads")) { return refuse("cannot exclude LaunchAgent references to Downloads") }
+    if analyzer && !agents_clear(base, picker_parent(report.items[0].path)) { return refuse("cannot exclude LaunchAgent references to this folder") }
     let .Some(rules) = file_move_rules(base, analyzer) else { return refuse("cannot verify protection rules") }
     let plans: Vec<FileMove> = []
     let indices: Vec<u64> = []
@@ -195,7 +201,7 @@ priv fn trash_selection(report: Report, base: str, choices: Set<u64>) -> u8 need
         defer Directory.close(source)
         if analyzer && !agents_clear(base, plan.parent) { return refuse("cannot exclude LaunchAgent references. ${moved} already moved to Trash") }
         let .Some(latest) = file_move_rules(base, analyzer) else { return refuse("cannot verify protection rules. ${moved} already moved to Trash") }
-        if !installer_folder(base, plan.parent) || Directory.installer_local(item.path) != 1 ||
+        if !file_move_folder(base, plan.parent, analyzer) || Directory.installer_local(item.path) != 1 ||
             excluded(item.path, latest) || check.stamp != plan.stamp || !same(source, plan.folder, 0) ||
             !pinned(plan.parent, plan.folder, 0) || !pinned(trash_path, target, 1) ||
             Quarantine.relocate(source, plan.name, trash, plan.name, plan.stamp) != 1 {

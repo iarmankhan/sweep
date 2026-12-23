@@ -55,11 +55,12 @@ static int history_authorize(void *ctx, int action, const char *table, const cha
     if (source) return SQLITE_DENY;
     if (action == SQLITE_SELECT) return SQLITE_OK;
     if (action == SQLITE_READ && table && !sqlite3_stricmp(ctx, table)) return SQLITE_OK;
-    if (action == SQLITE_FUNCTION && arg && (!strcmp(arg, "count") || !strcmp(arg, "strftime"))) return SQLITE_OK;
+    if (action == SQLITE_FUNCTION && arg &&
+        (!strcmp(arg, "count") || !strcmp(arg, "typeof") || !strcmp(arg, "strftime"))) return SQLITE_OK;
     return SQLITE_DENY;
 }
 
-// Query only a bounded memory snapshot. SQLite must never get the path of a
+// Query only a bounded memory snapshot. The audit never passes the path of a
 // live history database, even a read-only open can create journal sidecars.
 static int history_count(unsigned char *bytes, size_t size, int mode, uint64_t *count) {
     typedef int (*deserialize_fn)(sqlite3 *, const char *, unsigned char *, sqlite3_int64, sqlite3_int64, unsigned);
@@ -79,8 +80,10 @@ static int history_count(unsigned char *bytes, size_t size, int mode, uint64_t *
     const char *tables[] = {"record", "ZOBJECT", "LSQuarantineEvent"};
     if (sqlite3_set_authorizer(db, history_authorize, (void *)tables[mode]) != SQLITE_OK) goto done;
     const char *queries[] = {
-        "SELECT count(*) FROM main.record WHERE delivered_date < strftime('%s','now','-30 days') - 978307200",
-        "SELECT count(*) FROM main.ZOBJECT WHERE ZCREATIONDATE < strftime('%s','now','-90 days') - 978307200",
+        "SELECT count(*) FROM main.record WHERE typeof(delivered_date) IN ('integer','real') "
+        "AND delivered_date < strftime('%s','now','-30 days') - 978307200",
+        "SELECT count(*) FROM main.ZOBJECT WHERE typeof(ZCREATIONDATE) IN ('integer','real') "
+        "AND ZCREATIONDATE < strftime('%s','now','-90 days') - 978307200",
         "SELECT count(*) FROM main.LSQuarantineEvent"
     };
     if (sqlite3_prepare_v3(db, queries[mode], -1, SQLITE_PREPARE_NO_VTAB, &stmt, NULL) != SQLITE_OK ||
@@ -140,6 +143,12 @@ int32_t sweep_audit_history(uint64_t dir, int32_t mode, uint64_t *out, size_t ca
     close(fd);
     if (ok) ok = history_count(data, size, mode, &out[1]);
     free(data);
+    if (ok && cap == 10) {
+        out[2] = st.st_dev; out[3] = st.st_ino;
+        out[4] = st.st_mtimespec.tv_sec; out[5] = st.st_mtimespec.tv_nsec;
+        out[6] = st.st_ctimespec.tv_sec; out[7] = st.st_ctimespec.tv_nsec;
+        out[8] = st.st_size; out[9] = folder.st_ino;
+    }
     if (ok) return 3;
 #endif
     return 2;

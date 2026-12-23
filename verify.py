@@ -327,6 +327,30 @@ def purge_build_outputs(home):
     subprocess.run([BIN, "purge", "--yes"], env=env, check=True, capture_output=True)
     assert snapshot(hints) == before
 
+    # Mole's Lake fixture includes both shallow builds and packages beyond
+    # discovery depth. Only manifest names may extend the ordinary walk.
+    lean = home / "dev/github.com/org/lean"
+    put(lean / "lakefile.toml")
+    put(lean / ".lake/build/lib/App.olean", b"app")
+    packages = lean / ".lake/packages"
+    for package in ("mathlib", "stray", "nested-only"):
+        put(packages / package / ".lake/build/lib/pkg.olean", b"code")
+    (packages / "linked").symlink_to(packages / "stray", target_is_directory=True)
+    manifest = lean / "lake-manifest.json"
+    put(manifest, b'{"packagesDir":".lake/packages","packages":[{"name":"mathlib","subDir":null,'
+                  b'"meta":{"name":"nested-only"}},{"name":"linked"},{"name":"mathlib"}]}')
+    def lake_rows():
+        data = json.loads(subprocess.check_output([BIN, "purge", "-n", "--json"], env=env))
+        return sorted((Path(row["path"]).relative_to(lean).as_posix(), row["bytes"], row["review_only"])
+                      for row in data["items"] if Path(row["path"]).is_relative_to(lean))
+
+    assert lake_rows() == [(".lake/build", 3, True), (".lake/packages/mathlib/.lake/build", 4, True)]
+    before = snapshot(lean)
+    subprocess.run([BIN, "purge", "--yes"], env=env, check=True, capture_output=True)
+    assert snapshot(lean) == before
+    manifest.write_bytes(b'{"packagesDir":".lake/packages","packages":{"0":{"name":"mathlib"}}}')
+    assert lake_rows() == [(".lake/build", 3, True)]
+
     # A configured search root can overlap a normally movable user cache.
     roots = home / ".config/mole/purge_paths"
     put(roots, b"~/.cache\n")
@@ -362,6 +386,8 @@ def interactive_analyzer(root):
 
     try:
         assert b'"Beta"/' in frame()
+        # A paste in navigation mode must never trigger shortcuts.
+        assert b'"Beta"/' in frame(b"\x1b[200~q\x1b[201~")
         assert b'> 2.' in frame(b"\x1b[B")
         assert b'"inside"' in frame(b"\x1b[C")
         assert b'> 2.' in frame(b"\x1b[D")
@@ -372,8 +398,7 @@ def interactive_analyzer(root):
         assert b"2 selected, 15 B" in frame(b" ")
         assert b"Quick Look needs a file" in frame(b"p")
         frame(b"/", b"Esc clear")
-        for key in (b"B", b"e", b"t", b"a"):
-            frame(key, b"Esc clear")
+        frame(b"\x1b[200~Beta\x1b[201~", b"Esc clear")
         filtered = frame(b"\r")
         assert b'"Alpha"' not in filtered and b"selected," not in filtered and b"(1 match)" in filtered
         assert b"1 selected, 10 B" in frame(b" ")

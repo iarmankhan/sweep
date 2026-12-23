@@ -27,6 +27,7 @@ priv struct ScanFailure { path: str, error: str }
 priv struct AnalysisScan {
     home: str, deadline: u64, remaining: u64 = 1000000,
     entries: Vec<Entry> = [],
+    browser_files: bool = false,
     batch_enabled: bool = false, batch_used: bool = false,
     explicit: bool = false, details: bool = false, measured: u64 = 0,
     old_tree: bool = false, aged_loose: u64 = 0, aged_folders: u64 = 0, orb: Option<Entry> = .None,
@@ -142,7 +143,7 @@ priv fn analysis_walk(dir: u64, path: str, device: u64, depth: u64, track_large:
     let meta: Vec<u64> = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
     let preview_trash = report.mode == "trash_preview"
     let trash = preview_trash || report.mode == "trash_size"
-    let browser_files = depth == 0 && report.mode == "browse" && scan.details && basename(path) == "Downloads"
+    let browser_files = depth == 0 && report.mode == "browse" && scan.details && scan.browser_files
     let downloads = !scan.explicit && report.mode == "analyze" && depth == 1 && path == join(scan.home, "Downloads")
     let cutoff = if downloads { Directory.download_cutoff() } else { 0u64 }
     if downloads && cutoff == 0 { report.errors += 1 }

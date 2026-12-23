@@ -3,7 +3,35 @@ namespace sweep
 
 priv struct Choice { title: str, hint: str, command: str }
 
-priv fn menu() -> str needs { Directory, std.sys.Stdio } fails { std.sys.IoError } {
+// Never import Mole's message or run cached commands. A fresh explicit
+// check still selects and verifies the actual asset before any install.
+priv fn menu_update() -> str needs { Directory, Quarantine, std.sys.Env, std.sys.Process } {
+    let .Some(base) = home_path() else { return "" }
+    let .Some(path) = standalone_folder() else { return "" }
+    let home = Directory.open(0, base)
+    if home == 0 { return "" }
+    defer Directory.close(home)
+    let root = Directory.open(0, path)
+    if root == 0 { return "" }
+    defer Directory.close(root)
+    let buf = std.bytes.Bytes.zeroed(128)
+    let n = Quarantine.notice_read(home, root, mut buf.slice_mut(0, 128))
+    if n <= 0 { return "" }
+    let text = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch { std.Malformed { .. } => { return "" }, }
+    let parts = text.split("\n")
+    if parts.len() != 4 || parts[0] != "# Sweep update v1" || parts[1] != SWEEP_VERSION || !parts[3].is_empty() { return "" }
+    let offered = parts[2]
+    if release_rank(offered) <= release_rank(SWEEP_VERSION) ||
+       (!SWEEP_VERSION.contains("-rc.") && offered.contains("-rc.")) { return "" }
+    let compat = Directory.open(root, "compat")
+    if compat == 0 { return "" }
+    defer Directory.close(compat)
+    let files: Vec<u64> = [0,0,0,0,0,0, 0,0,0,0,0,0, 0,0,0,0,0,0]
+    if Directory.local(root) != 1 || Quarantine.launchers(root, compat, mut files.items.slice_mut(0, 18)) != 1 { return "" }
+    offered.clone()
+}
+
+priv fn menu() -> str needs { Directory, Quarantine, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     if Directory.terminal() == 0 { return "help" }
     let choices: Vec<Choice> = [
         Choice { title: "Clean     ", hint: "Review caches and logs", command: "clean" },
@@ -13,6 +41,7 @@ priv fn menu() -> str needs { Directory, std.sys.Stdio } fails { std.sys.IoError
         Choice { title: "Status    ", hint: "Check system health", command: "status" },
     ]
     Directory.menu_state(1)
+    let update = menu_update()
     let selected: u64 = 0
     let redraw = ""
     loop {
@@ -35,6 +64,10 @@ priv fn menu() -> str needs { Directory, std.sys.Stdio } fails { std.sys.IoError
             let note = if full { "  ${muted}${item.hint}" } else { "" }
             lines.push("${lead}${i + 1}  ${item.title}${note}${reset}")
         }
+        if !update.is_empty() {
+            if full { lines.push("") }
+            lines.push("    ${accent}U Update${reset}  Sweep ${update} available")
+        }
         if full {
             lines.push("")
             lines.push("    ${accent}↑↓${reset} Move  Enter Open  M More  T Touch ID  V Version  Q Quit")
@@ -45,6 +78,11 @@ priv fn menu() -> str needs { Directory, std.sys.Stdio } fails { std.sys.IoError
         if key < 0 || key == 3 || key == 4 || key == 27 || key == 'q' || key == 'Q' { return "" }
         if key == 'm' || key == 'M' || key == '?' { return "help" }
         if key == 't' || key == 'T' { return "touchid" }
+        if (key == 'u' || key == 'U') && !update.is_empty() {
+            let fresh = menu_update()
+            if fresh == update && Directory.browse_prepare() == 1 { return "update" }
+            update = fresh
+        }
         if key == 'v' || key == 'V' { return "version" }
         if key == 10 || key == 13 { return choices[selected].command.clone() }
         if key >= '1' && key <= '5' { return choices[(key - '1').to_u64()].command.clone() }

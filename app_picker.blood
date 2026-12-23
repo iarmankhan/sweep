@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+// This report is display-only. Translate every selection through the
+// original inventory indices before reviewing any actual paths.
+priv fn pick_apps(report: Report, apps: Vec<AppListing>, chosen: Vec<u64>, base: str) -> Option<Vec<u64>>
+    needs { Directory, std.sys.Stdio } fails { std.sys.IoError } {
+    let labels = Report { mode: "uninstall" }
+    for i in chosen {
+        let app = apps[i]
+        let path = browse_display(app.path, base)
+        let block = uninstall_block(app)
+        let prefix = if block.is_empty() { "" } else { "${block}  " }
+        labels.items.push(Item { path: "${prefix}${app.name}  ${path}  ${app.bundle_id}",
+                                 bytes: report.items[i].bytes, review_only: !block.is_empty() })
+    }
+    let .Some(marked) = pick_items(labels, base, "Select Apps to Remove")? else { return .None }
+    let result: Vec<u64> = []
+    for i in 0..chosen.len() {
+        if marked.contains(i+1) { result.push(chosen[i]) }
+    }
+    std.sys.Stdio.write_out("\n")?
+    .Some(move result)
+}
+
+priv struct AppOrder { order: str = "input", reverse: bool = false }
+
+priv fn reorder_apps(report: Report, sort: AppOrder, mut view: BrowseView) {
+    let order = sort.order
+    let reverse = sort.reverse
+    view.rows.sort_by { (a: u64, b: u64) -> Ordering =>
+        let i = if reverse { b } else { a }
+        let j = if reverse { a } else { b }
+        if order == "input" { i.cmp(j) }
+        else if order == "size" && report.items[i].bytes != report.items[j].bytes {
+            report.items[j].bytes.cmp(report.items[i].bytes)
+        } else { folded(report.items[i].path).cmp(folded(report.items[j].path)) }
+    }
+}
+
+priv fn app_view_key(key: i32, paste: std.bytes.Bytes, report: Report, mut sort: AppOrder, mut view: BrowseView) -> bool {
+    if view.editing || (key == 27 && !view.filter.is_empty()) {
+        if key >= 512 {
+            let n = (key-512).to_u64()
+            if view.filter.len()+n > 256 { return true }
+            for b in paste.view_range(0, n) { view.filter.push(b) }
+            browse_rows(report, "", mut view)
+        } else if key == 21 {
+            view.filter = []
+            browse_rows(report, "", mut view)
+        } else { edit_filter(key, report, mut view) }
+        reorder_apps(report, sort, mut view)
+        return true
+    }
+    if key == '/' { view.editing = true; return true }
+    if key == 's' || key == 'S' || key == 'o' || key == 'O' {
+        if key == 's' || key == 'S' { sort.order = if sort.order == "name" { "size" } else { "name" } }
+        else { sort.reverse = !sort.reverse }
+        reorder_apps(report, sort, mut view)
+        return true
+    }
+    false
+}

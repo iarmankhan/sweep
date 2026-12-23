@@ -2,6 +2,8 @@
 namespace sweep
 
 pub extern service Quarantine {
+    fn notice_save(home: u64, data: [u8]) -> i32 = "sweep_q_notice_save"
+    fn notice_read(home: u64, install: u64, mut buf: [u8]) -> i64 = "sweep_q_notice_read"
     fn upgrade(root: u64, compat: u64, files: [u64], stage: u64, path: [u8], ticket: [u8], version: [u8], folder: [u8], digest: [u8]) -> i32 = "sweep_q_upgrade"
     fn launchers(root: u64, compat: u64, mut files: [u64]) -> i32 = "sweep_q_launchers"
     fn retire(root: u64, compat: u64, files: [u64], mut ticket: [u8]) -> i32 = "sweep_q_retire"

@@ -148,8 +148,9 @@ static int append_summary(uint64_t home, const char *subdir, const char *file, c
     return ok;
 }
 
-static const char preview_name[] = "clean-list.txt";
-static const char preview_header[] = "# Sweep cleanup preview v1\n";
+struct report_path { const char *parent, *dir, *name, *header; };
+static const struct report_path preview = {".config", "mole", "clean-list.txt", "# Sweep cleanup preview v1\n"};
+static const struct report_path notice = {".cache", "sweep", "update", "# Sweep update v1\n"};
 
 static int still_named(int parent, const char *name, int fd) {
     struct stat visible, held;
@@ -176,39 +177,40 @@ static int private_report_mode(int fd) {
         (st.st_mode & 07777) == 0600 && st.st_nlink == 1 && st.st_size <= 1048576;
 }
 
-static int private_report(int fd) {
-    char header[sizeof preview_header - 1];
-    return private_report_mode(fd) &&
-        pread(fd, header, sizeof header, 0) == (ssize_t)sizeof header &&
-        !memcmp(header, preview_header, sizeof header);
+static int private_report(int fd, const struct report_path *path) {
+    char header[64];
+    size_t n = strlen(path->header);
+    return n <= sizeof header && private_report_mode(fd) &&
+        pread(fd, header, n, 0) == (ssize_t)n && !memcmp(header, path->header, n);
 }
 
 // Never replace an unseen file. On refresh the previous file remains at
 // the temporary name until its identity and report marker are verified.
-static int publish_report(int folder, const char *tmp, int refresh) {
+static int publish_report(int folder, const char *tmp, const char *name, int refresh) {
 #ifdef __APPLE__
-    return !renameatx_np(folder, tmp, folder, preview_name, refresh ? RENAME_SWAP : RENAME_EXCL);
+    return !renameatx_np(folder, tmp, folder, name, refresh ? RENAME_SWAP : RENAME_EXCL);
 #else
-    return !renameat2(folder, tmp, folder, preview_name, refresh ? RENAME_EXCHANGE : RENAME_NOREPLACE);
+    return !renameat2(folder, tmp, folder, name, refresh ? RENAME_EXCHANGE : RENAME_NOREPLACE);
 #endif
 }
 
-int32_t sweep_clean_preview(uint64_t home, const uint8_t *data, size_t size) {
-    if (!home || !data || size < sizeof preview_header - 1 || size > 1048576 ||
-        memcmp(data, preview_header, sizeof preview_header - 1) || memchr(data, 0, size)) return 0;
+static int save_report(uint64_t home, const uint8_t *data, size_t size, const struct report_path *path) {
+    if (!home || !data || size < strlen(path->header) || size > 1048576 ||
+        memcmp(data, path->header, strlen(path->header)) || memchr(data, 0, size)) return 0;
     int root = dirfd((DIR *)(uintptr_t)home);
     struct stat st;
     if (fstat(root, &st) || st.st_uid != geteuid() || (st.st_mode & 0022)) return 0;
-    int config = owned_child(root, ".config");
+    int config = owned_child(root, path->parent);
     if (config < 0) return 0;
-    int folder = owned_child(config, "mole");
+    int folder = owned_child(config, path->dir);
     int previous = -1, fd = -1, ok = 0;
     char tmp[64];
     if (folder < 0 || flock(folder, LOCK_EX | LOCK_NB)) goto done;
-    if (!fstatat(folder, preview_name, &st, AT_SYMLINK_NOFOLLOW)) {
+    if (path == &notice && (fstat(folder, &st) || (st.st_mode & 0777) != 0700)) goto done;
+    if (!fstatat(folder, path->name, &st, AT_SYMLINK_NOFOLLOW)) {
         if (!S_ISREG(st.st_mode)) goto done;
-        previous = openat(folder, preview_name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-        if (previous < 0 || flock(previous, LOCK_EX | LOCK_NB) || !private_report(previous)) goto done;
+        previous = openat(folder, path->name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        if (previous < 0 || flock(previous, LOCK_EX | LOCK_NB) || !private_report(previous, path)) goto done;
     } else if (errno != ENOENT) goto done;
 
     uint64_t nonce;
@@ -227,21 +229,21 @@ int32_t sweep_clean_preview(uint64_t home, const uint8_t *data, size_t size) {
         if (n <= 0) goto done;
         used += (size_t)n;
     }
-    if (fsync(fd) || !private_report(fd) || !still_named(root, ".config", config) ||
-        !still_named(config, "mole", folder) || !still_named(folder, tmp, fd)) goto done;
-    if (previous >= 0 && (!private_report(previous) || !still_named(folder, preview_name, previous))) goto done;
-    if (!publish_report(folder, tmp, previous >= 0)) goto done;
+    if (fsync(fd) || !private_report(fd, path) || !still_named(root, path->parent, config) ||
+        !still_named(config, path->dir, folder) || !still_named(folder, tmp, fd)) goto done;
+    if (previous >= 0 && (!private_report(previous, path) || !still_named(folder, path->name, previous))) goto done;
+    if (!publish_report(folder, tmp, path->name, previous >= 0)) goto done;
     if (previous >= 0) {
-        if (!private_report(previous) || !still_named(folder, tmp, previous)) {
+        if (!private_report(previous, path) || !still_named(folder, tmp, previous)) {
             // A concurrent replacement won the race. Swap back only while
             // our new report is still visible. Never unlink the unknown file.
-            if (!still_named(folder, preview_name, fd) || !publish_report(folder, tmp, 1))
-                fprintf(stderr, "sweep: report changed during publication, inspect ~/.config/mole/%s\n", tmp);
+            if (!still_named(folder, path->name, fd) || !publish_report(folder, tmp, path->name, 1))
+                fprintf(stderr, "sweep: report changed during publication, inspect ~/%s/%s/%s\n", path->parent, path->dir, tmp);
             goto done;
         }
         if (unlinkat(folder, tmp, 0)) goto done;
     }
-    ok = still_named(folder, preview_name, fd) && private_report(fd);
+    ok = still_named(folder, path->name, fd) && private_report(fd, path);
 done:
     if (fd >= 0) {
         if (!ok && still_named(folder, tmp, fd)) unlinkat(folder, tmp, 0);
@@ -251,6 +253,40 @@ done:
     if (folder >= 0) close(folder);
     close(config);
     return ok;
+}
+
+int32_t sweep_clean_preview(uint64_t home, const uint8_t *data, size_t size) {
+    return save_report(home, data, size, &preview);
+}
+
+int32_t sweep_q_notice_save(uint64_t home, const uint8_t *data, size_t size) {
+    return size < 128 && save_report(home, data, size, &notice);
+}
+
+// Menu reads must never create a cache. Ignore notices from an older
+// installation, a future timestamp or a check more than a day old.
+int64_t sweep_q_notice_read(uint64_t home, uint64_t install, uint8_t *buf, size_t cap) {
+    int root = dirfd((DIR *)(uintptr_t)home);
+    struct stat st, binary;
+    if (fstat(root, &st) || st.st_uid != geteuid() || (st.st_mode & 0022) ||
+        fstatat(dirfd((DIR *)(uintptr_t)install), "sweep", &binary, AT_SYMLINK_NOFOLLOW)) return 0;
+    int cache = open_owned_child(root, notice.parent);
+    if (cache < 0) return 0;
+    int dir = open_owned_child(cache, notice.dir);
+    close(cache);
+    if (dir < 0) return 0;
+    int fd = -1;
+    if (!fstat(dir, &st) && (st.st_mode & 0777) == 0700)
+        fd = openat(dir, notice.name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    close(dir);
+    if (fd < 0) return 0;
+    time_t now = time(NULL);
+    int64_t n = 0;
+    if (private_report(fd, &notice) && !fstat(fd, &st) && st.st_mtime >= binary.st_mtime &&
+        st.st_mtime <= now && now - st.st_mtime <= 86400 && st.st_size > 0 && (uint64_t)st.st_size < cap &&
+        read(fd, buf, (size_t)st.st_size) == st.st_size) n = st.st_size;
+    close(fd);
+    return n;
 }
 
 int32_t sweep_clean_summary(uint64_t home, uint64_t count) {

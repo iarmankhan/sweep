@@ -196,6 +196,14 @@ def verify(home):
         (item / "Contents/Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": f"org.demo.{item.stem}"}))
     batch = ("uninstall", *pair, "--keep-data")
     begin = [(b"by number", b"1,2,1\n"), (b"Type yes", b"yes\n")]
+    picker = dict(env, TERM="xterm", NO_COLOR="1")
+    # Numbers target the visible order. Filtering must not silently submit
+    # a marked bundle outside the visible set.
+    interact(home, picker, batch, [(b"by number", b"so1\n"),
+                                   (b"App  " + json.dumps(str(pair[1])).encode(), b"\n")])
+    interact(home, picker, batch, [(b"by number", b" /sec\nA\n"),
+                                   (b"[1/2]  2 selected", b"q")])
+    assert all(item.is_dir() for item in pair) and not list(trash.iterdir())
     blocked = apps / "Renamed.app"
     interact(home, env, ("uninstall", pair[0], blocked, "--keep-data"), begin[:1], expected=1)
     assert pair[0].is_dir() and blocked.is_dir() and not list(trash.iterdir())

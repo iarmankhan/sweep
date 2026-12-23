@@ -61,6 +61,10 @@ jobs:
           python3 verify_status.py
           cc -Wall -Wextra -Werror scripts/verify-touchid.c -o "$RUNNER_TEMP/verify-touchid"
           "$RUNNER_TEMP/verify-touchid"
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            cc -Wall -Wextra -Werror scripts/verify-spotlight.c -framework CoreFoundation -framework CoreServices -o "$RUNNER_TEMP/verify-spotlight"
+            "$RUNNER_TEMP/verify-spotlight"
+          fi
           if [[ "$RUNNER_OS" == Linux ]]; then python3 verify_orphans.py; fi
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
