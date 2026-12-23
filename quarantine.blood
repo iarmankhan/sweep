@@ -217,7 +217,7 @@ priv fn release_payload(home: u64, base: str, path: str, apply: bool, trash: boo
     let .Some(origin) = read_origin(base, folder, ticket) else { return refuse("invalid receipt") }
     let .Some(a) = artifact(base, origin.path) else { return refuse("invalid original path") }
     if trash && !std.os.macos() { return refuse("Trash handoff requires macOS") }
-    if !trash && !browser_restore_ready(base, origin.path) { return refuse("close the browser and verify its profile lock before restoring") }
+    if !trash && !cache_restore_ready(base, origin.path) { return refuse("close the app or build tools and verify the profile lock before restoring") }
     let destination = if trash { "${base}/.Trash" } else { a.parent.clone() }
     let name = if trash { "Sweep-${ticket}-${a.name}" } else { a.name.clone() }
     let parent = Directory.open(0, destination)
@@ -238,7 +238,7 @@ priv fn release_payload(home: u64, base: str, path: str, apply: bool, trash: boo
         std.sys.Stdio.write_out("Would move quarantined ${terminal_path(origin.path)} to ${label}. Use --apply to move it.\n")?
         return 0
     }
-    if (!trash && !browser_restore_ready(base, origin.path)) || !pinned(destination, target, if trash { 1 } else { 0 }) || !pinned(path, origin.folder, 1) ||
+    if (!trash && !cache_restore_ready(base, origin.path)) || !pinned(destination, target, if trash { 1 } else { 0 }) || !pinned(path, origin.folder, 1) ||
         Quarantine.relocate(folder, "data", parent, name, data) != 1 {
         return refuse("source changed or atomic move failed")
     }

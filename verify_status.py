@@ -21,7 +21,10 @@ def verify_dashboard(home):
     upstream.write_text("cpu_cores=4\ncat_hidden=true\n")
     overlay.write_text("future=value\n")
     interact(home, env, ["status"], [
-        (b"cores (4)", b"c"), (b"cores (8)", b"c"),
+        # As in Mole's TestModelStopsAnimTickWhenCatHidden, modified keys
+        # and pasted text must not fire shortcuts or dismiss the dashboard.
+        (b"cores (4)", b"\x1bk\x1b[200~cq\x1b[201~\rc"),
+        (b"cores (8)", b"c"),
         (b"cores (all)", b"c"), (b"cores (2)", b"k"), (b"(= ", b"q"),
     ], binary=BIN)
     assert upstream.read_text() == "cpu_cores=4\ncat_hidden=true\n"

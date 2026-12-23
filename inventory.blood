@@ -43,11 +43,27 @@ priv fn antigravity_leaves() -> Vec<str> {
      "Default/DawnWebGPUCache", "GraphiteDawnCache", "component_crx_cache", "extensions_crx_cache"]
 }
 
+priv const PYINSTALLER_ROOT: str = "Library/Application Support/pyinstaller"
+
+// PyInstaller encodes strip/UPX flags, Python version and optional word size.
+// A prefix alone is insufficient to identify a disposable binary cache.
+priv fn pyinstaller_cache(name: str) -> bool {
+    for prefix in ["bincache00py3", "bincache01py3", "bincache10py3", "bincache11py3"] {
+        if !name.starts_with(prefix) { continue }
+        let end = name.len()
+        if name.ends_with("32bit") || name.ends_with("64bit") { end -= 5 }
+        return end > prefix.len() && end <= prefix.len()+2 && decimal_field(name[prefix.len()..end]).is_some()
+    }
+    false
+}
+
 // Only these application/leaf pairs may move. Discovery also lists other
 // rebuildable paths for review, including browser caches.
 priv fn cache_owner(home: str, path: str) -> str {
     let base = join(home, "")
     if !path.starts_with(base) { return "" }
+    let binaries = join(home, "${PYINSTALLER_ROOT}/")
+    if path.starts_with(binaries) && pyinstaller_cache(path[binaries.len()..]) { return "PyInstaller" }
     let browser = browser_cache_owner(path[base.len()..])
     if !browser.is_empty() { return browser }
     let profile = join(home, "${ANTIGRAVITY}/")
@@ -118,6 +134,11 @@ priv fn cache_owner_idle(home: str, path: str) -> bool needs { Directory, std.sy
     let owner = cache_owner(home, path)
     if owner.is_empty() || !std.os.macos() { return true }
     cache_unlocked(home, path, owner) && cache_processes_idle(owner)
+}
+
+priv fn cache_restore_ready(home: str, path: str) -> bool needs { Directory } {
+    let owner = cache_owner(home, path)
+    (owner != "PyInstaller" && browser_folder(owner).is_empty()) || (cache_unlocked(home, path, owner) && cache_processes_idle(owner))
 }
 
 priv fn cache_unlocked(home: str, path: str, owner: str) -> bool needs { Directory } {

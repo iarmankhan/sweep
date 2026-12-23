@@ -278,7 +278,7 @@ priv fn app_keys(app: AppListing) -> Vec<str> {
 }
 
 @derive(std.Json)
-priv struct AppPreview { app: AppListing, blocked_reason: str = "", disposable: Vec<str>, personal: Vec<str>, review_only: Vec<str> = [] }
+priv struct AppPreview { app: AppListing, blocked_reason: str = "", disposable: Vec<str>, personal: Vec<str>, review_only: Vec<str> = [], login_helpers: Vec<str> = [] }
 
 // Only container-manager metadata can associate an opaque UUID with an app.
 // Never descend into Data or read the contents of arbitrary user files.
@@ -315,60 +315,6 @@ priv fn container_id(parent: u64, name: str, mut buf: std.bytes.Bytes) -> str ne
         return record.MCMMetadataIdentifier
     }
     xml_app(text).container_id
-}
-
-// Mirrors Mole's bounded helper scan. Only preferences and login items may
-// contribute nested .app identifiers. Framework update services are shared.
-priv struct HelperScan { ids: Vec<str> = [], remaining: u64 = 20000, plists: u64 = 128 }
-priv fn embedded_helpers(dir: u64, relative: str, depth: u64, mut scan: HelperScan,
-                         mut plist: std.bytes.Bytes) needs { Directory } {
-    let buf = std.bytes.Bytes.zeroed(1024)
-    let meta: Vec<u64> = [0,0]
-    let device = Directory.device(dir)
-    while scan.remaining > 0 && scan.plists > 0 {
-        scan.remaining -= 1
-        let n = Directory.next(dir, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, 2))
-        if n == 0 || n == -2 { break }
-        if n < 0 || meta[0] != 2 { continue }
-        let name = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
-            std.Malformed { .. } => { continue },
-        }
-        let child = Directory.open(dir, name)
-        if child == 0 { continue }
-        defer Directory.close(child)
-        if Directory.device(child) != device { continue }
-        let path = join(relative, name)
-        if suffix_matches(name, ".xpc") || suffix_matches(name, ".appex") ||
-           (suffix_matches(name, ".app") && (path.starts_with("/Library/LoginItems/") || path.starts_with("/Preferences/"))) {
-            scan.plists -= 1
-            let contents = Directory.open(child, "Contents")
-            if contents != 0 {
-                defer Directory.close(contents)
-                let size = Directory.app_info(contents, mut plist.slice_mut(0, 262144))
-                if size > 0 {
-                    let id = metadata_plist(plist, size.to_u64()).id
-                    if !id.is_empty() && !id.starts_with("org.sparkle-project.") && !id.contains("_") &&
-                       !id.starts_with("-") && !id.contains(".-") && !scan.ids.contains(id) { scan.ids.push(id.clone()) }
-                }
-            }
-        }
-        if suffix_matches(name, ".app") { continue }
-        if depth < 10 { embedded_helpers(child, path, depth+1, mut scan, mut plist) }
-    }
-}
-
-priv fn helper_ids(app: AppListing, owners: Map<str, str>) -> Vec<str> needs { Directory } {
-    let root = Directory.open(0, join(app.path, "Contents"))
-    if root == 0 { return [] }
-    defer Directory.close(root)
-    let scan = HelperScan {}
-    let plist = std.bytes.Bytes.zeroed(262144)
-    embedded_helpers(root, "", 1, mut scan, mut plist)
-    let ids: Vec<str> = []
-    for id in scan.ids {
-        if id != app.bundle_id && !owners.contains(folded(id)) { ids.push(id.clone()) }
-    }
-    ids
 }
 
 // These namespaces can be shared by multiple apps. Enumerate their immediate
@@ -415,7 +361,7 @@ priv fn app_hints(base: str, prefixes: Map<str, str>) -> Vec<AppHint> needs { Di
 // Preview only. Neither a release channel suffix nor a dotted identifier in a
 // group name is proof of ownership. Never feed these paths into the move plan.
 priv fn app_review(base: str, app: AppListing, owners: Map<str, str>, hints: Vec<AppHint>,
-                   mut seen: Set<str>) -> Vec<str> needs { Directory } {
+                   mut seen: Set<str>, mut logins: Vec<str>) -> Vec<str> needs { Directory } {
     let id = app.bundle_id
     if id.is_empty() || id.contains("_") || id.starts_with("-") || id.contains(".-") ||
        (owners.lookup(folded(id)) ?? "") != app.path { return [] }
@@ -433,7 +379,9 @@ priv fn app_review(base: str, app: AppListing, owners: Map<str, str>, hints: Vec
     for channel in ["nightly", "beta", "alpha", "dev", "canary", "preview", "insider", "edge", "stable", "release", "rc", "lts"] {
         candidates.push("Application Support/${id}.${channel}")
     }
-    let helpers = helper_ids(app, owners)
+    let helpers = helper_ids(app, owners, mut logins)
+    // An embedded ID is a hint, never proof of service registration or ownership.
+    for helper in logins { candidates.push("LaunchAgents/${helper}.plist") }
     for helper in helpers {
         for root in ["Application Scripts", "Application Support/FileProvider", "Caches", "Containers", "HTTPStorages", "WebKit"] {
             candidates.push("${root}/${helper}")
@@ -478,7 +426,8 @@ priv fn app_review(base: str, app: AppListing, owners: Map<str, str>, hints: Vec
         let parent = Directory.open(0, path[..path.len()-name.len()-1])
         if parent == 0 { continue }
         defer Directory.close(parent)
-        if Directory.app_entry(parent, name, mut meta.items.slice_mut(0, 3)) == 0 { continue }
+        let kind = Directory.app_entry(parent, name, mut meta.items.slice_mut(0, 3))
+        if kind == 0 || (relative.starts_with("LaunchAgents/") && kind != 1) { continue }
         if seen.insert("${meta[0]}:${meta[1]}") {
             if index < generated { paths.push(join(path[..path.len()-name.len()-1], preview_spelling(parent, name, meta))) }
             else { paths.push(path.clone()) }
@@ -554,7 +503,7 @@ priv fn related_paths(base: str, app: AppListing, owners: Map<str, str>, with_da
         }
     }
     if with_data && !exact {
-        for path in app_review(base, app, owners, hints, mut seen) { result.review_only.push(path.clone()) }
+        for path in app_review(base, app, owners, hints, mut seen, mut result.login_helpers) { result.review_only.push(path.clone()) }
     }
     result
 }
@@ -662,6 +611,9 @@ priv fn app_preview(report: Report, apps: Vec<AppListing>, chosen: Vec<u64>, opt
             for row in rows {
                 std.sys.Stdio.write_out("\n${terminal_path(row.app.name)}  ${row.app.size}  ${terminal_path(row.app.path)}\n")?
                 if !row.blocked_reason.is_empty() { std.sys.Stdio.write_out("  ${row.blocked_reason}. App and related data kept.\n")? }
+                for helper in row.login_helpers {
+                    std.sys.Stdio.write_out("  Embedded login helper  ${terminal_path(helper)}  Check Login Items in System Settings. Registration unknown.\n")?
+                }
                 for path in row.disposable { std.sys.Stdio.write_out("  Cache or log  ${terminal_path(path)}\n")? }
                 for path in row.review_only { std.sys.Stdio.write_out("  Review only (kept)  ${terminal_path(path)}\n")? }
                 for path in row.personal { std.sys.Stdio.write_out("  Personal data  ${terminal_path(path)}\n")? }

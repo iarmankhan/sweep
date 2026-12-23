@@ -101,6 +101,8 @@ def verify(home):
         ("Preferences/Configure.app", "org.demo.fixture-settings"),
         ("PlugIns/Share.appex", "org.helper.share"),
         ("Library/LoginItems/Start.app", "org.helper.start"),
+        ("Library/LoginItems/Other/Deep.app", "org.helper.share"),
+        ("Library/LoginItems/Bad.app", "org.invalid_id"),
         ("Frameworks/Updater.xpc", "org.sparkle-project.shared"),
         ("Other/Nested.app", "org.helper.unrelated"),
         ("PlugIns/Sibling.appex", "org.demo.fixture.beta"),
@@ -109,6 +111,13 @@ def verify(home):
         contents.mkdir(parents=True)
         (contents / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": ident}))
         (data / "Caches" / ident).mkdir(exist_ok=True)
+    login_items = app / "Contents/Library/LoginItems"
+    (login_items / "Linked.app").symlink_to(app / "Contents/Preferences/Configure.app")
+    launch = data / "LaunchAgents/org.helper.start.plist"
+    launch.parent.mkdir()
+    launch.write_bytes(plistlib.dumps({"Label": "org.helper.start"}))
+    (launch.parent / "org.helper.index.plist").touch()
+    review.append(launch)
     by_host = data / "Preferences/ByHost/org.helper.index.08AB.plist"
     by_host.touch()
     review += [by_host] + [data / "Caches" / ident for ident in (
@@ -144,6 +153,7 @@ def verify(home):
     assert "brew uninstall --cask fixture-stable" in kept["blocked_reason"], kept
     assert kept["disposable"] == [str(cache)] and not kept["personal"] and kept["review_only"] == [str(data / "Caches/fixture_&_co")], kept
     [full] = invoke(app, "--with-data", "--dry-run", "--json")
+    assert full["login_helpers"] == ["org.helper.start"] and not kept["login_helpers"], full
     assert full["disposable"] == [str(cache)] and full["personal"] == [str(prefs)], full
     assert set(full["review_only"]) == set(map(str, review + [support, data / "Caches/fixture_&_co"])), full
     [beta] = invoke(sibling, "--with-data", "--dry-run", "--json")
@@ -282,6 +292,7 @@ def verify(home):
     if sys.platform != "darwin":
         return
     (apps / "Alias.app").unlink()
+    (login_items / "Linked.app").unlink()
     subprocess.run(["git", "init", "-q", home], check=True, env=env)
     trash = home / ".Trash"
     trash.mkdir(mode=0o700)

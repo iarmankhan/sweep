@@ -57,8 +57,3 @@ priv fn browser_unlocked(home: str, folder: str) -> bool needs { Directory } {
     Directory.probe(join(home, "Library/Application Support/${folder}/SingletonLock")) == 0 &&
     Directory.probe(join(home, "Library/Caches/${folder}/SingletonLock")) == 0
 }
-
-priv fn browser_restore_ready(home: str, path: str) -> bool needs { Directory } {
-    let owner = cache_owner(home, path)
-    browser_folder(owner).is_empty() || (cache_unlocked(home, path, owner) && cache_processes_idle(owner))
-}

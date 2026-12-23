@@ -10,6 +10,16 @@
 #include <string.h>
 #include <strings.h>
 #include <unistd.h>
+
+static int python_interpreter(const char *name) {
+    if (!strncasecmp(name, "python", 6)) name += 6;
+    else if (!strncasecmp(name, "pypy", 4)) name += 4;
+    else return 0;
+    if (!*name) return 1;
+    if (*name < '0' || *name > '9') return 0;
+    name += strspn(name, "0123456789.");
+    return !*name || !strcmp(name, "t") || !strcmp(name, "d") || !strcmp(name, "m");
+}
 #endif
 
 // An editor can recreate cache files even when lsof finds no open handles.
@@ -23,6 +33,9 @@ int32_t sweep_editor_idle(const uint8_t *owner, size_t len) {
         geteuid() != getuid() || memchr(owner, 0, len)) return 0;
     char bundle[max_names][max_length + sizeof "/.app/"];
     size_t lengths[max_names], count = 0;
+    // A module invocation can look like any Python process. Block even
+    // versioned interpreters instead of reading their command lines.
+    int pyinstaller = len == 11 && !memcmp(owner, "PyInstaller", 11);
     int xctest = 0;
     for (size_t start = 0, i = 0; i <= len; ++i) {
         if (i < len && owner[i] != '\n') continue;
@@ -55,6 +68,7 @@ int32_t sweep_editor_idle(const uint8_t *owner, size_t len) {
         const char *name = strrchr(exe, '/');
         if (!name) goto blocked;
         size_t n = strlen(++name);
+        if (pyinstaller && python_interpreter(name)) goto blocked;
         // Mole #1319. These launchd services can outlive every simulator.
         // Exempt only the Xcode bundle match, never a named owner or test.
         int persistent = xctest && strstr(exe, "/CoreSimulator.framework/") &&

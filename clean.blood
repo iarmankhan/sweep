@@ -83,6 +83,7 @@ priv fn clean_children(base: str, relative: str, protected_paths: Vec<str>, mut 
         if name.starts_with(".") || protected(name, true) { continue }
         // Open shells can still autoload functions from this directory.
         if relative == ".oh-my-zsh/cache" && folded(name) == "completions" { continue }
+        if relative == PYINSTALLER_ROOT && (meta[0] != 2 || !pyinstaller_cache(name)) { continue }
         if relative == "Library/Caches" && clean_cache_protected(name) { continue }
         if relative == "Library/Caches/pnpm" && (meta[0] != 2 || !pnpm_metadata(name)) { continue }
         if relative == "Library/Logs" {
@@ -225,6 +226,11 @@ priv fn clean_inventory(base: str, protected_paths: Vec<str>, debug: bool, previ
             if !(idle.lookup(owner) ?? false) { continue }
         }
         clean_folder(path, keep, mut report)
+    }
+    let binaries = join(base, PYINSTALLER_ROOT)
+    if Directory.probe(binaries) == 1 && Directory.probe(join(binaries, "SingletonLock")) == 0 &&
+       (!login || cache_processes_idle("PyInstaller")) {
+        clean_children(base, PYINSTALLER_ROOT, keep, mut report)
     }
     xcode_preview(base, keep, mut report)
     for app in editor_names() {

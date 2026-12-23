@@ -28,3 +28,75 @@ priv fn inactive_app_agent(base: str, app: AppListing, path: str, bundle: str) -
         agent_program(dir, name, meta[2], app.bundle_id) == join(app.path, "Contents/MacOS/${info.executable}") &&
         Directory.agent_idle(base, app.bundle_id) == 1
 }
+
+// Mirrors Mole's bounded helper scan. Only preferences and login items may
+// contribute nested .app identifiers. Framework update services are shared.
+priv struct HelperScan { ids: Vec<str> = [], logins: Vec<str> = [], remaining: u64 = 20000, plists: u64 = 128 }
+priv fn embedded_helpers(dir: u64, relative: str, depth: u64, mut scan: HelperScan,
+                         mut plist: std.bytes.Bytes, direct: bool = false) needs { Directory } {
+    let buf = std.bytes.Bytes.zeroed(1024)
+    let meta: Vec<u64> = [0,0]
+    let device = Directory.device(dir)
+    while scan.remaining > 0 && scan.plists > 0 {
+        scan.remaining -= 1
+        let n = Directory.next(dir, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, 2))
+        if n == 0 || n == -2 { break }
+        if n < 0 || meta[0] != 2 { continue }
+        let name = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+            std.Malformed { .. } => { continue },
+        }
+        let login = relative == "/Library/LoginItems" && suffix_matches(name, ".app")
+        if direct != login { continue }
+        let child = Directory.open(dir, name)
+        if child == 0 { continue }
+        defer Directory.close(child)
+        if Directory.device(child) != device { continue }
+        let path = join(relative, name)
+        if suffix_matches(name, ".xpc") || suffix_matches(name, ".appex") ||
+           (suffix_matches(name, ".app") && (path.starts_with("/Library/LoginItems/") || path.starts_with("/Preferences/"))) {
+            scan.plists -= 1
+            let contents = Directory.open(child, "Contents")
+            if contents != 0 {
+                defer Directory.close(contents)
+                let size = Directory.app_info(contents, mut plist.slice_mut(0, 262144))
+                if size > 0 {
+                    let id = metadata_plist(plist, size.to_u64()).id
+                    if !id.is_empty() && !id.starts_with("org.sparkle-project.") && !id.contains("_") &&
+                       !id.starts_with("-") && !id.contains(".-") {
+                        if !scan.ids.contains(id) { scan.ids.push(id.clone()) }
+                        if login && !scan.logins.contains(id) { scan.logins.push(id.clone()) }
+                    }
+                }
+            }
+        }
+        if suffix_matches(name, ".app") { continue }
+        if depth < 10 { embedded_helpers(child, path, depth+1, mut scan, mut plist) }
+    }
+}
+
+priv fn helper_ids(app: AppListing, owners: Map<str, str>, mut logins: Vec<str>) -> Vec<str> needs { Directory } {
+    let root = Directory.open(0, join(app.path, "Contents"))
+    if root == 0 { return [] }
+    defer Directory.close(root)
+    let scan = HelperScan {}
+    let plist = std.bytes.Bytes.zeroed(262144)
+    // Spend the shared budget on direct login items before traversing
+    // potentially large resource and framework subtrees.
+    let items = Directory.open(root, "Library/LoginItems")
+    if items != 0 {
+        defer Directory.close(items)
+        if Directory.device(items) == Directory.device(root) {
+            embedded_helpers(items, "/Library/LoginItems", 3, mut scan, mut plist, true)
+        }
+    }
+    embedded_helpers(root, "", 1, mut scan, mut plist)
+    let ids: Vec<str> = []
+    for id in scan.ids {
+        if id != app.bundle_id && !owners.contains(folded(id)) { ids.push(id.clone()) }
+    }
+    for id in scan.logins {
+        if ids.contains(id) { logins.push(id.clone()) }
+    }
+    logins.sort_by { (a: str, b: str) -> Ordering => a.cmp(b) }
+    ids
+}

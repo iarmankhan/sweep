@@ -53,7 +53,7 @@ priv fn dashboard_key(key: i32, mut prefs: DashboardPrefs) -> bool needs { std.s
         prefs.hidden = !prefs.hidden
         save_dashboard("cat_hidden", if prefs.hidden { "true" } else { "false" })
     }
-    key < 0 || key == 3 || key == 10 || key == 13 || key == 27 || key == 'q' || key == 4
+    key < 0 || key == 3 || key == 27 || key == 'q'
 }
 
 priv fn busiest_cores(loads: Vec<f64>, requested: u64, room: u64, color: bool) -> str {

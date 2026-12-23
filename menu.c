@@ -118,6 +118,24 @@ static int read_paste(uint8_t *text, size_t cap) {
     return -1;
 }
 
+// Alt shortcuts and modified keys are not a standalone Escape. Consume
+// CSI/SS3 sequences and bracketed pastes without dispatching their bytes.
+static int status_sequence(int prefix) {
+    if (prefix != '[' && prefix != 'O') return 0;
+    char seq[32];
+    for (size_t n = 0; n < sizeof seq; n++) {
+        int ch = read_byte(70);
+        if (ch <= 0) break;
+        seq[n] = (char)ch;
+        if (ch >= 0x40 && ch <= 0x7e) {
+            if (prefix == '[' && n == 3 && !memcmp(seq, "200~", 4))
+                return read_paste(NULL, 0);
+            break;
+        }
+    }
+    return 0;
+}
+
 // Only the key read uses noncanonical input. Defer termination and
 // suspension until the original settings are back, even on a partial escape.
 static int32_t read_key(int browser, int ticks, uint8_t *paste, size_t cap) {
@@ -134,7 +152,8 @@ static int32_t read_key(int browser, int ticks, uint8_t *paste, size_t cap) {
     if (sigprocmask(SIG_BLOCK, &signals, &previous)) return -1;
     int key = -1;
     const int timed_menu = !browser && ticks > 0;
-    const int bracketed = !ticks || timed_menu;
+    const int status = browser && ticks > 0;
+    const int bracketed = ticks >= 0;
     if (!tcsetattr(STDIN_FILENO, TCSANOW, &input)) {
         if (bracketed) (void)write(STDOUT_FILENO, "\033[?2004h", 8);
         while (!(key = read_byte(ticks < 0 ? 0 : 100))) {
@@ -148,7 +167,8 @@ static int32_t read_key(int browser, int ticks, uint8_t *paste, size_t cap) {
         if (timed_menu && key == 0) key = -2;
         if (key == 27) {
             int prefix = read_byte(70);
-            if (prefix == '[' || prefix == 'O') {
+            if (status && prefix > 0) key = status_sequence(prefix);
+            else if (prefix == '[' || prefix == 'O') {
                 int arrow = read_byte(70);
                 // Consume an entire paste even in shortcut-only menus.
                 if ((ticks <= 0 || timed_menu) && arrow == '2' && read_byte(70) == '0' &&

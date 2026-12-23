@@ -20,6 +20,10 @@ The [command map](#command-map) covers accepted arguments and defaults. The [tes
 
 ## Latest development changes
 
+- Uninstall previews identify embedded login helpers and matching user LaunchAgent filenames. An embedded helper does not establish registration or running state. Sweep leaves these matches in place.
+- Selected PyInstaller binary caches can move to quarantine on macOS. Quit PyInstaller, Python and PyPy before moving or restoring them. The process check uses executable names and can block unrelated Python jobs. Hook and configuration directories stay in place.
+- The status dashboard ignores pasted shortcuts and modified keys. Use `q` or Escape to exit.
+
 - RC 28 development builds list 19 Mole task IDs and names in `optimize --whitelist -n`. The catalog marks exclusions by task name. A listed task may have limited execution support. Imported rules stay in place.
 - Purge discovery recognizes standalone tox and nox configurations under existing project roots. Newly discovered environments are review-only, including in unattended scripts.
 - Status JSON omits unavailable process readings and preserves measured zeros. Hardware sizes use Mole’s binary rounding.

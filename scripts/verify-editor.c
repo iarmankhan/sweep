@@ -74,6 +74,11 @@ int main(void) {
     path = "/Developer/com.apple.dt.XCTest/Helper";
     assert(!sweep_editor_idle(xcode, sizeof xcode - 1));
     assert(sweep_editor_idle(group, sizeof group - 1));
+    const uint8_t cache[] = "PyInstaller";
+    path = "/bin/python-language-server";
+    assert(sweep_editor_idle(cache, sizeof cache - 1));
+    path = "/bin/python3.13t";
+    assert(!sweep_editor_idle(cache, sizeof cache - 1));
     failure = ESRCH;
     assert(sweep_editor_idle(group, sizeof group - 1));
     failure = EACCES;

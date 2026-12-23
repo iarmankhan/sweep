@@ -211,7 +211,8 @@ def check_clean(home):
     package_caches.update({caches / "composer", home / ".gem/specs", home / ".pytest_cache",
                            home / ".parcel-cache", home / ".android/cache", home / ".local/share/NuGet/http-cache"})
     partitions = support / "Postman/Partitions"
-    guarded_caches = {home / ".local/share/NuGet/v3-cache", home / ".dartServer/.analysis-driver",
+    guarded_caches = {support / "pyinstaller/bincache00py311", support / "pyinstaller/bincache11py31364bit",
+                      home / ".local/share/NuGet/v3-cache", home / ".dartServer/.analysis-driver",
                       home / "Library/Arduino15/staging/packages", home / "Library/Arduino15/staging/libraries",
                       home / ".docker/buildx/cache", partitions / "dev/Cache", partitions / "test/Code Cache"}
     profile = home / ".gemini/antigravity-browser-profile"
@@ -229,7 +230,8 @@ def check_clean(home):
         home / ".dartServer/plugins/code", home / "Library/Arduino15/packages/installed",
         profile / "Default/Service Worker/CacheStorage/offline", profile / "Default/Local Storage/data",
         profile / "extensions_crx_cache/kept", home / ".gemini/tmp/history", home / ".gemini/antigravity/settings",
-        home / ".nuget/packages/installed", home / ".local/share/NuGet/plugin-cache/token",
+        support / "pyinstaller/hooks/user.py", support / "pyinstaller/bincache00py311-backup/data",
+        support / "pyinstaller/config.json", home / ".nuget/packages/installed", home / ".local/share/NuGet/plugin-cache/token",
         caches / "SiriEntityCache/entities.db", caches / "com.apple.mediaanalysisd/ocr.index",
         sandbox / "com.apple.e5rt.e5bundlecache/model", group / "session.db-wal",
         group / "Cookies/index", sandbox / "data.sqlite/store",
@@ -328,6 +330,7 @@ def check_clean(home):
                    partitions / "keep/Cache", home / ".docker/buildx/instances", home / ".dartServer/plugins",
                    home / "Library/Arduino15/packages", home / ".nuget/packages", home / ".local/share/NuGet/plugin-cache",
                    support / "Slack/Local Storage", caches / "BrowserOS/Other/Cache", caches / "Dew/Accounts",
+                   support / "pyinstaller", support / "pyinstaller/bincache00py311-backup",
                    caches / "pnpm/dlx", caches / "pnpm/metadata-v1.3-copy", home / ".tnpm/_npx",
                    home / ".sonar", home / ".sonar/ssl", home / ".github/cache", home / ".hex/cache",
                    home / ".cache/opencode", home / ".oh-my-zsh/cache/compiled",

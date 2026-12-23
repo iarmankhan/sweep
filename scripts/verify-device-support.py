@@ -134,6 +134,27 @@ def check_browser(stage, home):
     assert (cache / "payload").read_bytes() == b"cache"
 
 
+def check_pyinstaller(stage, home):
+    binary = stage / "sweep"
+    env = dict(HOME=str(home), TERM="dumb", PATH="/usr/bin:/bin", MO_NO_OPLOG="1")
+    root = home / "Library/Application Support/pyinstaller"
+    cache = root / "bincache00py311"
+    verify_clean.put(cache / "module.bin", b"fixture")
+    verify_clean.put(root / "hooks/user.py", b"private")
+    command = [binary, "quarantine", cache, "--apply"]
+    for exe in ("/fixture/pyinstaller", "/fixture/python3.13", "/fixture/PyPy3", ""):
+        result = subprocess.run(command, env=dict(env, FIXTURE_EXECUTABLE=exe), capture_output=True)
+        assert result.returncode and cache.is_dir(), result
+    subprocess.run(command, env=env, check=True, capture_output=True)
+    assert not cache.exists() and (root / "hooks/user.py").read_bytes() == b"private"
+    [receipt] = json.loads(subprocess.check_output([binary, "history", "--receipts", "--json"], env=env))
+    restore = [binary, "restore", receipt["receipt"], "--apply"]
+    result = subprocess.run(restore, env=dict(env, FIXTURE_EXECUTABLE="/fixture/Python"), capture_output=True)
+    assert result.returncode and not cache.exists()
+    subprocess.run(restore, env=env, check=True, capture_output=True)
+    assert (cache / "module.bin").read_bytes() == b"fixture"
+
+
 if __name__ == "__main__":
     if sys.platform != "darwin" or not os.geteuid():
         raise SystemExit("Run as a non-root macOS user")
@@ -146,4 +167,5 @@ if __name__ == "__main__":
         check(stage, home)
         (home / "busy").unlink()
         check_browser(stage, home)
-    print("Browser caches, DeviceSupport retention, restore and synthetic activity guards passed")
+        check_pyinstaller(stage, home)
+    print("PyInstaller and browser caches, DeviceSupport retention, restore and synthetic activity guards passed")
