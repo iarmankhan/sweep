@@ -51,7 +51,13 @@ def verify_installer_index(home):
                 archive.writestr(str(i), b"")
             archive.writestr("Bundle.app/Contents/Info.plist", b"fixture")
     (nested / "disk.ISO").write_bytes(b"fixture")
-    (downloads / "bad.zip").write_bytes(b"bad")
+    damaged = downloads / "bad.zip"
+    with zipfile.ZipFile(damaged, "w") as archive:
+        archive.writestr("Setup.app/Contents/Info.plist", b"fixture")
+        archive.writestr("readme", b"notes")
+    raw = bytearray(damaged.read_bytes())
+    raw[raw.rindex(b"PK\x01\x02")] = 0
+    damaged.write_bytes(raw)
     (downloads / "alias.zip").symlink_to(downloads / "app [1].zip")
 
     def candidates():

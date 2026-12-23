@@ -27,6 +27,13 @@ int32_t sweep_slim_open(uint64_t dir, const uint8_t *name, size_t len) {
         close(fd);
         return -1;
     }
+#ifdef __APPLE__
+    // Reading file data would materialize an evicted cloud placeholder.
+    if (st.st_flags & SF_DATALESS) {
+        close(fd);
+        return -1;
+    }
+#endif
     return fd;
 }
 

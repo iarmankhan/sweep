@@ -26,28 +26,32 @@ priv fn installer_zip(parent: u64, name: str, length: u64) -> bool needs { Direc
     if std.bytes.load_u32_le(tail, p+4) != 0 || entries == 65535 ||
         entries != std.bytes.load_u16_le(tail, p+8).to_u64() ||
         start + bytes != length-n+p || bytes < entries * 46 { return false }
-    let header = std.bytes.Bytes.zeroed(46)
-    let filename = std.bytes.Bytes.zeroed(65535)
-    let pos = start
+    if bytes == 0 || bytes > 8388608 { return false }
+    let index = std.bytes.Bytes.zeroed(bytes)
+    if Directory.slim_read(fd, start, mut index.slice_mut(0, bytes)) != bytes.to_i64() { return false }
+    let pos = 0u64
+    let found = false
     for i in 0..entries {
-        if i >= 50 { break }
-        if pos + 46 > start + bytes || Directory.slim_read(fd, pos, mut header.slice_mut(0, 46)) != 46 ||
-            std.bytes.load_u32_le(header, 0) != 0x02014b50 { return false }
-        let size = std.bytes.load_u16_le(header, 28).to_u64()
-        let next = pos + 46 + size + std.bytes.load_u16_le(header, 30).to_u64() + std.bytes.load_u16_le(header, 32).to_u64()
-        if size == 0 || next > start + bytes ||
-            Directory.slim_read(fd, pos+46, mut filename.slice_mut(0, size)) != size.to_i64() { return false }
+        if pos + 46 > bytes || std.bytes.load_u32_le(index, pos) != 0x02014b50 ||
+            std.bytes.load_u16_le(index, pos+34) != 0 ||
+            std.bytes.load_u32_le(index, pos+42).to_u64() + 30 > start { return false }
+        let size = std.bytes.load_u16_le(index, pos+28).to_u64()
+        let member_start = pos + 46
+        let next = member_start + size + std.bytes.load_u16_le(index, pos+30).to_u64() + std.bytes.load_u16_le(index, pos+32).to_u64()
+        if size == 0 || next > bytes { return false }
         pos = next
-        let member = try { std.text.from_utf8_slice(filename.view_range(0, size))? } catch {
+        if found || i >= 50 { continue }
+        let member = try { std.text.from_utf8_slice(index.view_range(member_start, member_start+size))? } catch {
             std.Malformed { .. } => { continue },
         }
         for part in member.split("/") {
             if part.ends_with(".app") || part.ends_with(".pkg") || part.ends_with(".dmg") || part.ends_with(".xip") {
-                return true
+                found = true
+                break
             }
         }
     }
-    false
+    found && pos == bytes
 }
 
 priv fn installer_file(parent: u64, name: str, size: u64) -> bool needs { Directory } {
