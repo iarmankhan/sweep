@@ -42,7 +42,7 @@ sweep scan "$PWD"
 
 Download a matching archive from [Releases](https://github.com/iarmankhan/sweep/releases) and verify its SHA-256 before extracting. Linux builds target Ubuntu 24.04 or compatible glibc. Apple silicon requires macOS 15+. Only platforms with a verified release artifact are listed in the release assets.
 
-To build from source, install [Blood](https://blood-lang.org/) 0.0.19 and a C compiler, then run `scripts/build-release.sh`. Install `git` and `lsof` for the cleanup checks. Run cleanup as your own user. Only a confirmed Touch ID policy change requires administrator access.
+To build from source, install [Blood](https://blood-lang.org/) 0.0.19 and a C compiler, then run `scripts/build-release.sh`. Install `git` and `lsof` for the cleanup checks. Run cleanup as your own user. Changing Touch ID policy requires administrator access. Some optional maintenance actions require existing sudo authorization.
 
 ## Try a reversible cleanup without touching your projects
 
@@ -128,6 +128,7 @@ python3 verify_clean.py
 python3 verify_external.py
 python3 verify_slim.py
 python3 verify_maintenance.py
+python3 verify_status.py
 cc scripts/verify-touchid.c -o .blood/verify-touchid && .blood/verify-touchid
 # The orphan fixture expects no system applications on the test host.
 if [ "$(uname)" = Linux ]; then python3 verify_orphans.py; fi
