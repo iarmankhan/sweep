@@ -51,6 +51,14 @@ def check_clean(home):
         home / ".sonar/cache": 29,
         home / ".cache/zig": 30,
         home / ".cache/bazel": 31,
+        caches / "Dew/fsCachedData": 35,
+        caches / "com.ardia.browser/Chromium/Profile p-12/Cache": 36,
+        support / "com.ardia.browser/Chromium/Default/GPUCache": 37,
+        caches / "Dia/User Data/Profile 2/Code Cache": 38,
+        support / "Dia/User Data/GPUPersistentCache": 39,
+        support / "Dia/User Data/Profile 2/DawnWebGPUCache": 40,
+        caches / "BrowserOS/Default/Cache": 41,
+        support / "BrowserOS/Crashpad/completed": 42,
     }
     package_caches = {home / ".npm/_prebuilds", home / ".tnpm/_cacache", home / ".tnpm/_logs",
                       caches / "pnpm/metadata", caches / "pnpm/metadata-v1.3"}
@@ -77,6 +85,12 @@ def check_clean(home):
         home / "Library/Application Support/Google/Chrome/Profile 1/Cookies",
         home / "Library/Application Support/Google/Chrome/Other/GPUCache/private",
         caches / "Microsoft Edge/Default/Bookmarks",
+        caches / "Dew/Accounts/identity", caches / "com.ardia.browser/org.sparkle-project.Sparkle/update",
+        support / "com.ardia.browser/Chromium/Default/Service Worker/CacheStorage/offline",
+        caches / "Dia/User Data/Profile 2/Cookies", support / "Dia/User Data/Profile 2/Extensions/app",
+        support / "Dia/User Data/Profile 2/GPUCache/kept", caches / "company.thebrowser.dia/Sparkle/update",
+        caches / "BrowserOS/Other/Cache/data", caches / "BrowserOS/Default/Local Storage/private",
+        support / "BrowserOS/Default/Service Worker/ScriptCache/extension",
         support / "Firefox/Profiles/alpha.default/logins.json",
         support / "Figma/DesktopProfile/1/IndexedDB/db",
         support / "Arc/User Data/Profile 2/Service Worker/ScriptCache/extension",
@@ -96,12 +110,15 @@ def check_clean(home):
     ]:
         put(path, b"private")
     (caches / "ms-playwright-mcp/mcp-linked/Default/GPUCache").symlink_to(home)
+    put(home / "unrelated/GPUCache/entry", b"private")
+    (support / "com.ardia.browser/Chromium/Profile p-13").symlink_to(home / "unrelated")
     (caches / "shortcut").symlink_to(home)
     put(home / "unrelated/cache2/document", b"private")
     (support / "Firefox/Profiles/linked").symlink_to(home / "unrelated")
     whitelist = home / ".config/mole/whitelist"
     put(whitelist, b"# mole_whitelist_format=2\nDS_STORE\nFINDER_METADATA\n"
                    b"~/Library/Caches/Keep/private\n$HOME/.npm/_cacache/*\n"
+                   b"~/Library/Application Support/Dia/User Data/Profile 2/GPUCache/kept\n"
                    b"${HOME}/Library/Caches/KeepPrefix*\n~/.hex/cache/keep\n")
     (sandbox / "alias").symlink_to(group)
     with whitelist.open("ab") as rules:
@@ -133,7 +150,8 @@ def check_clean(home):
     if sys.platform == "darwin":
         checked.update(editors)
     assert eligible == checked, eligible
-    for target in [caches / "pnpm/dlx", caches / "pnpm/metadata-v1.3-copy", home / ".tnpm/_npx",
+    for target in [caches / "BrowserOS/Default/Cache", support / "Dia/User Data/GPUPersistentCache",
+                   caches / "pnpm/dlx", caches / "pnpm/metadata-v1.3-copy", home / ".tnpm/_npx",
                    home / ".sonar", home / ".sonar/ssl", home / ".github/cache", home / ".hex/cache",
                    caches / "Codex/Default/Cache", support / "t3code-v2/Partitions/t3code-preview-demo/Cache",
                    home / ".kube/cache", home / ".kube/cache/oidc-login", caches / "pdm/packages",
@@ -165,6 +183,13 @@ def check_clean(home):
     refused = subprocess.run([BIN, "quarantine", pip, "--apply"], env=guarded, capture_output=True)
     assert refused.returncode and b"developer tool home" in refused.stderr and pip.is_dir()
     alias.unlink()
+    lock = support / "BrowserOS/SingletonLock"
+    lock.symlink_to("missing")
+    protected = snapshot(home)
+    locked = json.loads(subprocess.check_output([BIN, "clean", "-n", "--json"], env=env))
+    assert not locked["errors"] and not any("BrowserOS/" in row["path"] for row in locked["items"])
+    assert snapshot(home) == protected
+    lock.unlink()
     browser = support / "Chromium"
     browser.symlink_to(home)
     partial = subprocess.run([BIN, "clean", "-n", "--json"], env=env, capture_output=True)

@@ -14,7 +14,8 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: verify-${{ github.ref }}
+  # Preserve verification of each main commit while Apple runners queue.
+  group: verify-${{ github.ref }}-${{ github.ref == 'refs/heads/main' && github.sha || 'latest' }}
   cancel-in-progress: true
 jobs:
   inventory:

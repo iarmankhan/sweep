@@ -45,7 +45,7 @@ priv fn installer_status(report: Report, deadline: u64) -> u8 needs { Directory,
 // Read the ZIP index and matching local headers through one descriptor. Never extract
 // a member or pass a user-supplied filename through a shell or glob parser.
 priv fn installer_zip(parent: u64, name: str, length: u64, stamp: Vec<u64>) -> bool needs { Directory } {
-    if length < 22 || length > 4294967295 { return false }
+    if length < 22 || length > 9223372036854775807 { return false }
     let fd = Directory.installer_archive(parent, name, stamp)
     if fd < 0 { return false }
     defer Directory.slim_close(fd)
@@ -63,25 +63,30 @@ priv fn installer_zip(parent: u64, name: str, length: u64, stamp: Vec<u64>) -> b
     let entries = std.bytes.load_u16_le(tail, p+10).to_u64()
     let bytes = std.bytes.load_u32_le(tail, p+12).to_u64()
     let start = std.bytes.load_u32_le(tail, p+16).to_u64()
-    // Refuse multi-volume, ZIP64 and malformed indexes.
-    if std.bytes.load_u32_le(tail, p+4) != 0 || entries == 65535 ||
-        entries != std.bytes.load_u16_le(tail, p+8).to_u64() ||
-        start + bytes != length-n+p || bytes < entries * 46 { return false }
-    if bytes == 0 || bytes > 8388608 { return false }
+    let end = length-n+p
+    if std.bytes.load_u32_le(tail, p+4) != 0 || entries != std.bytes.load_u16_le(tail, p+8).to_u64() { return false }
+    if start + bytes != end {
+        let .Some(info) = zip64_index(fd, end, entries, bytes, start) else { return false }
+        entries = info.entries
+        bytes = info.bytes
+        start = info.start
+    }
+    if bytes == 0 || bytes > 8388608 || entries > bytes / 46 { return false }
     let index = std.bytes.Bytes.zeroed(bytes)
     if Directory.slim_read(fd, start, mut index.slice_mut(0, bytes)) != bytes.to_i64() { return false }
     let pos = 0u64
     let found = false
     for i in 0..entries {
-        if pos + 46 > bytes || std.bytes.load_u32_le(index, pos) != 0x02014b50 ||
-            std.bytes.load_u16_le(index, pos+34) != 0 ||
-            std.bytes.load_u32_le(index, pos+42).to_u64() + 30 > start { return false }
+        if pos + 46 > bytes || std.bytes.load_u32_le(index, pos) != 0x02014b50 { return false }
         let size = std.bytes.load_u16_le(index, pos+28).to_u64()
         let member_start = pos + 46
-        let next = member_start + size + std.bytes.load_u16_le(index, pos+30).to_u64() + std.bytes.load_u16_le(index, pos+32).to_u64()
+        let extra_end = member_start + size + std.bytes.load_u16_le(index, pos+30).to_u64()
+        let next = extra_end + std.bytes.load_u16_le(index, pos+32).to_u64()
         if size == 0 || next > bytes { return false }
-        let offset = std.bytes.load_u32_le(index, pos+42).to_u64()
-        let compressed = std.bytes.load_u32_le(index, pos+20).to_u64()
+        let .Some(info) = zip64_member(index, pos, member_start+size, extra_end) else { return false }
+        let offset = info.offset
+        let compressed = info.compressed
+        if offset > start || start-offset < 30 || compressed > start-offset-30 { return false }
         pos = next
         if found || i >= 50 { continue }
         let member = try { std.text.from_utf8_slice(index.view_range(member_start, member_start+size))? } catch {

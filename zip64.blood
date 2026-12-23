@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+@derive(Copy)
+priv struct ZipIndex { entries: u64, bytes: u64, start: u64 }
+
+// Accept single-disk ZIP64 with the standard fixed-size end record. The
+// locator must identify the record immediately before it. Every classic
+// field must either match or be saturated.
+priv fn zip64_index(fd: i32, end: u64, count: u64, size: u64, offset: u64) -> Option<ZipIndex> needs { Directory } {
+    if end < 76 { return .None }
+    let buf = std.bytes.Bytes.zeroed(76)
+    if Directory.slim_read(fd, end-76, mut buf.slice_mut(0, 76)) != 76 ||
+       std.bytes.load_u32_le(buf, 56) != 0x07064b50 ||
+       std.bytes.load_u32_le(buf, 60) != 0 ||
+       std.bytes.load_u64_le(buf, 64) != end-76 ||
+       std.bytes.load_u32_le(buf, 72) != 1 ||
+       std.bytes.load_u32_le(buf, 0) != 0x06064b50 ||
+       std.bytes.load_u64_le(buf, 4) != 44 ||
+       std.bytes.load_u64_le(buf, 16) != 0 { return .None }
+    let entries = std.bytes.load_u64_le(buf, 32)
+    let bytes = std.bytes.load_u64_le(buf, 40)
+    let start = std.bytes.load_u64_le(buf, 48)
+    if entries != std.bytes.load_u64_le(buf, 24) ||
+       (count != 65535 && count != entries) || (size != 4294967295 && size != bytes) ||
+       (offset != 4294967295 && offset != start) ||
+       start > end-76 || bytes != end-76-start { return .None }
+    .Some(ZipIndex { entries, bytes, start })
+}
+
+// ZIP64 includes only the fields whose classic values are saturated, in
+// uncompressed size, compressed size, local header offset, disk order.
+@derive(Copy)
+priv struct ZipMember { offset: u64, compressed: u64 }
+
+priv fn zip64_member(index: std.bytes.Bytes, pos: u64, first: u64, end: u64) -> Option<ZipMember> {
+    let offset = std.bytes.load_u32_le(index, pos+42).to_u64()
+    let compressed = std.bytes.load_u32_le(index, pos+20).to_u64()
+    let large = std.bytes.load_u32_le(index, pos+24) == 4294967295
+    let disk = std.bytes.load_u16_le(index, pos+34)
+    if disk != 0 && disk != 65535 { return .None }
+    let required = large || offset == 4294967295 || compressed == 4294967295 || disk == 65535
+    let seen = false
+    let cursor = first
+    while cursor+4 <= end {
+        let kind = std.bytes.load_u16_le(index, cursor)
+        let next = cursor + 4 + std.bytes.load_u16_le(index, cursor+2).to_u64()
+        if next > end { return .None }
+        if kind == 1 {
+            if seen { return .None }
+            seen = true
+            cursor += 4
+            if large { cursor += 8 }
+            if compressed == 4294967295 {
+                if cursor+8 > next { return .None }
+                compressed = std.bytes.load_u64_le(index, cursor)
+                cursor += 8
+            }
+            if offset == 4294967295 {
+                if cursor+8 > next { return .None }
+                offset = std.bytes.load_u64_le(index, cursor)
+                cursor += 8
+            }
+            if disk == 65535 {
+                if cursor+4 > next || std.bytes.load_u32_le(index, cursor) != 0 { return .None }
+                cursor += 4
+            }
+            if cursor != next { return .None }
+        }
+        cursor = next
+    }
+    if cursor != end || required != seen { return .None }
+    .Some(ZipMember { offset, compressed })
+}

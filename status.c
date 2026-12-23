@@ -3,6 +3,7 @@
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE 1
 #include <CoreFoundation/CoreFoundation.h>
+#include <CoreGraphics/CoreGraphics.h>
 #include <SystemConfiguration/SystemConfiguration.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/ps/IOPowerSources.h>
@@ -46,6 +47,26 @@ enum { PHYSICAL = COUNTERS, PERFORMANCE, EFFICIENCY, LOAD_ONE, LOAD_FIVE, LOAD_F
        MINUTES_LEFT, CYCLES, CAPACITY, BAT_TEMP, ADAPTER_W, SYSTEM_MW,
        BAT_DISCHARGE_MW, BAT_CHARGE_MW, SAMPLED_CORES, TICK_HZ, GPU_SEEN, GPU_BUSY, GPU_CORES, GPU_BYTES,
        CORE_BASE = 40, MAX_CORES = 512, EXTENDED = CORE_BASE + 2 * MAX_CORES };
+
+// Read active modes only. A display name or a supported mode can advertise
+// a rate the user isn't running. Zero also covers variable or unknown modes.
+uint64_t sweep_refresh_rate(void) {
+    uint64_t best = 0;
+#ifdef __APPLE__
+    CGDirectDisplayID displays[32];
+    uint32_t count = 0;
+    if (CGGetActiveDisplayList(32, displays, &count) != kCGErrorSuccess || count > 32) return 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        CGDisplayModeRef mode = CGDisplayCopyDisplayMode(displays[i]);
+        if (!mode) continue;
+        double hz = CGDisplayModeGetRefreshRate(mode);
+        CGDisplayModeRelease(mode);
+        // Mole truncates fractional Hz and ignores readings at or above 500.
+        if (hz >= 1 && hz < 500 && (uint64_t)hz > best) best = (uint64_t)hz;
+    }
+#endif
+    return best;
+}
 
 // Look up the IPv4 default locally, without probing a remote host.
 #ifdef __APPLE__

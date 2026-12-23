@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import zipfile
+from unittest.mock import patch
 
 BINARY = Path(sys.argv[1] if len(sys.argv) > 1 else Path(__file__).with_name("sweep")).resolve()
 
@@ -143,6 +144,15 @@ def verify_installer_index(home):
         out = subprocess.check_output([BINARY, "installer", "-n", "--json"], env=env)
         return {Path(row["path"]).name for row in json.loads(out)["items"]}
 
+    # Force real ZIP64 sizes and offsets without writing a multi-GB archive.
+    large = downloads / "large.zip"
+    with patch.object(zipfile, "ZIP64_LIMIT", 10), zipfile.ZipFile(large, "w") as archive:
+        archive.writestr("readme", b"hi")
+        archive.writestr("Setup.app/Contents/Info.plist", b"x" * 30)
+    assert candidates() == {"app [1].zip", "disk.ISO", "large.zip"}
+    invalid = bytearray(large.read_bytes())
+    invalid[invalid.rindex(b"PK\x06\x07") + 8] ^= 1
+    large.write_bytes(invalid)
     assert candidates() == {"app [1].zip", "disk.ISO"}
     if os.geteuid() != 0:
         # A privacy-protected default location cannot suppress accessible

@@ -128,6 +128,15 @@ def check(root):
     assert [f["name"] for f in result["large_files"]] == ["old.bin", "second.bin"]
     assert next(e for e in result["entries"] if e["name"] == "old.bin")["last_access"] == "2023-11-14T22:13:20Z"
 
+    # Scanning the cache directly still folds custom subdirectories into
+    # their totals. A loose archive remains an individual suggestion.
+    npm = root / ".npm"
+    put(npm / "registry/data.bin", b"a" * (1 << 20))
+    put(npm / "loose.bin", b"b" * (1 << 20))
+    cache = json.loads(subprocess.check_output([BIN, "analyze", "--json", "missing/../.npm"], cwd=root))
+    assert cache["path"] == str(npm) and cache["total_files"] == 2
+    assert [f["name"] for f in cache["large_files"]] == ["loose.bin"]
+
     # A lossy argv conversion would silently scan the wrong directory.
     replacement = root / "\ufffd"
     replacement.mkdir()
@@ -544,7 +553,7 @@ def compare_analyzer(reference, home):
         env = dict(HOME=str(home), PATH="/usr/bin:/bin")
         if bulk is not None:
             env["SWEEP_ANALYZE_BULK"] = str(bulk)
-        proc = subprocess.run([*command, "--json", root, missing, root / "sources"],
+        proc = subprocess.run([*command, "--json", root, missing, root / "absent/../sources"],
                               env=env,
                               capture_output=True, timeout=30)
         assert proc.returncode == 1, (command, proc.stderr)

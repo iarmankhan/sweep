@@ -261,6 +261,7 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
     let deadline = Directory.clock_ms() + 1000
     let external = Directory.volume_info(dir, deadline, mut volume.slice_mut(0, 2240))
     let extra = other_volumes(sample_text(volume, 1024, 1024), [], deadline)
+    let hz = Directory.refresh_rate()
     let refresh_extra = Directory.clock_ms() + 5000
     let refresh_volume = Directory.clock_ms() + 120000
     let history = TrafficHistory {}
@@ -304,6 +305,7 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
         let batteries = sample_batteries(v, sample_text(text, 704, 128))
         if now >= refresh_volume {
             external = Directory.volume_info(dir, now + 1000, mut volume.slice_mut(0, 2240))
+            hz = Directory.refresh_rate()
             refresh_volume = now + 120000
             extra = []
             refresh_extra = 0
@@ -340,6 +342,7 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
             process_stale: stale || processes.at.is_empty(), zombie_count: processes.zombies,
             zombie_parents: processes.parents.clone(), zombie_parents_complete: processes.complete,
             hardware: HardwareInfo { model: sample_text(text, 448, 128), cpu_model: sample_text(text, 576, 128),
+                refresh_rate: if hz == 0 { "" } else { "${hz}Hz" },
                 total_ram: display_size(v[3]).replace("iB", "B"), disk_size: display_size(sizes[0]).replace("iB", "B"), os_version: os.trim() },
             cpu: move cpu, gpu: move gpu,
             memory: MemoryInfo { total: v[3], used: v[3] - v[4], available: v[4], used_percent: ram,

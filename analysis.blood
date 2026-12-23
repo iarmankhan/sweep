@@ -116,7 +116,11 @@ priv fn folded_directory(parent: str, name: str) -> bool {
         "Mobile Documents" | ".docker" | ".containerd" | "Pods" | "DerivedData" | ".build" | "xcuserdata" |
         "Carthage" | ".dart_tool" | ".angular" | ".svelte-kit" | ".astro" | ".solid" | ".mysql" |
         ".postgres" | "mongodb" | ".terraform" | ".vagrant" | "tmp" | "temp" => true,
-        _ => (parent.contains("/.npm/") || parent.contains("/.tnpm/")) && (name.len() == 1 || basename(parent).starts_with("_")),
+        // An explicit npm cache root has no trailing slash. Fold its
+        // immediate directories even when they have nonstandard names.
+        _ => parent.ends_with("/.npm") || parent.ends_with("/.tnpm") ||
+            ((parent.contains("/.npm/") || parent.contains("/.tnpm/")) &&
+             (name.len() == 1 || basename(parent).starts_with("_"))),
     }
 }
 
@@ -361,8 +365,8 @@ priv fn analyze_overview(json: bool, debug: bool, preview: bool) -> u8 needs { D
     if report.errors == 0 { 0 } else { 1 }
 }
 
-priv fn target_error(raw: str, root: str) -> str needs { Directory } {
-    if Directory.probe(raw) == 0 { return "stat ${root}: no such file or directory" }
+priv fn target_error(root: str) -> str needs { Directory } {
+    if Directory.probe(root) == 0 { return "stat ${root}: no such file or directory" }
     let leaf = basename(root)
     let parent = Directory.open(0, root[..root.len()-leaf.len()])
     if parent != 0 {
@@ -383,9 +387,11 @@ priv fn analyze(words: Vec<str>, json: bool, debug: bool, preview: bool) -> u8 n
     let code: u8 = 0
     for raw in roots {
         let root = std.path.normalize(if raw.starts_with("/") { raw.clone() } else { join(std.sys.Fs.resolve(".")?, raw) })
-        let dir = Directory.open(0, raw)
+        // Mole applies filepath.Abs before stat. Open the exact path we
+        // report, including when a missing component was cancelled by "..".
+        let dir = Directory.open(0, root)
         if dir == 0 {
-            let error = target_error(raw, root)
+            let error = target_error(root)
             if !json || roots.len() == 1 {
                 std.sys.Stdio.eprintln("failed to scan directory: ${terminal_path(error)}")
                 return 1
