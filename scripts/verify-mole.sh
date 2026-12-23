@@ -30,5 +30,13 @@ bats --formatter tap --filter "$history_filter" "$work/tests/history.bats"
 bats --formatter tap --filter '^(MOLE_DRY_RUN enables the complete clean preview|mo clean rejects removed cleanup selection flags)' "$work/tests/clean_core.bats"
 
 shell_filter='^(completion (bash |zsh |fish (generates|includes|completes|confirmation)|accepts its shell operand|confirmation cancels|--dry-run previews|script handles invalid|subcommand supports|auto-install does not mistake)|bash analyze completion)'
-if [[ -x /bin/zsh ]]; then shell_filter="$shell_filter|^zsh analyze completion"; fi
+if [[ -x /bin/zsh ]]; then
+    # Hosted Linux runners have shared site functions. Use only the bundled
+    # system functions so the unchanged PTY test can run with compaudit on.
+    if [[ $(uname -s) == Linux ]]; then
+        FPATH=$(/bin/zsh -f -c 'print -r -- ${(j.:.)${(M)fpath:#/usr/share/zsh/*}}')
+        export FPATH
+    fi
+    shell_filter="$shell_filter|^zsh analyze completion"
+fi
 bats --formatter tap --filter "$shell_filter" "$work/tests/completion.bats"
