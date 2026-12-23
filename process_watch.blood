@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Adapted from Mole e1180cc cmd/status/process_watch.go.
+namespace sweep
+
+@derive(std.Json)
+priv struct ProcessWatchConfig {
+    enabled: bool = true, cpu_threshold: f64 = 100.0, window: str = "5m0s",
+}
+
+@derive(std.Json)
+priv struct ProcessAlert {
+    pid: u64, name: str, cpu: f64, threshold: f64, window: str, triggered_at: str, status: str = "active",
+}
+
+priv struct CpuTrack { since: u64, triggered: str = "" }
+
+priv struct ProcessWatcher {
+    config: ProcessWatchConfig, window_ms: u64,
+    tracks: Map<str, CpuTrack> = Map.new<str, CpuTrack>(), alerts: Vec<ProcessAlert> = [],
+}
+
+// Evaluate every valid sampled row before clipping the displayed rankings.
+// Replace the map each sample so exited processes and below-threshold dips
+// release their state. The sampler bounds the map to at most 4096 identities.
+priv fn update_process_watch(mut watcher: ProcessWatcher, now: u64, time: str,
+                             rows: Vec<ProcessInfo>, unavailable: Set<u64>) {
+    if !watcher.config.enabled { return }
+    let next = Map.new<str, CpuTrack>()
+    let alerts: Vec<ProcessAlert> = []
+    for row in rows {
+        if row.pid == 0 || row.cpu < watcher.config.cpu_threshold || unavailable.contains(row.pid) { continue }
+        // Sweep never reads command arguments. Use the same short executable
+        // label as the dashboard, plus both PIDs, to detect identity changes.
+        let key = "${row.pid}:${row.ppid}:${row.name}"
+        let track = watcher.tracks.lookup(key) ?? CpuTrack { since: now }
+        if now >= track.since && now - track.since >= watcher.window_ms {
+            if track.triggered.is_empty() { track.triggered = time.clone() }
+            alerts.push(ProcessAlert { pid: row.pid, name: row.name.clone(), cpu: row.cpu,
+                threshold: watcher.config.cpu_threshold, window: watcher.config.window.clone(),
+                triggered_at: track.triggered.clone() })
+        }
+        next.insert(move key, move track)
+    }
+    alerts.sort_by { (a: ProcessAlert, b: ProcessAlert) -> Ordering =>
+        if a.triggered_at != b.triggered_at { a.triggered_at.cmp(b.triggered_at) }
+        else if a.cpu > b.cpu { .Less } else if a.cpu < b.cpu { .Greater } else { a.pid.cmp(b.pid) }
+    }
+    watcher.tracks = move next
+    watcher.alerts = move alerts
+}
+
+priv fn cpu_alert_bar(alerts: Option<Vec<ProcessAlert>>, stale: bool) -> str {
+    let .Some(rows) = alerts else { return "" }
+    if rows.is_empty() { return "" }
+    let first = rows[0]
+    let prefix = if stale { "LAST ALERT" } else { "ALERT" }
+    let more = if rows.len() > 1 { " · +${rows.len()-1} more" } else { "" }
+    "\n${prefix}  ${first.name} (${first.pid}) at ${first.cpu}% for ${first.window} (threshold ${first.threshold}%)${more}"
+}
+
+// Mole uses time.Duration.String in both JSON objects. Sweep samples a
+// monotonic millisecond clock, so smaller windows cannot be represented.
+priv fn window_text(ms: u64) -> str {
+    if ms < 1000 { return "${ms}ms" }
+    let hours = if ms >= 3600000 { "${ms/3600000}h" } else { "" }
+    let minutes = if ms >= 60000 { "${ms/60000%60}m" } else { "" }
+    let fraction = ms % 1000
+    let tail = if fraction == 0 { "" } else {
+        let digits = "${1000+fraction}"
+        let end = if fraction%100 == 0 { 2u64 } else if fraction%10 == 0 { 3u64 } else { 4u64 }
+        ".${digits[1..end]}"
+    }
+    "${hours}${minutes}${ms/1000%60}${tail}s"
+}
+
+priv fn cpu_window(raw: str) -> u64 {
+    let at = if raw.starts_with("+") { 1u64 } else { 0u64 }
+    let total = 0u64
+    let limit = 9223372036854u64
+    while at < raw.len() {
+        let start = at
+        while at < raw.len() && raw.byte(at) >= 48 && raw.byte(at) <= 57 { at += 1 }
+        let whole = if start == at { 0u64 } else {
+            try { std.num.parse_u64(raw[start..at])? } catch {
+                std.Malformed { .. } => { return 0 }, std.Overflow { .. } => { return 0 },
+            }
+        }
+        let digits = at - start
+        let fraction = 0u64
+        let divisor = 1u64
+        if at < raw.len() && raw.byte(at) == 46 {
+            at += 1
+            while at < raw.len() && raw.byte(at) >= 48 && raw.byte(at) <= 57 {
+                let digit = raw.byte(at).to_u64() - 48
+                if divisor < 1000000000 { fraction = fraction * 10 + digit; divisor *= 10 }
+                else if digit != 0 { return 0 }
+                digits += 1
+                at += 1
+            }
+        }
+        if digits == 0 || at == raw.len() { return 0 }
+        let unit = raw[at..]
+        let factor = if unit.starts_with("ms") { at += 2; 1u64 }
+            else if unit.starts_with("s") { at += 1; 1000u64 }
+            else if unit.starts_with("m") { at += 1; 60000u64 }
+            else if unit.starts_with("h") { at += 1; 3600000u64 }
+            else { return 0 }
+        // Never shorten the requested window by rounding down a float.
+        if whole > limit / factor || fraction * factor % divisor != 0 { return 0 }
+        total += whole * factor + fraction * factor / divisor
+        if total > limit { return 0 }
+    }
+    total
+}
+
+priv fn set_cpu_watch(mut config: ProcessWatchConfig, flag: str, raw: str) -> bool {
+    if raw.is_empty() { return false }
+    match flag {
+        "proc-cpu-alerts" => {
+            let .Some(value) = helper_bool(raw) else { return false }
+            config.enabled = value
+        },
+        "proc-cpu-threshold" => {
+            let threshold = try { std.num.parse_f64(raw)? } catch { std.Malformed { .. } => { return false }, }
+            if !(threshold >= 0.0 && threshold - threshold == 0.0) { return false }
+            config.cpu_threshold = threshold
+        },
+        "proc-cpu-window" => {
+            let ms = cpu_window(raw)
+            if ms == 0 { return false }
+            config.window = window_text(ms)
+        },
+        _ => { return false },
+    }
+    true
+}
+
+// Mole TestProcessWatcherTriggersAfterContinuousWindow, ResetsWhenUsageDrops
+// and ResetsOnPIDReuse.
+test "process alerts require an uninterrupted window and expire on a changed identity" {
+    let watcher = ProcessWatcher { config: ProcessWatchConfig {}, window_ms: 300000 }
+    let unavailable = Set.new<u64>()
+    let rows: Vec<ProcessInfo> = [ProcessInfo { pid: 42, ppid: 1, name: "stress", cpu: 140.0, memory: 0.0, memory_bytes: 0 }]
+    update_process_watch(mut watcher, 0, "start", rows, unavailable)
+    update_process_watch(mut watcher, 240000, "early", rows, unavailable)
+    assert watcher.alerts.is_empty()
+    rows[0].cpu = 100.0
+    update_process_watch(mut watcher, 300000, "trigger", rows, unavailable)
+    assert watcher.alerts.len() == 1 && watcher.alerts[0].status == "active"
+    update_process_watch(mut watcher, 310000, "later", rows, unavailable)
+    assert watcher.alerts[0].triggered_at == "trigger"
+    assert cpu_alert_bar(.Some(watcher.alerts.clone()), true).contains("LAST ALERT  stress (42)")
+    rows[0].cpu = 30.0
+    update_process_watch(mut watcher, 320000, "dip", rows, unavailable)
+    assert watcher.alerts.is_empty()
+    rows[0].cpu = 140.0
+    update_process_watch(mut watcher, 600000, "resume", rows, unavailable)
+    assert watcher.alerts.is_empty()
+    update_process_watch(mut watcher, 900000, "again", rows, unavailable)
+    assert watcher.alerts.len() == 1
+    rows[0].ppid = 99
+    rows[0].name = "node"
+    update_process_watch(mut watcher, 960000, "reused", rows, unavailable)
+    assert watcher.alerts.is_empty()
+    update_process_watch(mut watcher, 1260000, "node", rows, unavailable)
+    assert watcher.alerts.len() == 1 && watcher.alerts[0].name == "node"
+    let _ = unavailable.insert(42)
+    update_process_watch(mut watcher, 1300000, "partial", rows, unavailable)
+    assert watcher.alerts.is_empty()
+}

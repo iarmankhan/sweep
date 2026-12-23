@@ -18,7 +18,7 @@ priv fn completion(shell: str, install: bool, preview: bool) -> u8 needs { std.s
         "            analyze|analyse) choices='--json --help -h --debug' ;;",
         "            history) choices='--json --limit --help -h --receipts' ;;",
         "            purge) choices='--paths --dry-run -n --yes --include-empty --debug --help -h --json --permanent' ;;",
-        "            status) choices='--json --watch --ndjson --interval --help' ;;",
+        "            status) choices='--json --watch --ndjson --interval --proc-cpu-alerts=false --proc-cpu-threshold --proc-cpu-window --help' ;;",
         "            uninstall) choices='--list --with-data --keep-data --permanent --dry-run -n --json --help' ;;",
         "            optimize|optimise) choices='--whitelist --dry-run -n --debug --help' ;;",
         "            update) choices='--force -f --dry-run -n --help' ;;",
@@ -77,7 +77,7 @@ priv fn completion(shell: str, install: bool, preview: bool) -> u8 needs { std.s
         "        update) _arguments '--force[Use Homebrew upgrade]' '-f[Use Homebrew upgrade]' '--dry-run[Preview]' ;;",
         "        remove) _arguments '--dry-run[Preview]' ;;",
         "        touchid) _values action status enable disable ;;",
-        "        status) _arguments '--json[JSON]' '--watch[Stream]' '--interval[Refresh interval]:duration:' ;;",
+        "        status) _arguments '--json[JSON]' '--watch[Stream]' '--interval[Refresh interval]:duration:' '--proc-cpu-alerts=false[Disable CPU alerts]' '--proc-cpu-threshold[CPU threshold]:percent:' '--proc-cpu-window[CPU alert window]:duration:' ;;",
         "        uninstall) _arguments '--list[Show bundles]' '--permanent[Irreversible removal]' '--keep-data[Retain personal data]' '--with-data[Select personal data]' '--dry-run[Preview]' '*:bundle:_files -/' ;;",
         "        *) _arguments '--help[Show help]' '--debug[Diagnostics]' '*:path:_files' ;;",
         "    esac",
@@ -138,7 +138,7 @@ priv fn fish_completion() -> Vec<str> {
     for cmd in ["mole", "mo", "sweep"] {
         lines.push("complete -f -c ${cmd} -n '__fish_mole_no_subcommand' -a '${NAMES}'")
         for group in ["clean:dry-run,external,whitelist,debug", "purge:paths,include-empty,yes,permanent,dry-run", "history:limit,json,receipts",
-                      "analyze analyse:json", "update:force,dry-run", "remove:dry-run", "uninstall:list,with-data,keep-data,permanent,dry-run", "status:json,interval,watch,ndjson"] {
+                      "analyze analyse:json", "update:force,dry-run", "remove:dry-run", "uninstall:list,with-data,keep-data,permanent,dry-run", "status:json,interval,watch,ndjson,proc-cpu-alerts,proc-cpu-threshold,proc-cpu-window"] {
             let pair = group.split(":")
             for flag in pair[1].split(",") {
                 if flag == "yes" {
@@ -146,7 +146,7 @@ priv fn fish_completion() -> Vec<str> {
                     continue
                 }
                 let extra = if flag == "external" { " -r -a '(__fish_complete_directories)'" }
-                    else if flag == "limit" || flag == "interval" { " -r" } else { "" }
+                    else if flag == "limit" || flag == "interval" || flag == "proc-cpu-threshold" || flag == "proc-cpu-window" { " -r" } else { "" }
                 lines.push("complete -f -c ${cmd} -n '__fish_seen_subcommand_from ${pair[0]}' -l ${flag}${extra}")
             }
         }

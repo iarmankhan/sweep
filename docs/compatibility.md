@@ -18,6 +18,12 @@ After building from source, run these commands from the checkout. The parenthese
 )
 ```
 
+## Changes after RC 14
+
+- `status --watch --proc-cpu-threshold 100 --proc-cpu-window 5m` reports sustained CPU use in `process_alerts`. Use `--proc-cpu-alerts=false` to disable alerts. A stale sample shows the last known alerts until a fresh reading arrives. The tracker uses PID, parent PID and short name to avoid collecting command arguments. Durations must resolve to whole milliseconds.
+- `clean -n` lists top-level Trash entries for review. A protected path inside Trash suppresses this scan, as in Mole. Sweep skips links and mounted filesystems and omits deleted filenames from the saved report. It never empties Trash.
+- History now reads operation logs larger than 16 MiB, including sessions split across a rotation.
+
 ## Changes after RC 13
 
 - Text previews with `clean -n` show up to three stale third-party login items. Sweep checks simple LaunchAgent jobs for missing or non-executable app programs. It skips linked targets and unfamiliar plist formats. These warnings never contribute to cleanup totals or selections.

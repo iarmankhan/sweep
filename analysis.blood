@@ -135,7 +135,8 @@ priv fn skip_analysis_dir(path: str, name: str) -> bool {
 priv fn analysis_walk(dir: u64, path: str, device: u64, depth: u64, track_large: bool, mut scan: AnalysisScan, mut report: Report) -> u64 needs { Directory } {
     let buf = std.bytes.Bytes.zeroed(1024)
     let meta: Vec<u64> = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
-    let trash = report.mode == "trash_size"
+    let preview_trash = report.mode == "trash_preview"
+    let trash = preview_trash || report.mode == "trash_size"
     let browser_files = depth == 0 && report.mode == "browse" && scan.details && basename(path) == "Downloads"
     let fields = if browser_files { 16u64 } else if scan.details { 11u64 } else { 2u64 }
     // Every recursive walk owns its cursor. Keep the top-level and
@@ -221,6 +222,11 @@ priv fn analysis_walk(dir: u64, path: str, device: u64, depth: u64, track_large:
             }
         }
         if total > 18446744073709551615u64 - size { report.errors += 1; break }
+        if depth == 0 && preview_trash {
+            if report.items.len() >= 5000 { report.errors += 1; break }
+            report.items.push(Item { path: join(path, name), bytes: size, is_dir: meta[0] == 2,
+                partial: errors != report.errors, review_only: true })
+        }
         if depth == 0 && (scan.explicit || report.mode == "browse") {
             let partial = errors != report.errors
             if browser_files && meta[15] == 1 && meta[10] == 0 && meta[8] == device && download_candidate(name) {

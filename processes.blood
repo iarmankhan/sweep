@@ -52,7 +52,7 @@ priv fn rank_processes(move rows: Vec<ProcessInfo>, children: Vec<u64>, unavaila
     }
 }
 
-priv fn sample_processes(now: u64, time: str, ram: u64) -> ProcessSample needs { Directory } {
+priv fn sample_processes(now: u64, time: str, ram: u64, mut watcher: ProcessWatcher) -> ProcessSample needs { Directory } {
     let sample = ProcessSample { refresh: now + 1000 }
     let data: Vec<u64> = []
     for _ in 0..20480 { data.push(0) }
@@ -71,6 +71,7 @@ priv fn sample_processes(now: u64, time: str, ram: u64) -> ProcessSample needs {
         rows.push(ProcessInfo { pid: data[at], ppid: parent, name: sample_text(text, i*32, 32),
             cpu: data[at+3].to_f64()/10.0, memory: percent(rss, ram), memory_bytes: rss })
     }
+    update_process_watch(mut watcher, now, time, rows, unavailable)
     rank_processes(move rows, children, unavailable, mut sample)
     sample.at = time.clone()
     sample

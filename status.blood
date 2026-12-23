@@ -48,6 +48,7 @@ priv struct Metrics {
     cpu: CpuInfo, gpu: Vec<GpuInfo>, memory: MemoryInfo, disks: Vec<DiskInfo>, hardware: HardwareInfo,
     batteries: Vec<BatteryInfo>, thermal: ThermalInfo, network_history: TrafficHistory,
     health_score: u64, health_score_msg: str,
+    process_watch: ProcessWatchConfig = ProcessWatchConfig {}, process_alerts: Option<Vec<ProcessAlert>> = .None,
     top_processes: Vec<ProcessInfo>, process_collected_at: str, process_stale: bool,
     zombie_count: Option<u64>, zombie_parents: Vec<ZombieParent>, zombie_parents_complete: bool,
     trash_size: u64, trash_approx: bool, proxy: ProxyStatus, disk_io: Option<Transfer>, network: Vec<Traffic>,
@@ -93,8 +94,9 @@ priv fn dashboard(m: Metrics, screen: i32, partial: bool) -> str {
     let color = screen == 2 || screen == 4
     let title = if color { "\x1b[1;38;5;203m◆  SWEEP\x1b[0m" } else { "SWEEP" }
     let diagnosis = status_diagnosis(m, partial)
+    let alert = cpu_alert_bar(m.process_alerts, m.process_stale)
     if screen < 3 {
-        return "${title}  /  ${m.health_score}/100\n${diagnosis}\nCPU     ${m.cpu.usage.to_u64()}%\nMemory  ${m.memory.used_percent.to_u64()}%\nDisk    ${m.disks[0].used_percent.to_u64()}%\nEnter to exit"
+        return "${title}  /  ${m.health_score}/100\n${diagnosis}${alert}\nCPU     ${m.cpu.usage.to_u64()}%\nMemory  ${m.memory.used_percent.to_u64()}%\nDisk    ${m.disks[0].used_percent.to_u64()}%\nEnter to exit"
     }
     let used = display_size(m.memory.used)
     let ram = display_size(m.memory.total)
@@ -127,7 +129,7 @@ priv fn dashboard(m: Metrics, screen: i32, partial: bool) -> str {
         extra.push("\n${volume.device}  ${volume.used_percent.to_u64()}% used   ${display_size(volume.total-volume.used)} available")
     }
     let detail = if diagnosis == m.health_score_msg { "" } else { "    ${m.health_score_msg}" }
-    "${title}   ${name}   up ${m.uptime}\n${diagnosis}\nCPU     ${cpu}   ${m.cpu.logical_cpu} logical CPUs${graphics}\nMemory  ${mem}   ${used} / ${ram}${pressure}\nDisk    ${disk}   ${free} available${extra}\n${throughput}${traffic}${power}${process_card(m.top_processes, partial)}\n\nHealth  ${m.health_score}/100${detail}\n\nEnter to exit"
+    "${title}   ${name}   up ${m.uptime}\n${diagnosis}${alert}\nCPU     ${cpu}   ${m.cpu.logical_cpu} logical CPUs${graphics}\nMemory  ${mem}   ${used} / ${ram}${pressure}\nDisk    ${disk}   ${free} available${extra}\n${throughput}${traffic}${power}${process_card(m.top_processes, partial)}\n\nHealth  ${m.health_score}/100${detail}\n\nEnter to exit"
 }
 
 priv fn delta(now: u64, before: u64) -> u64 {
@@ -238,7 +240,7 @@ priv fn append_rate(mut samples: Vec<f64>, value: f64) {
 
 // Counters follow status.c. Read one initial sample and use consecutive
 // deltas on later updates, so --watch doesn't pay for a second sampling loop.
-priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, debug: bool) -> u8 needs { std.sys.Env, Directory, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, debug: bool, config: ProcessWatchConfig) -> u8 needs { std.sys.Env, Directory, std.sys.Stdio } fails { std.sys.IoError } {
     if words.len() > 1 { return usage_error("expected at most one volume path") }
     if !watch && !interval.is_empty() { return usage_error("--interval requires --watch") }
     let period = interval_ms(interval)
@@ -269,6 +271,7 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
         std.sys.Stdio.eprintln("sweep: unable to sample system metrics")
         return 1
     }
+    let watcher = ProcessWatcher { config: config.clone(), window_ms: cpu_window(config.window) }
     let processes = ProcessSample {}
     let previous_links = links()
     let last = Directory.clock_ms()
@@ -328,10 +331,11 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
         }
         if now >= trash.refresh { trash = trash_sample(now) }
         let stale = now < processes.refresh
-        if !stale { processes = sample_processes(now, time, v[3]) }
+        if !stale { processes = sample_processes(now, time, v[3], mut watcher) }
         let m = Metrics {
             path: path.clone(), capacity: sizes[0], available: sizes[1],
             host: host, collected_at: time, uptime_seconds: v[5], uptime: up_for(v[5]), platform: platform.trim(),
+            process_watch: config.clone(), process_alerts: if config.enabled { .Some(watcher.alerts.clone()) } else { .None },
             procs: processes.count, top_processes: processes.top.clone(), process_collected_at: processes.at.clone(),
             process_stale: stale || processes.at.is_empty(), zombie_count: processes.zombies,
             zombie_parents: processes.parents.clone(), zombie_parents_complete: processes.complete,

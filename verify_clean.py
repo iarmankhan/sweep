@@ -247,12 +247,20 @@ def check_compat_report(home):
     report = home / ".config/mole/clean-list.txt"
     cache = home / ".cache/pip"
     put(cache / "sample", b"fixture")
+    trash = home / ".Trash"
+    put(trash / "old/data", b"123")
+    put(trash / "file", b"x")
+    (trash / "link").symlink_to(cache)
     put(home / "Library/Caches/unsafe\n/entry", b"private")
     before = snapshot(home)
     subprocess.check_output(command, env=dict(env, SWEEP_NO_PREVIEW_FILE="1"))
-    subprocess.check_output([*command, "--json"], env=env)
+    preview = json.loads(subprocess.check_output([*command, "--json"], env=env))
+    rows = {Path(row["path"]): row for row in preview["items"] if Path(row["path"]).parent == trash}
+    assert {path.name: row["bytes"] for path, row in rows.items()} == {"old": 3, "file": 1}
+    assert all(row["review_only"] for row in rows.values())
     assert snapshot(home) == before
     subprocess.check_output(command, env=env)
+    assert ".Trash/" not in report.read_text()
     lines = report.read_text().splitlines()
     assert [line.split("  #")[0] for line in lines if not line.startswith("#")] == [str(cache)]
     assert report.stat().st_mode & 0o777 == 0o600

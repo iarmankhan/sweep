@@ -121,7 +121,34 @@ priv fn tool_protections(protected_paths: Vec<str>) -> Option<Vec<str>> needs { 
     .Some(keep)
 }
 
-priv fn clean_inventory(base: str, protected_paths: Vec<str>, debug: bool) -> Report needs { Directory, std.sys.Stdio, std.sys.Env } {
+// Use the status walk's link and volume boundaries. Never pass Trash
+// entries to the interactive selector or include them in eligible space.
+priv fn preview_home_trash(base: str, keep: Vec<str>, mut report: Report) needs { Directory, std.sys.Stdio } {
+    let path = join(base, ".Trash")
+    if excluded(path, keep) || Directory.probe(path) == 0 { return }
+    let dir = Directory.open(0, path)
+    if dir == 0 {
+        report.incomplete_review = true
+        std.sys.Stdio.eprintln("Trash · skipped, check terminal permissions and Full Disk Access")
+        return
+    }
+    defer Directory.close(dir)
+    let device = Directory.device(dir)
+    if device == 0 || Directory.local(dir) != 1 { return }
+    let scan = AnalysisScan { home: "", deadline: Directory.clock_ms() + 2000, details: true, remaining: 100000 }
+    let trash = Report { mode: "trash_preview" }
+    let size = analysis_walk(dir, path, device, 0, false, mut scan, mut trash)
+    if trash.errors != 0 || size > 18446744073709551615u64 - report.bytes {
+        report.incomplete_review = true
+        std.sys.Stdio.eprintln("Trash · incomplete scan, omitted from preview")
+        return
+    }
+    report.bytes += size
+    report.files += trash.files
+    for item in move trash.items { report.items.push(move item) }
+}
+
+priv fn clean_inventory(base: str, protected_paths: Vec<str>, debug: bool, preview: bool) -> Report needs { Directory, std.sys.Stdio, std.sys.Env } {
     let report = Report { mode: "clean" }
     let .Some(keep) = tool_protections(protected_paths) else {
         problem("developer tool home", mut report)
@@ -177,6 +204,7 @@ priv fn clean_inventory(base: str, protected_paths: Vec<str>, debug: bool) -> Re
     agent_browser_caches(base, keep, mut report)
     sandbox_preview(base, keep, mut report)
     system_preview(base, keep, mut report)
+    if preview { preview_home_trash(base, keep, mut report) }
     report.review_only = orphan_review(base, keep)
     rank(mut report)
     report
@@ -300,7 +328,10 @@ priv fn clean_report(base: str, report: Report, eligible: u64, count: u64) needs
     let categories = if count == 0 { 0u64 } else { 1u64 }
     body.push("# Potential cleanup: ${display_size(eligible)}\n# Items: ${count}\n# Categories: ${categories}\n")
     if report.incomplete_review { body.push("# Review-only scan incomplete\n") }
+    // A saved preview can outlive the Trash. Keep those names off disk.
+    let trash_prefix = join(base, ".Trash/")
     for item in report.items {
+        if item.path.starts_with(trash_prefix) { continue }
         if !item.review_only || !seen.insert(item.path.clone()) { continue }
         let line = "# Review only: ${terminal_path(item.path)}\n"
         if body.len() + line.len() + 64 > 1048576 {

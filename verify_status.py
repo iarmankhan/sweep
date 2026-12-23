@@ -39,6 +39,8 @@ def verify(home):
         raw = subprocess.check_output([BIN, "status", home, "--json"], env=env)
         assert b"private-argument-marker" not in raw
         initial = json.loads(raw)
+        assert initial["process_watch"] == {"enabled": True, "cpu_threshold": 100, "window": "5m0s"}
+        assert initial["process_alerts"] == []
         assert initial["zombie_count"] >= 1
         parents = initial["zombie_parents"]
         assert len(parents) <= 3
@@ -48,13 +50,16 @@ def verify(home):
     finally:
         child.stdout.close()
         child.wait(timeout=5)
-    proc = subprocess.Popen([BIN, "status", home, "--watch", "--interval", "40ms"],
+    proc = subprocess.Popen([BIN, "status", home, "--watch", "--interval", "40ms",
+                             "--proc-cpu-alerts=false", "--proc-cpu-threshold", "100.5", "--proc-cpu-window=1.001s"],
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0, env=env)
     try:
         # Keep a rolling stream, not just repeated single snapshots.
         for n in range(1, 4):
             assert select.select([proc.stdout], [], [], 10)[0], "no status update"
             sample = json.loads(proc.stdout.readline())
+            assert sample["process_watch"] == {"enabled": False, "cpu_threshold": 100.5, "window": "1.001s"}
+            assert sample["process_alerts"] is None
             processes = sample["top_processes"]
             assert 0 < len(processes) <= 5 and sample["process_collected_at"]
             assert all(not row["command"] and "/" not in row["name"] for row in processes)

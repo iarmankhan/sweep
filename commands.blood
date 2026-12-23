@@ -8,6 +8,7 @@ priv struct Options {
     json: bool = false, debug: bool = false, preview: bool = false, apply: bool = false,
     yes: bool = false, whitelist: bool = false, paths: bool = false, include_empty: bool = false, list: bool = false,
     external: str = "", permanent: bool = false, receipts: bool = false, keep_data: bool = false, with_data: bool = false,
+    cpu_watch: ProcessWatchConfig = ProcessWatchConfig {},
     watch: bool = false, interval: str = "", limit: u64 = 0,
     force: bool = false, nightly: bool = false, words: Vec<str> = [],
 }
@@ -51,6 +52,9 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, Direc
             opts.limit = positive(arg)
             if opts.limit == 0 || opts.limit > 200 { return diagnostic("Invalid value for --limit", arg) }
             value_for = ""
+        } else if value_for == "--proc-cpu-window" || value_for == "--proc-cpu-threshold" {
+            if !set_cpu_watch(mut opts.cpu_watch, value_for[2..], arg) { return diagnostic("Invalid ${value_for}", arg) }
+            value_for = ""
         } else if value_for == "--interval" {
             opts.interval = arg.clone()
             value_for = ""
@@ -78,6 +82,15 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, Direc
             let value = arg[if arg.starts_with("--") { 8u64 } else { 7u64 }..]
             let .Some(on) = helper_bool(value) else { return diagnostic("Invalid watch flag", arg) }
             opts.watch = on
+        }
+        else if command == "status" && (arg.starts_with("--proc-cpu-") || arg.starts_with("-proc-cpu-")) {
+            let flag = arg[if arg.starts_with("--") { 2u64 } else { 1u64 }..]
+            let split = try { flag.find("=")? } catch { std.NotFound { .. } => flag.len(), }
+            if split < flag.len() {
+                if !set_cpu_watch(mut opts.cpu_watch, flag[..split], flag[split+1..]) { return diagnostic("Invalid status option", arg) }
+            } else if flag == "proc-cpu-alerts" { opts.cpu_watch.enabled = true }
+            else if flag == "proc-cpu-threshold" || flag == "proc-cpu-window" { value_for = "--${flag}" }
+            else { return diagnostic("Unknown status option", arg) }
         }
         else if command == "status" && (arg == "--interval" || arg == "-interval") { value_for = "--interval" }
         else if command == "status" && (arg.starts_with("--interval=") || arg.starts_with("-interval=")) {
@@ -131,7 +144,7 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, Direc
     if opts.apply { return usage_error("--apply requires quarantine, restore or trash") }
     if command == "version" {
         if count > 0 || opts.preview || opts.json { return usage_error("unexpected version argument") }
-        version_info("0.3.0-rc.14")?
+        version_info("0.3.0-rc.15")?
         return 0
     }
     if Directory.cwd_valid() == 0 { return refuse("Cannot access the current directory. Run cd ~ and retry") }
@@ -146,7 +159,7 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, Direc
         }
         return completion(shell, count == 0, opts.preview)?
     }
-    if command == "status" { return status_command(opts.words, opts.json, opts.watch, opts.interval, opts.debug)? }
+    if command == "status" { return status_command(opts.words, opts.json, opts.watch, opts.interval, opts.debug, opts.cpu_watch)? }
     if command == "slim" {
         if count > 1 { return usage_error("expected at most one slim root") }
         if count > 0 { return slim(opts.words, opts.json, opts.debug, opts.preview)? }
