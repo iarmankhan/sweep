@@ -35,6 +35,8 @@ def check_clean(home):
         home / ".kube/cache/http": 19,
         caches / "pdm/wheels": 20,
         home / ".turbo/cache": 21,
+        home / ".expo/native-modules-cache": 22,
+        home / ".android/build-cache": 23,
     }
     for path, size in expected.items():
         put(path if path.suffix == ".ips" else path / "sample", b"x" * size)
@@ -58,6 +60,7 @@ def check_clean(home):
         support / "Slack/Local Storage/db", home / ".cpan/sources/package",
         home / ".kube/config", caches / "pdm/packages/env/bin/python",
         home / ".cache/poetry/virtualenvs/env/bin/python",
+        home / ".expo/state.json", home / ".android/debug.keystore",
     ]:
         put(path, b"private")
     (caches / "shortcut").symlink_to(home)
@@ -140,7 +143,44 @@ def check_clean(home):
     assert unsupported.returncode != 0 and not unsupported.stdout, unsupported
 
 
+def check_device_support(home):
+    xcode = home / "Library/Developer/Xcode"
+    ios = xcode / "iOS DeviceSupport"
+    cache = Path("Symbols/System/Library/Caches")
+    for timestamp, name in enumerate(("protected", "model", "old", "second", "latest"), 100000):
+        put(ios / name / cache / "cache", b"x")
+        put(ios / name / "symbols", b"data")
+        if name == "model":
+            put(ios / name / "com.apple.e5rt.e5bundlecache/model", b"weights")
+        os.utime(ios / name, (timestamp, timestamp))
+    put(ios / "build.log", b"log")
+    put(ios / "private.plist", b"private")
+    put(xcode / "watchOS DeviceSupport/only/symbols", b"watch")
+    put(xcode / "Products/build", b"build")
+    put(xcode / "Archives/private", b"archive")
+    (ios / "alias").symlink_to(xcode / "Archives")
+    whitelist = home / ".config/mole/whitelist"
+    put(whitelist, b"~/Library/Developer/Xcode/iOS DeviceSupport/protected\n")
+    whitelist.chmod(0o600)
+    before = snapshot(home)
+    for count in ("2", "0", "invalid"):
+        env = dict(HOME=str(home), MOLE_XCODE_DEVICE_SUPPORT_KEEP=count)
+        preview = json.loads(subprocess.check_output([BIN, "clean", "-n", "--json"], env=env))
+        expected = {ios / "old": 5, ios / "build.log": 3, xcode / "Products": 5}
+        if count == "0":
+            expected.update({ios / "latest": 5, ios / "second": 5, xcode / "watchOS DeviceSupport/only": 5})
+        else:
+            expected.update({ios / "latest" / cache: 1, ios / "second" / cache: 1})
+        assert {Path(row["path"]): row["bytes"] for row in preview["items"]} == expected, preview
+        assert all(row["review_only"] for row in preview["items"]) and preview["bytes"] == sum(expected.values())
+    assert snapshot(home) == before
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check_clean(Path(tmp).resolve())
+    # A real Xcode/Simulator process on macOS deliberately suppresses this inventory.
+    if sys.platform == "linux":
+        with tempfile.TemporaryDirectory() as tmp:
+            check_device_support(Path(tmp).resolve())
     print("Default clean inventory, protection boundaries and read-only previews passed")

@@ -128,7 +128,9 @@ priv fn clean_inventory(base: str, protected_paths: Vec<str>, debug: bool) -> Re
         "Library/Caches/pdm/wheels", "Library/Caches/pdm/metadata", ".pyenv/cache", ".pytest_cache",
         ".cache/poetry/artifacts", ".cache/poetry/cache", ".rbenv/cache", ".gem/specs", ".cpan/build",
         ".node-gyp", ".turbo/cache", ".vite/cache", ".parcel-cache", ".azure/logs",
-        ".kube/cache/discovery", ".kube/cache/http",
+        ".kube/cache/discovery", ".kube/cache/http", ".android/build-cache", ".android/cache",
+        ".expo/expo-go", ".expo/android-apk-cache", ".expo/ios-simulator-app-cache",
+        ".expo/native-modules-cache", ".expo/schema-cache", ".expo/template-cache", ".expo/versions-cache",
         "Library/Developer/CoreSimulator/Caches", "Library/Developer/Xcode/DerivedData",
         "Library/Developer/Xcode/ModuleCache.noindex", ".npm/_logs", ".npm/_cacache",
         ".cache/pip", ".cache/uv", ".cache/yarn", ".cache/go-build", ".cache/ruff",
@@ -140,6 +142,7 @@ priv fn clean_inventory(base: str, protected_paths: Vec<str>, debug: bool) -> Re
     ] {
         clean_folder(join(base, relative), keep, mut report)
     }
+    xcode_preview(base, keep, mut report)
     for app in editor_names() {
         let support = join(base, "Library/Application Support/${app}")
         for leaf in editor_cache_names() {

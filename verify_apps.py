@@ -68,6 +68,42 @@ def verify(home):
     def invoke(*args):
         return json.loads(subprocess.check_output([BIN, "uninstall", *args], env=env, timeout=10))
 
+    # Embedded XPC and preferences apps may use unrelated identifiers. Shared
+    # updaters, arbitrary nested apps and separately installed siblings stay out.
+    for directory, ident in [
+        ("XPCServices/Index.xpc", "org.helper.index"),
+        ("Preferences/Configure.app", "org.demo.fixture-settings"),
+        ("PlugIns/Share.appex", "org.helper.share"),
+        ("Library/LoginItems/Start.app", "org.helper.start"),
+        ("Frameworks/Updater.xpc", "org.sparkle-project.shared"),
+        ("Other/Nested.app", "org.helper.unrelated"),
+        ("PlugIns/Sibling.appex", "org.demo.fixture.beta"),
+    ]:
+        contents = app / "Contents" / directory / "Contents"
+        contents.mkdir(parents=True)
+        (contents / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": ident}))
+        (data / "Caches" / ident).mkdir(exist_ok=True)
+    by_host = data / "Preferences/ByHost/org.helper.index.08AB.plist"
+    by_host.touch()
+    review += [by_host] + [data / "Caches" / ident for ident in (
+        "org.helper.index", "org.demo.fixture-settings", "org.helper.share", "org.helper.start",
+    )]
+    metadata = ".com.apple.containermanagerd.metadata.plist"
+    for index, content in enumerate((
+        plistlib.dumps({"MCMMetadataIdentifier": "org.demo.fixture"}, fmt=plistlib.FMT_BINARY),
+        b'{"MCMMetadataIdentifier":"org.demo.fixture"}',
+        plistlib.dumps({"MCMMetadataIdentifier": "org.demo.fixture.beta"}),
+        plistlib.dumps({"Other": {"MCMMetadataIdentifier": "org.demo.fixture"}}),
+    )):
+        container = data / f"Containers/ABCDEFAB-1234-1234-1234-{index:012d}"
+        container.mkdir()
+        (container / metadata).write_bytes(content)
+        if index < 2:
+            review.append(container)
+    linked = data / "Containers/ABCDEFAB-1234-1234-1234-123456789ABC"
+    linked.mkdir()
+    (linked / metadata).symlink_to(review[-1] / metadata)
+
     # Explicit fixture paths keep discovery away from the system Applications folder.
     before = {p: p.lstat().st_mtime_ns for p in home.rglob("*")}
     [row] = invoke("--list", app)
