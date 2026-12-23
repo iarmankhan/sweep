@@ -9,23 +9,23 @@ Find build artifacts, explore large directories, and move individual caches asid
 
 ## Project discovery and analysis on Apple silicon
 
-Sweep RC 17 analyzed 6,000 generated files in **11.079 ms** on an Apple silicon Mac running macOS 27.2.1. Mole’s native Go analyzer took **35.772 ms** on the same input. These are medians over 11 rounds after warmup. Each fixture has one artifact per project. The benchmark checks paths, counts and sizes before accepting a timing.
+Sweep RC 18 analyzed 6,000 generated files in **12.477 ms** on an Apple silicon Mac running macOS 27.2.1. Mole’s native Go analyzer took **41.274 ms** on the same input. These are medians over 11 rounds after warmup. Each fixture has one artifact per project. The benchmark checks paths, counts and sizes before accepting a timing.
 
 | Projects | Files per artifact | Sweep `analyze --json` | Sweep without batching | Mole native Go analyzer |
 | ---: | ---: | ---: | ---: | ---: |
-| 3 | 10 | 5.687 ms | 5.832 ms | 40.672 ms |
-| 60 | 10 | 8.260 ms | 9.565 ms | 38.877 ms |
-| 3 | 2,000 | 11.079 ms | 18.681 ms | 35.772 ms |
+| 3 | 10 | 4.040 ms | 4.745 ms | 32.741 ms |
+| 60 | 10 | 9.200 ms | 9.752 ms | 44.432 ms |
+| 3 | 2,000 | 12.477 ms | 21.093 ms | 41.274 ms |
 
-The middle column runs the same Sweep executable with `SWEEP_ANALYZE_BULK=0`. It isolates the effect of reading nested metadata in batches. In an [earlier RC 12 run on a different Mac](benchmarks/rc12-macos-arm64.csv), Mole won the 6,000-file case at 26.474 ms against Sweep’s 29.057 ms.
+The unbatched column runs the same Sweep executable with `SWEEP_ANALYZE_BULK=0`. It isolates the effect of reading nested metadata in batches. In an [earlier RC 12 run on a different Mac](benchmarks/rc12-macos-arm64.csv), Mole won the 6,000-file case at 26.474 ms against Sweep’s 29.057 ms.
 
 | Projects | Files per artifact | Sweep `purge -n --json` | Mole Bash scanner with `find` |
 | ---: | ---: | ---: | ---: |
-| 3 | 10 | 5.969 ms | 1,234.470 ms |
-| 60 | 10 | 9.116 ms | 6,823.127 ms |
-| 3 | 2,000 | 15.701 ms | 1,193.929 ms |
+| 3 | 10 | 4.519 ms | 1,136.065 ms |
+| 60 | 10 | 10.676 ms | 7,223.222 ms |
+| 3 | 2,000 | 17.382 ms | 1,312.752 ms |
 
-[RC 17 Mac samples](benchmarks/rc17-samples-macos-arm64.csv) · [Deletion history](benchmarks/rc17-history-macos-arm64.csv) · [Rotated operations](benchmarks/rc17-operations-macos-arm64.csv) · [Benchmark script](benchmark.py) · [Tested revision](https://github.com/iarmankhan/sweep/commit/cf52b121c184ad76f0837eef5690819ab203d4c4)
+[RC 18 Mac samples](benchmarks/rc18-samples-macos-arm64.csv) · [Deletion history](benchmarks/rc18-history-macos-arm64.csv) · [Rotated operations](benchmarks/rc18-operations-macos-arm64.csv) · [Benchmark script](benchmark.py) · [Tested revision](https://github.com/iarmankhan/sweep/commit/fa8871d0174aaeeae78091c5fc6201127e1fc47d)
 
 This comparison includes process startup and path discovery on generated projects. It does not measure deleting files, interactive use or a full Mac cleanup. Discovery rules differ outside these fixtures.
 
@@ -54,9 +54,9 @@ One cleanup starts in `operations.log.old` and ends in `operations.log`. Both co
 
 ## Trying the Mole command interface
 
-[Download the 0.3.0 RC 17 prerelease](https://github.com/iarmankhan/sweep/releases/tag/v0.3.0-rc.17) for Apple silicon or Linux. It includes `mo` and `mole` entry points, a Blood-themed menu, live status, multi-path JSON Lines analysis and reversible project cleanup. It runs without a Mole installation. Homebrew v0.2.0 predates these changes.
+[Download the 0.3.0 RC 18 prerelease](https://github.com/iarmankhan/sweep/releases/tag/v0.3.0-rc.18) for Apple silicon or Linux. It includes `mo` and `mole` entry points, a Blood-themed menu, live status, multi-path JSON Lines analysis and reversible project cleanup. It runs without a Mole installation. Homebrew v0.2.0 predates these changes.
 
-[Check the migration guide](docs/compatibility.md) before using existing scripts. RC 17 passed [128 selected upstream tests on hosted macOS and 129 on each Linux runner](https://github.com/iarmankhan/sweep/actions/runs/51388411187). The macOS job also compared JSON results with Mole’s native analyzer on a shared fixture. Review the [command map](docs/compatibility.md#command-map) before using it. Cleanup behavior and some JSON formats differ.
+[Check the migration guide](docs/compatibility.md) before using existing scripts. RC 18 passed 130 selected unchanged Mole CLI tests on Apple silicon and [129 on each Linux runner](https://github.com/iarmankhan/sweep/actions/runs/51391015136). The Mac check also compared JSON results with Mole’s native analyzer on a shared fixture. Review the [command map](docs/compatibility.md#command-map) before using it. Cleanup behavior and some JSON formats differ.
 
 ```sh
 scripts/build-release.sh
@@ -91,9 +91,9 @@ To build from source, install [Blood](https://blood-lang.org/) 0.0.19 and a C co
 
 ## Development builds
 
-Main adds CPU alerts, a read-only Trash preview, protected paths in optimization settings and history across large rotated logs. The local Linux x86-64 RC 17 build passed 132 selected upstream cases, 13 Blood tests and 10 Python suites. For Homebrew HEAD installs, `mo update` now checks new commits with `brew upgrade --fetch-HEAD` after confirmation.
+Main adds CPU alerts, a read-only Trash preview, protected paths in optimization settings and history across large rotated logs. The local Linux x86-64 RC 18 build passed 132 selected upstream cases, 13 Blood tests and 10 Python suites. For Homebrew HEAD installs, `mo update` now checks new commits with `brew upgrade --fetch-HEAD` after confirmation.
 
-[Changes since RC 7](docs/compatibility.md#changes-after-rc-15) include installer selection, analyzer Trash moves, multi-volume status, additional cleanup and uninstall previews, and dashboard diagnostics. The [Linux development samples](benchmarks/rc11-linux-x86_64.csv) measure project discovery and analysis. The Apple silicon numbers above are from RC 17.
+[Changes since RC 7](docs/compatibility.md#changes-after-rc-15) include installer selection, analyzer Trash moves, multi-volume status, additional cleanup and uninstall previews, and dashboard diagnostics. The [Linux development samples](benchmarks/rc11-linux-x86_64.csv) measure project discovery and analysis. The Apple silicon numbers above are from RC 18.
 
 Since RC 12, `mo clean -n` and `mole clean -n` save an absolute-path preview report under `~/.config/mole` and a summary in Mole’s operations log. Use `sweep clean -n` for terminal output alone or see [how to disable the reports](docs/compatibility.md#changes-after-rc-10).
 
