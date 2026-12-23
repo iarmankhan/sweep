@@ -9,23 +9,23 @@ Find build artifacts, explore large directories, and move individual caches asid
 
 ## Project discovery and analysis on Apple silicon
 
-Sweep RC 20 analyzed 6,000 generated files in **11.790 ms** on an Apple silicon Mac running macOS 27.2.1. Mole’s native Go analyzer took **38.676 ms** on the same input. These are medians over 11 rounds after warmup. Each fixture has one artifact per project. The benchmark checks paths, counts and sizes before accepting a timing.
+Sweep RC 24 analyzed 6,000 generated files in **10.684 ms** on an Apple silicon Mac running macOS 27.2.1. Mole’s native Go analyzer took **35.681 ms** on the same input. These are medians over 11 rounds after warmup. Each fixture has one artifact per project. The benchmark checks paths, counts and sizes before accepting a timing.
 
 | Projects | Files per artifact | Sweep `analyze --json` | Sweep without batching | Mole native Go analyzer |
 | ---: | ---: | ---: | ---: | ---: |
-| 3 | 10 | 5.119 ms | 5.545 ms | 35.632 ms |
-| 60 | 10 | 8.792 ms | 9.592 ms | 42.428 ms |
-| 3 | 2,000 | 11.790 ms | 19.805 ms | 38.676 ms |
+| 3 | 10 | 4.826 ms | 5.304 ms | 36.149 ms |
+| 60 | 10 | 8.828 ms | 11.340 ms | 41.388 ms |
+| 3 | 2,000 | 10.684 ms | 19.049 ms | 35.681 ms |
 
 The unbatched column runs the same Sweep executable with `SWEEP_ANALYZE_BULK=0`. It isolates the effect of reading nested metadata in batches. In an [earlier RC 12 run on a different Mac](benchmarks/rc12-macos-arm64.csv), Mole won the 6,000-file case at 26.474 ms against Sweep’s 29.057 ms.
 
 | Projects | Files per artifact | Sweep `purge -n --json` | Mole Bash scanner with `find` |
 | ---: | ---: | ---: | ---: |
-| 3 | 10 | 5.609 ms | 1,206.772 ms |
-| 60 | 10 | 10.064 ms | 6,836.029 ms |
-| 3 | 2,000 | 16.298 ms | 1,228.317 ms |
+| 3 | 10 | 5.597 ms | 1,141.991 ms |
+| 60 | 10 | 10.653 ms | 7,228.417 ms |
+| 3 | 2,000 | 15.400 ms | 1,138.795 ms |
 
-[RC 20 Mac samples](benchmarks/rc20-samples-macos-arm64.csv) · [Deletion history](benchmarks/rc20-history-macos-arm64.csv) · [Rotated operations](benchmarks/rc20-operations-macos-arm64.csv) · [Benchmark script](benchmark.py) · [Tested revision](https://github.com/iarmankhan/sweep/commit/1e071b50d995eb6b8d6168e91d97413b0e59d4ab)
+[RC 24 Mac samples](benchmarks/rc24-samples-macos-arm64.csv) · [Deletion history](benchmarks/rc24-history-macos-arm64.csv) · [Rotated operations](benchmarks/rc24-operations-macos-arm64.csv) · [Benchmark script](benchmark.py) · [Tested revision](https://github.com/iarmankhan/sweep/commit/580d97fc29fdbdf5b47a568bc2d569edca61aeb3)
 
 This comparison includes process startup and path discovery on generated projects. It does not measure deleting files, interactive use or a full Mac cleanup. Discovery rules differ outside these fixtures.
 
@@ -54,9 +54,9 @@ One cleanup starts in `operations.log.old` and ends in `operations.log`. Both co
 
 ## Trying the Mole command interface
 
-[Download the 0.3.0 RC 20 prerelease](https://github.com/iarmankhan/sweep/releases/tag/v0.3.0-rc.20) for Apple silicon or Linux. It includes `mo` and `mole` entry points, a Blood-themed menu, live status, multi-path JSON Lines analysis and reversible project cleanup. It runs without a Mole installation. Homebrew v0.2.0 predates these changes.
+[Download the 0.3.0 RC 24 prerelease](https://github.com/iarmankhan/sweep/releases/tag/v0.3.0-rc.24) for Apple silicon or Linux. It includes `mo` and `mole` entry points, a Blood-themed menu, live status, multi-path JSON Lines analysis and reversible project cleanup. It runs without a Mole installation. Homebrew v0.2.0 predates these changes.
 
-[Check the migration guide](docs/compatibility.md) before using existing scripts. RC 18 passed 130 selected unchanged Mole CLI tests on Apple silicon and [129 on each Linux runner](https://github.com/iarmankhan/sweep/actions/runs/51391015136). The Mac check also compared JSON results with Mole’s native analyzer on a shared fixture. Review the [command map](docs/compatibility.md#command-map) before using it. Cleanup behavior and some JSON formats differ.
+[Check the migration guide](docs/compatibility.md) before using existing scripts. RC 24 passed 134 selected unchanged Mole CLI tests on Apple silicon and [133 on each Linux runner](https://github.com/iarmankhan/sweep/actions/runs/51406645260). The separate Mac check used disposable fixtures and compared JSON results with Mole’s native analyzer on a shared fixture. Review the [command map](docs/compatibility.md#command-map) before using it. Cleanup behavior and some JSON formats differ.
 
 ```sh
 scripts/build-release.sh
@@ -95,7 +95,7 @@ To build from source, install [Blood](https://blood-lang.org/) 0.0.19 and a C co
 
 The development build adds five package cache targets, vendor uninstaller guidance for 17 policies and a separately confirmed DNS refresh. It also includes CPU alerts, protected paths in optimization settings and history across large rotated logs. The local Linux x86-64 [RC 20 build](https://github.com/iarmankhan/sweep/commit/1e071b50d995eb6b8d6168e91d97413b0e59d4ab) passed 132 selected upstream cases, 16 Blood tests and 10 Python suites. For Homebrew HEAD installs, `mo update` now checks new commits with `brew upgrade --fetch-HEAD` after confirmation.
 
-[Changes since RC 7](docs/compatibility.md#changes-after-rc-15) include installer selection, analyzer Trash moves, multi-volume status, additional cleanup and uninstall previews, and dashboard diagnostics. The [Linux development samples](benchmarks/rc20-samples-linux-x86_64.csv) measure project discovery and analysis. The Apple silicon numbers above are from RC 20.
+[Changes since RC 7](docs/compatibility.md#changes-after-rc-15) include installer selection, analyzer Trash moves, multi-volume status, additional cleanup and uninstall previews, and dashboard diagnostics. The [Linux development samples](benchmarks/rc20-samples-linux-x86_64.csv) measure project discovery and analysis. The Apple silicon numbers above are from RC 24.
 
 Since RC 12, `mo clean -n` and `mole clean -n` save an absolute-path preview report under `~/.config/mole` and a summary in Mole’s operations log. Use `sweep clean -n` for terminal output alone or see [how to disable the reports](docs/compatibility.md#changes-after-rc-10).
 
