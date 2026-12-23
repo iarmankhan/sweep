@@ -60,6 +60,8 @@ jobs:
           python3 verify.py
           python3 verify_quarantine.py
           python3 verify_apps.py
+          python3 scripts/verify-app-agents.py
+          if [[ "$RUNNER_OS" == macOS ]]; then python3 scripts/verify-device-support.py; fi
           python3 verify_history.py
           python3 verify_clean.py
           python3 verify_external.py

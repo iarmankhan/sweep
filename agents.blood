@@ -16,7 +16,7 @@ priv fn system_agent(path: str, project: str) -> bool needs { Directory } {
     Directory.file(dir, file) == 1
 }
 
-priv fn simple_agent(xml: str) -> str {
+priv fn simple_agent(xml: str, label: str) -> str {
     for c in xml.chars() {
         if c != 9 && c != 10 && c != 13 && (c < 32 || c > 126) { return "" }
     }
@@ -53,6 +53,7 @@ priv fn simple_agent(xml: str) -> str {
         let value = tags[i][7..].clone()
         if value.is_empty() || value.contains("&") || value.contains(">") { return "" }
         for c in value.chars() { if c < 32 || c == 127 { return "" } }
+        if key == "Label" && !label.is_empty() && value != label { return "" }
         if key != "Label" {
             if (key != "Program" && !array) || !program.is_empty() { return "" }
             program = value.clone()
@@ -66,7 +67,7 @@ priv fn simple_agent(xml: str) -> str {
     if i == end && keys.contains("Label") { program } else { "" }
 }
 
-priv fn agent_program(dir: u64, name: str, size: u64) -> str needs { Directory } {
+priv fn agent_program(dir: u64, name: str, size: u64, label: str = "") -> str needs { Directory } {
     if size == 0 || size > 65536 { return "" }
     let fd = Directory.slim_open(dir, name)
     if fd < 0 { return "" }
@@ -80,10 +81,10 @@ priv fn agent_program(dir: u64, name: str, size: u64) -> str needs { Directory }
         let text = try { std.text.from_utf8_slice(out.view_range(0, n.to_u64()))? } catch {
             std.Malformed { .. } => { return "" },
         }
-        return simple_agent(text)
+        return simple_agent(text, label)
     }
     let xml = try { bytes.to_str()? } catch { std.Malformed { .. } => { return "" }, }
-    simple_agent(xml)
+    simple_agent(xml, label)
 }
 
 priv fn agents_clear(base: str, project: str) -> bool needs { Directory } {
@@ -137,4 +138,12 @@ priv fn stale_login_items(base: str, keep: Vec<str>) needs { Directory, std.sys.
         hits += 1
         if hits == 3 { break }
     }
+}
+
+test "uninstall binds the plist label to one executable without extra arguments" {
+    let head = "<plist version=\"1.0\"><dict><key>Label</key><string>org.demo.app</string><key>ProgramArguments</key><array><string>/Demo</string>"
+    let tail = "</array></dict></plist>"
+    assert simple_agent("${head}${tail}", "org.demo.app") == "/Demo"
+    assert simple_agent("${head}${tail}", "org.demo.other").is_empty()
+    assert simple_agent("${head}<string>/Other</string>${tail}", "org.demo.app").is_empty()
 }

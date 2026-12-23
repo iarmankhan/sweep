@@ -27,7 +27,7 @@ priv struct ScanFailure { path: str, error: str }
 priv struct AnalysisScan {
     home: str, deadline: u64, remaining: u64 = 1000000,
     entries: Vec<Entry> = [],
-    browser_files: bool = false,
+    browser_files: bool = false, interactive: bool = false, cancelled: bool = false, until_poll: u64 = 128,
     batch_enabled: bool = false, batch_used: bool = false,
     explicit: bool = false, details: bool = false, measured: u64 = 0,
     old_tree: bool = false, aged_loose: u64 = 0, aged_folders: u64 = 0, orb: Option<Entry> = .None,
@@ -156,6 +156,15 @@ priv fn analysis_walk(dir: u64, path: str, device: u64, depth: u64, track_large:
     let batch = std.bytes.Bytes.zeroed(if bulk { 32768u64 } else { 0u64 })
     let total = 0u64
     loop {
+        // Share the interval across recursion, including trees of tiny directories.
+        if scan.interactive {
+            scan.until_poll -= 1
+            if scan.until_poll == 0 {
+                scan.until_poll = 128
+                let key = Directory.scan_key()
+                if key < 0 || key == 'q' || key == 'Q' || key == 3 { scan.cancelled = true; return 0 }
+            }
+        }
         if !scan.explicit && (scan.remaining == 0 || Directory.clock_ms() >= scan.deadline) {
             report.errors += 1
             break
@@ -223,6 +232,7 @@ priv fn analysis_walk(dir: u64, path: str, device: u64, depth: u64, track_large:
             if aged { scan.old_tree = true }
             if scan.old_tree { add_aged_bytes(meta[5], mut scan.aged_folders, mut report) }
             size = analysis_walk(child, target, device, depth+1, track_large && !folded_directory(path, name), mut scan, mut report)
+            if scan.cancelled { return 0 }
             if agent_version && report.incomplete_review { return 0 }
             if aged { scan.old_tree = false }
             if !scan.explicit && report.mode == "analyze" && target.starts_with(join(scan.home, "")) {
@@ -332,6 +342,7 @@ priv fn overview_scan(base: str, debug: bool, mut scan: AnalysisScan) -> Report 
         if device == 0 || Directory.local(dir) != 1 { problem(path, mut report); continue }
         let errors = report.errors
         let size = analysis_walk(dir, path, device, 0, false, mut scan, mut report)
+        if scan.cancelled { return report }
         if size == 0 && errors == report.errors { continue }
         if size > 18446744073709551615u64 - report.bytes { problem(path, mut report); continue }
         report.bytes += size
@@ -375,8 +386,11 @@ priv fn overview_shortcuts(base: str, entries: Vec<Entry>, mut report: Report) n
 priv fn analyze_overview(json: bool, debug: bool, preview: bool) -> u8 needs { Directory, Quarantine, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     let .Some(base) = home_path() else { return usage_error("invalid HOME") }
     let start = Directory.clock_ms()
-    let scan = AnalysisScan { home: base.clone(), deadline: start + 15000 }
+    let interactive = !json && Directory.terminal() == 1 && Directory.menu_screen() != 0
+    if interactive { std.sys.Stdio.write_out("Scanning…  q cancel\n")? }
+    let scan = AnalysisScan { home: base.clone(), deadline: start + 15000, interactive: interactive }
     let report = overview_scan(base, debug, mut scan)
+    if scan.cancelled { std.sys.Stdio.write_out("Scan cancelled\n")?; return 0 }
     let entries = scan.entries
     for item in report.items {
         entries.push(Entry { name: overview_name(item.path, base), path: item.path.clone(), size: item.bytes,

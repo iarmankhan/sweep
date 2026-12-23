@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+// Only the explicitly selected bundle can be permanently removed. Its
+// self-reported identifier never authorizes deleting a second path.
+priv fn permanent_uninstall(base: str, move removal: AppRemoval, trash: u64,
+    trash_path: str, target: Vec<u64>) -> u8 needs { Directory, Quarantine, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let app = removal.app.clone()
+    let item = removal.items[0].clone()
+    let count = removal.items.len()-1
+    let manifest = Directory.app_plan(trash)
+    if manifest == 0 { return refuse("cannot start a private uninstall") }
+    defer Directory.app_release(manifest)
+    let leaf = basename(item.path)
+    let source = Directory.open(0, join(base, "Applications"))
+    if source == 0 { return refuse("cannot pin selection") }
+    defer Directory.close(source)
+    if Directory.app_add(manifest, source, leaf, item.destination, item.stamp) != 1 {
+        return refuse("unsafe, linked, shared or oversized uninstall tree. Nothing moved")
+    }
+    let phrase = "DELETE ${app.bundle_id}"
+    std.sys.Stdio.write_out("Permanent deletion cannot be undone. An interruption can leave a partial removal.\n")?
+    if count > 0 { std.sys.Stdio.write_out("Move ${count} selected data item(s) to Trash first. They remain recoverable there.\n")? }
+    if Directory.browse_prepare() != 1 { return 0 }
+    if answer("Type ${phrase} to permanently delete this bundle > ")? != phrase { return 0 }
+    let code = validate_removal(base, mut removal, trash, target[0])?
+    if code != 0 { return code }
+    if removal.items.len() != count+1 { return refuse("data ownership uncertain. Nothing moved") }
+    if !unmanaged_bundle(app.path) { return refuse("cannot rule out Homebrew ownership") }
+    if count > 0 {
+        if Directory.app_unchanged(manifest, source) != 1 { return refuse("bundle changed. Nothing moved") }
+        for i in 1..removal.items.len() {
+            let data = removal.items[i]
+            if !pinned(app.path, item.stamp, 0) ||
+               !relocate_reviewed(base, data, trash, trash_path, target, app.path) { return removal_failed(i-1) }
+            if !arrived(trash, data.destination, data.stamp) || !pinned(trash_path, target, 1) {
+                return refuse("data move changed. Check Trash. Bundle retained")
+            }
+            record_move(base, "uninstall")
+            std.sys.Stdio.write_out("Moved ${terminal_path(data.path)} to Trash as ${terminal_path(data.destination)}\n")?
+        }
+        let .Some(rules) = configured_paths(base, true) else { return removal_failed(count) }
+        let .Some(check) = trash_entry(item.path, true, trash, target[0], rules) else { return removal_failed(count) }
+        if check.stamp != item.stamp || !unmanaged_bundle(app.path) || Directory.app_unchanged(manifest, source) != 1 {
+            return removal_failed(count)
+        }
+    }
+    let buf = std.bytes.Bytes.zeroed(32)
+    if !pinned(trash_path, target, 1) || Quarantine.new_ticket(trash, mut buf.slice_mut(0, 32)) != 1 {
+        return refuse("cannot allocate private staging in Trash")
+    }
+    let ticket = try { buf.to_str()? } catch { std.Malformed { .. } => { return refuse("invalid ticket") }, }
+    let stage = Directory.open(trash, ticket)
+    if stage == 0 { return refuse("cannot open staging directory") }
+    defer Directory.close(stage)
+    let .Some(id) = snapshot(stage, 1) else { return refuse("unsafe staging directory") }
+    let path = join(trash_path, ticket)
+    std.sys.Stdio.write_out("Private staging folder: ${terminal_path(path)}\n")?
+    let .Some(latest) = configured_paths(base, true) else { return refuse("cannot recheck protections. Original retained") }
+    if excluded(item.path, latest) || !pinned(path, id, 1) ||
+       Quarantine.relocate(source, leaf, stage, item.destination, item.stamp) != 1 {
+        return refuse("staging refused. Original retained")
+    }
+    if !arrived(stage, item.destination, item.stamp) || !pinned(path, id, 1) || Quarantine.idle(path) != 1 {
+        return refuse("staging changed or in use. Recover staged files from Trash")
+    }
+    let .Some(current) = configured_paths(base, true) else { return refuse("cannot verify rules. Recover the app from staging in Trash") }
+    if excluded(item.path, current) { return refuse("protection changed. Recover the app from staging in Trash") }
+    let result = Directory.app_purge(manifest, trash, ticket, stage)
+    if result == 0 { return refuse("staged files changed. Recover staged files from Trash") }
+    if result != 1 { return refuse("permanent removal interrupted. Some files may be gone. Check staging in Trash for remaining files") }
+    record_move(base, "permanent")
+    std.sys.Stdio.write_out("Permanently removed ${terminal_path(app.path)}. ${count} data item(s) moved to Trash.\n")?
+    0
+}

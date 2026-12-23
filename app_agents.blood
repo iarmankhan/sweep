@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+// Ownership requires both the exact label and the original executable path.
+// After the app moves, verify its metadata in Trash against that same path.
+priv fn inactive_app_agent(base: str, app: AppListing, path: str, bundle: str) -> bool needs { Directory } {
+    let name = "${app.bundle_id}.plist"
+    let folder = join(base, "Library/LaunchAgents")
+    if Directory.login_home(base) != 1 || app.source != "App" || path != join(folder, name) ||
+        app.path != join(join(base, "Applications"), basename(app.path)) { return false }
+    let contents = Directory.open(0, join(bundle, "Contents"))
+    if contents == 0 { return false }
+    defer Directory.close(contents)
+    if Directory.lint_plist(contents, "Info.plist") != 0 { return false }
+    let buf = std.bytes.Bytes.zeroed(262144)
+    let info = app_info(bundle, mut buf)
+    if info.id != app.bundle_id || info.executable.is_empty() { return false }
+    let bin = Directory.open(contents, "MacOS")
+    if bin == 0 { return false }
+    defer Directory.close(bin)
+    if Directory.app_executable(bin, info.executable) != 1 { return false }
+    let dir = Directory.open(0, folder)
+    if dir == 0 { return false }
+    defer Directory.close(dir)
+    let meta: Vec<u64> = [0,0,0]
+    Directory.app_entry(dir, name, mut meta.items.slice_mut(0, 3)) == 1 &&
+        preview_spelling(dir, name, meta, true) == name && Directory.lint_plist(dir, name) == 0 &&
+        agent_program(dir, name, meta[2], app.bundle_id) == join(app.path, "Contents/MacOS/${info.executable}") &&
+        Directory.agent_idle(base, app.bundle_id) == 1
+}

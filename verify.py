@@ -464,7 +464,12 @@ def interactive_analyzer(root):
             assert b"Old Downloads" in frame(b"b")
             archive.unlink()
             assert b"Old Downloads" not in frame(b"r")
-        os.write(master, b"q")
+        # Queue quit with refresh. A cancelled recursive scan must unwind
+        # without publishing partial rows or waiting for the browser again.
+        for i in range(256):
+            put(root / "Fresh/nested" / str(i))
+        cancelled = frame(b"rq", b"Scan cancelled")
+        assert b"q quit" not in cancelled
         assert proc.wait(timeout=5) == 0
         restored = termios.tcgetattr(slave)
         if sys.platform == "darwin":

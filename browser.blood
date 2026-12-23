@@ -326,12 +326,14 @@ priv fn browser(root: str, home: str, top: Report, preview: bool) -> u8 needs { 
         view.device_labels = Map.new<str, str>()
         view.preview = preview || stack[index].shortcut
         let can_trash = !view.preview && std.os.macos() && file_move_folder(base, path, true)
-        let scan = AnalysisScan { browser_files: can_trash, home: scope.clone(), deadline: Directory.clock_ms()+15000,
+        if !first || !path.is_empty() { std.sys.Stdio.write_out("Scanning…  q cancel\n")? }
+        let scan = AnalysisScan { interactive: true, browser_files: can_trash, home: scope.clone(), deadline: Directory.clock_ms()+15000,
             explicit: scope.is_empty(), details: !path.is_empty() }
         if path.is_empty() {
             if first { report = top.clone() }
             else {
                 report = overview_scan(scope, false, mut scan)
+                if scan.cancelled { std.sys.Stdio.write_out("Scan cancelled\n")?; return exit_code }
                 overview_shortcuts(scope, scan.entries, mut report)
             }
         } else {
@@ -341,6 +343,7 @@ priv fn browser(root: str, home: str, top: Report, preview: bool) -> u8 needs { 
             let device = Directory.device(dir)
             if device == 0 || (!scope.is_empty() && Directory.local(dir) != 1) { return refuse("cannot verify volume") }
             report.bytes = analysis_walk(dir, path, device, 0, true, mut scan, mut report)
+            if scan.cancelled { std.sys.Stdio.write_out("Scan cancelled\n")?; return exit_code }
             if !base.is_empty() && path == join(base, "Library/Developer/CoreSimulator/Devices") {
                 view.device_labels = simulator_labels(dir, report.items)
             }

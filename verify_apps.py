@@ -151,8 +151,8 @@ def verify(home):
     assert str(reports / "Electron-2026.ips") not in beta["review_only"], beta
     [preview] = invoke(app, "--permanent", "-n", "--json")
     assert not preview["disposable"] and not preview["personal"]
-    assert subprocess.run([BIN, "uninstall", app, "--permanent", "--with-data", "-n", "--json"],
-                          env=env, capture_output=True).returncode == 2
+    [blocked] = invoke(app, "--permanent", "--with-data", "-n", "--json")
+    assert blocked["blocked_reason"] and not blocked["personal"] and not blocked["disposable"]
     assert before == {p: p.lstat().st_mtime_ns for p in home.rglob("*")}
     assert prefs.read_bytes() == b"fixture" and (data / "Containers/org.demo.fixture").is_symlink()
 
@@ -192,6 +192,9 @@ def verify(home):
     (companion / "payload").unlink()
     companion.rmdir()
     relative.unlink()
+    [permanent] = invoke(app, "--permanent", "--with-data", "-n", "--json")
+    assert permanent["disposable"] == [str(cache)] and permanent["personal"] == [str(prefs)], permanent
+    assert not permanent["review_only"]
     for malformed in (target.replace("Applications/", "Missing/../Applications/"),
                       f"{apps}/./{app.name}", f"{apps}//{app.name}"):
         relative.symlink_to(malformed)
@@ -406,6 +409,31 @@ def verify(home):
     stage.rmdir()
     interact(home, env, permanent, prompts + [(phrase, phrase + b"\n")])
     assert not sibling.exists() and beta.is_dir() and set(trash.iterdir()) == saved
+    # Final confirmation covers Trash and bundle deletion. A changed data
+    # file or bundle child must stop both before either action starts.
+    selected = (*permanent, "--with-data")
+    plist.parent.mkdir(parents=True)
+    plist.write_bytes(original)
+    payload.write_bytes(b"second bundle")
+    personal = data / "Preferences/org.demo.fixture.beta.plist"
+    personal.write_bytes(b"initial")
+    # A pasted response to data review cannot approve permanent deletion.
+    queued = prompts[:1] + [(b"Type yes", b"yes\n" + phrase + b"\n")]
+    interact(home, env, selected, queued + [(b"Type " + phrase, b"\n")])
+    assert personal.is_file() and beta.is_dir() and sibling.exists() and set(trash.iterdir()) == saved
+
+    def change_data():
+        personal.write_bytes(b"edited")
+        return phrase + b"\n"
+
+    for change in (change_data, change_child):
+        interact(home, env, selected, prompts + [(phrase, change)], expected=1)
+        assert personal.read_bytes() == b"edited" and beta.is_dir() and sibling.exists() and set(trash.iterdir()) == saved
+    # Toggle off the first (cache) row. Only the preference goes to Trash.
+    interact(home, env, selected, prompts[:1] + [(b"Type yes", b"1\n"), prompts[1], (phrase, phrase + b"\n")])
+    moved = trash / f"Sweep - Preferences - {personal.name}"
+    assert not sibling.exists() and beta.is_dir() and not personal.exists()
+    assert moved.read_bytes() == b"edited" and set(trash.iterdir()) == saved | {moved}
     sessions = json.loads(subprocess.check_output([BIN, "history", "--json"], env=env))["sessions"]
     assert sessions[0]["command"] == "uninstall" and sessions[0]["actions"]["removed"] == 1
     assert sum(row["actions"]["trashed"] for row in sessions) >= 2

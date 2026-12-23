@@ -21,11 +21,7 @@ priv fn pam_enabled(text: str) -> bool {
 
 // Only manage the standard local policy, never rewrite a custom stack.
 priv fn pam_plan(main: str, local: str, enable: bool) -> Option<str> {
-    let included = false
-    for line in main.lines() {
-        if pam_fields(line) == "auth include sudo_local" { included = true }
-    }
-    if !included || pam_enabled(main) || local.contains("\x00") || local.contains("\\") { return .None }
+    if primary_plan(main, false).is_none() || !plain_policy(local) { return .None }
     let next: Vec<str> = []
     let found = false
     for line in local.lines() {
@@ -61,7 +57,10 @@ priv fn touch_command(opts: Options) -> u8 needs { Directory, std.sys.Env, std.s
         let .Some(contents) = read_log(overlay) else { return refuse("cannot inspect sudo_local") }
         contents
     }
-    let active = pam_enabled(policy) || pam_enabled(local)
+    let included = for line in policy.lines() {
+        if !line.contains("#") && pam_fields(line) == "auth include sudo_local" { break true }
+    } else { false }
+    let active = pam_enabled(policy) || (included && pam_enabled(local))
     let state = if active { "enabled" } else { "not configured" }
     std.sys.Stdio.write_out("Touch ID is ${state} for sudo\n")?
     if op == "status" { return 0 }
@@ -77,6 +76,9 @@ priv fn touch_command(opts: Options) -> u8 needs { Directory, std.sys.Env, std.s
         std.sys.Stdio.write_out("\n")?
         if key == 'q' || key == 'Q' || key == 27 { return 0 }
         if key != 10 && key != 13 { return refuse("cancelled") }
+    }
+    if pam_enabled(policy) {
+        return legacy_touch(policy, local, enable, opts.preview, fixture, op.is_empty())?
     }
     if active == enable { return 0 }
     let .Some(next) = pam_plan(policy, local, enable) else {
@@ -108,4 +110,92 @@ test "only toggle the local Touch ID rule in standard sudo policies" {
     assert (pam_plan(main, on, false) ?? "") == "# Local settings\n#${TOUCH_RULE}\n"
     assert pam_plan(main, "auth required custom.so", true).is_none()
     assert pam_plan("auth required pam_opendirectory.so", off, true).is_none()
+}
+
+priv fn plain_policy(policy: str) -> bool {
+    if policy.len() > 65536 || policy.contains("\\") { return false }
+    for c in policy.chars() {
+        if c != 9 && c != 10 && (c < 32 || c > 126) { return false }
+    }
+    for line in policy.lines() {
+        if line.contains("#") && !line.trim().starts_with("#") { return false }
+    }
+    true
+}
+
+// Only remove the exact rule beside the include. Keep every other byte.
+priv fn primary_plan(policy: str, legacy: bool) -> Option<str> {
+    if !plain_policy(policy) || !policy.ends_with("\n") { return .None }
+    let include = false
+    let removed = 0u64
+    let smartcard = false
+    let password = false
+    let result = ""
+    for line in policy.lines() {
+        let rule = pam_fields(line)
+        if !rule.is_empty() {
+            if !include || (legacy && removed == 0) {
+                if rule == "auth include sudo_local" && !include { include = true }
+                else if legacy && removed == 0 && rule == "auth sufficient pam_tid.so" {
+                    removed = line.len() + 1
+                    continue
+                } else { return .None }
+            } else if !password {
+                if rule == "auth sufficient pam_smartcard.so" && !smartcard { smartcard = true }
+                else if rule == "auth required pam_opendirectory.so" { password = true }
+                else { return .None }
+            } else if !rule.starts_with("account ") && !rule.starts_with("session ") &&
+                      !rule.starts_with("password ") { return .None }
+        }
+        result.push(line)
+        result.push("\n")
+    }
+    if password && result.len() + removed == policy.len() { .Some(move result) } else { .None }
+}
+
+priv fn legacy_touch(policy: str, local: str, enable: bool, preview: bool, fixture: bool, menu: bool) -> u8
+    needs { Directory, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(primary) = primary_plan(policy, true) else {
+        if preview { std.sys.Stdio.write_out("Custom or legacy PAM configuration. Manual review required.\n")?; return 0 }
+        return refuse("cannot verify a standard sudo_local include and password fallback")
+    }
+    // Parse the overlay even when it would remain unchanged.
+    let .Some(on) = pam_plan(primary, local, true) else { return refuse("custom sudo_local configuration. Manual review required") }
+    let next = if pam_enabled(local) == enable { local.clone() }
+        else if enable { on.clone() } else { pam_plan(primary, local, false) ?? "" }
+    if !local.is_empty() && next.is_empty() { return refuse("cannot verify sudo_local") }
+    let action = if enable { "enable" } else { "disable" }
+    let description = if enable { "Migrate the existing Touch ID rule to sudo_local" } else { "Disable Touch ID in the sudo policies" }
+    std.sys.Stdio.write_out("${description}. The legacy rule in /etc/pam.d/sudo will be removed.\n")?
+    if preview { return 0 }
+    if menu { std.sys.Stdio.write_out("Run sudo sweep touchid ${action} to review this change.\n")?; return 0 }
+    if fixture || Directory.terminal() != 1 || Directory.pam_admin() != 1 || Directory.browse_prepare() != 1 {
+        return refuse("requires a confirmed administrator session")
+    }
+    if answer("Type ${action} touchid to edit the sudo policies > ")? != "${action} touchid" { return 0 }
+    let status = Directory.pam_migrate(policy, local, next, primary)
+    if status < 0 { return refuse("partial update possible. Check sudo and sudo_local before retrying") }
+    if status != 1 { return refuse("cannot safely migrate the sudo policies") }
+    std.sys.Stdio.write_out("Removed the legacy Touch ID rule from sudo.\n")?
+    0
+}
+
+test "legacy Touch ID migration retains the password fallback and refuses custom order" {
+    let include = "auth include sudo_local\n"
+    let fallback = "auth required pam_opendirectory.so\n"
+    let touch = "${TOUCH_RULE}\n"
+    let text = "# header\n${include}\n${touch}${fallback}# footer\n"
+    assert (primary_plan(text, true) ?? "") == "# header\n${include}\n${fallback}# footer\n"
+    assert primary_plan("${include}${touch}", true).is_none()
+    assert primary_plan("${include}${touch}${touch}${fallback}", true).is_none()
+    assert primary_plan("${include}${fallback}${touch}", true).is_none()
+    assert primary_plan("${touch}${include}auth required custom.so\n${fallback}", true).is_none()
+    let card = "auth sufficient pam_smartcard.so\n"
+    assert primary_plan("${touch}${include}${card}${fallback}", true).is_some()
+    assert primary_plan("${include}${touch}${card}${card}${fallback}", true).is_none()
+    assert primary_plan("${include}${touch}${fallback}${card}", true).is_none()
+    assert primary_plan("${touch}auth include sudo_local#other\n${fallback}", true).is_none()
+    assert primary_plan("${include}${touch}auth required pam_opendirectory.so#other\n", true).is_none()
+    assert pam_plan("${include}auth required other.so\n${fallback}", "", true).is_none()
+    assert pam_plan("${include}${fallback}", "\x0c${touch}", false).is_none()
 }

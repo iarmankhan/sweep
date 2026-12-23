@@ -131,7 +131,6 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, Direc
     if command == "purge" && opts.permanent && (!opts.yes || opts.paths || !opts.words.is_empty() || opts.json) {
         return usage_error("purge --permanent requires --yes and default or configured roots. Omit --json and --paths")
     }
-    if opts.permanent && opts.with_data { return usage_error("permanent removal is bundle-only. Omit --with-data") }
     if opts.with_data && (opts.keep_data || opts.list) {
         return usage_error("--with-data conflicts with --keep-data or --list")
     }

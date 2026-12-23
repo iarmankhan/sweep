@@ -66,13 +66,23 @@ def verify_touchid(home):
     env = dict(HOME=str(home), PATH="/usr/bin:/bin")
     policy = home / "sudo"
     overlay = home / "sudo_local"
-    policy.write_text("auth include sudo_local\n")
+    policy.write_text("auth include sudo_local\nauth required pam_opendirectory.so\n")
     overlay.write_text("auth sufficient pam_tid.so\n")
     overlay.chmod(0o444)
     pam = dict(env, MOLE_TEST_MODE="1", MOLE_PAM_SUDO_FILE=str(policy), MOLE_PAM_SUDO_LOCAL_FILE=str(overlay))
     verify_quarantine.interact(home, pam, ("touchid",), [(b"show instructions (disable)", b"q")])
     verify_quarantine.interact(home, pam, ("touchid", "-n"), [(b"preview (disable)", b"\r"), (b"Would disable Touch ID", b"")])
     assert overlay.read_text() == "auth sufficient pam_tid.so\n"
+    policy.write_text("#auth include sudo_local\nauth required pam_opendirectory.so\n")
+    assert b"not configured" in subprocess.check_output([BIN, "touchid", "status"], env=pam)
+    assert subprocess.run([BIN, "touchid", "enable"], env=pam, capture_output=True).returncode
+    policy.write_text("auth include sudo_local\nauth sufficient pam_tid.so\nauth required pam_opendirectory.so\n")
+    before = policy.read_bytes(), overlay.read_bytes()
+    for action, expected in (("enable", b"Migrate"), ("disable", b"Disable")):
+        result = subprocess.check_output([BIN, "touchid", action, "-n"], env=pam)
+        assert expected in result and b"legacy rule" in result
+        assert subprocess.run([BIN, "touchid", action], env=pam, input=b"yes\n", capture_output=True).returncode
+        assert (policy.read_bytes(), overlay.read_bytes()) == before
 
 
 def verify_databases(home):

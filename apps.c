@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -62,6 +63,15 @@ int64_t sweep_app_info(uint64_t dir, uint8_t *out, size_t cap) {
 
 int64_t sweep_app_receipt(uint64_t dir, uint8_t *out, size_t cap) {
     return app_metadata("INSTALL_RECEIPT.json", dir, out, cap);
+}
+
+int32_t sweep_app_executable(uint64_t dir, const uint8_t *name, size_t n) {
+    char leaf[NAME_MAX + 1];
+    struct stat st;
+    int fd = dirfd((DIR *)(uintptr_t)dir);
+    return app_leaf(leaf, name, n) && !fstatat(fd, leaf, &st, AT_SYMLINK_NOFOLLOW) &&
+           S_ISREG(st.st_mode) && !(st.st_mode & 06022) &&
+           !faccessat(fd, leaf, R_OK | X_OK, AT_SYMLINK_NOFOLLOW);
 }
 
 int32_t sweep_app_entry(uint64_t dir, const uint8_t *name, size_t n, uint64_t *meta, size_t count) {
@@ -370,6 +380,21 @@ static int staged_nodes(int fd, const struct app_node *nodes, int roots, int com
     return 1;
 }
 
+// Before moving any data, check the approved bundle in its original
+// directory. Its siblings are unrelated and must never enter the manifest.
+int32_t sweep_app_unchanged(uint64_t handle, uint64_t source) {
+    struct app_plan *plan = (void *)(uintptr_t)handle;
+    if (!plan || !plan->roots || plan->roots->next) return 0;
+    struct app_node *root = plan->roots;
+    int fd = app_subdir(dirfd((DIR *)(uintptr_t)source), root->name, &root->identity);
+    if (fd < 0) return 0;
+    struct stat st;
+    int ok = !fstat(fd, &st) && same_version(&st, &root->identity, 0) &&
+        staged_nodes(fd, root->children, 0, 0);
+    close(fd);
+    return ok;
+}
+
 int32_t sweep_app_purge(uint64_t handle, uint64_t trash, const uint8_t *ticket,
                         size_t n, uint64_t stage) {
     struct app_plan *plan = (void *)(uintptr_t)handle;
@@ -385,5 +410,32 @@ int32_t sweep_app_purge(uint64_t handle, uint64_t trash, const uint8_t *ticket,
     if (!staged_nodes(fd, plan->roots, 1, 1) ||
         fstatat(parent, leaf, &current, AT_SYMLINK_NOFOLLOW) || !same_object(&staging, &current) ||
         unlinkat(parent, leaf, AT_REMOVEDIR)) return -1;
+    return 1;
+}
+
+extern int sweep_capture_root(char *const [], char *, size_t, size_t *, int);
+extern int32_t sweep_login_home(const uint8_t *, size_t);
+
+// A stopped but registered job is still loaded. Only accept launchd's
+// explicit unknown-service response for this label in both user domains.
+int32_t sweep_app_agent_idle(const uint8_t *base, size_t len, const uint8_t *id, size_t n) {
+    if (!sweep_login_home(base, len) || getenv("MOLE_TEST_MODE") || getenv("MOLE_TEST_NO_AUTH") ||
+        !n || n > 249 || memchr(id, '/', n) || memchr(id, 0, n)) return 0;
+    const char *domains[] = {"gui", "user"};
+    char target[300], missing[360], result[1024];
+    unsigned long uid = (unsigned long)geteuid();
+    for (size_t i = 0; i < 2; ++i) {
+        snprintf(target, sizeof target, "%s/%lu/%.*s", domains[i], uid, (int)n, (const char *)id);
+        snprintf(missing, sizeof missing, "Could not find service \"%.*s\" in domain for user%s: %lu\n",
+                 (int)n, (const char *)id, i ? "" : " gui", uid);
+        char *argv[] = {"/bin/launchctl", "print", target, NULL};
+        size_t used = 0;
+        if (sweep_capture_root(argv, result, sizeof result - 1, &used, 2000) != 113 ||
+            memchr(result, 0, used)) return 0;
+        result[used] = 0;
+        const char *line = result;
+        if (!strncmp(line, "Bad request.\n", 13)) line += 13;
+        if (strcmp(line, missing)) return 0;
+    }
     return 1;
 }

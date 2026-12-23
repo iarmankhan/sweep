@@ -118,7 +118,7 @@ static int read_paste(uint8_t *text, size_t cap) {
     return -1;
 }
 
-// Only the blocking key read uses noncanonical input. Defer termination and
+// Only the key read uses noncanonical input. Defer termination and
 // suspension until the original settings are back, even on a partial escape.
 static int32_t read_key(int browser, int ticks, uint8_t *paste, size_t cap) {
     struct termios saved;
@@ -135,7 +135,8 @@ static int32_t read_key(int browser, int ticks, uint8_t *paste, size_t cap) {
     int key = -1;
     if (!tcsetattr(STDIN_FILENO, TCSANOW, &input)) {
         if (!ticks) (void)write(STDOUT_FILENO, "\033[?2004h", 8);
-        while (!(key = read_byte(100))) {
+        while (!(key = read_byte(ticks < 0 ? 0 : 100))) {
+            if (ticks < 0) break;
             if (sigpending(&pending)) { key = -1; break; }
             for (size_t i = 0; i < sizeof stop / sizeof *stop; i++)
                 if (sigismember(&pending, stop[i])) key = -1;
@@ -146,7 +147,7 @@ static int32_t read_key(int browser, int ticks, uint8_t *paste, size_t cap) {
             if (prefix == '[' || prefix == 'O') {
                 int arrow = read_byte(70);
                 // Consume an entire paste even in shortcut-only menus.
-                if (!ticks && arrow == '2' && read_byte(70) == '0' &&
+                if (ticks <= 0 && arrow == '2' && read_byte(70) == '0' &&
                     read_byte(70) == '0' && read_byte(70) == '~') key = read_paste(paste, cap);
                 else if (!browser) key = arrow == 'A' ? 'k' : arrow == 'B' ? 'j' : 0;
                 else if (arrow >= 'A' && arrow <= 'D') key = 256 + arrow - 'A';
@@ -172,6 +173,9 @@ int32_t sweep_menu_key(void) { return read_key(0, 0, NULL, 0); }
 int32_t sweep_menu_browse_key(void) { return read_key(1, 0, NULL, 0); }
 
 int32_t sweep_menu_browse_input(uint8_t *text, size_t cap) { return read_key(1, 0, text, cap); }
+
+// A negative timeout polls without waiting or repainting paste controls.
+int32_t sweep_menu_scan_key(void) { return read_key(1, -1, NULL, 0); }
 
 // Read for up to one status frame. Restore the terminal even on signals.
 int32_t sweep_menu_status_key(void) { return read_key(1, 10, NULL, 0); }
