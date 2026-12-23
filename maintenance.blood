@@ -405,7 +405,9 @@ priv fn maintenance(command: str, opts: Options) -> u8 needs { std.sys.Env, std.
     if opts.whitelist {
         if opts.json { std.sys.Stdio.write_out("${std.json.encode(rules)}\n")?; return 0 }
         for rule in rules { std.sys.Stdio.write_out("${terminal_path(rule)}\n")? }
-        if opts.preview || Directory.terminal() == 0 { return 0 }
+        if !opts.preview && Directory.terminal() == 0 { return 0 }
+        show_optimization_catalog(rules)?
+        if opts.preview { return 0 }
         return edit_settings(base, 2)?
     }
     let .Some(protections) = optimization_paths(base, rules) else { return setting_refusal(base, 1, "cannot verify path protections") }

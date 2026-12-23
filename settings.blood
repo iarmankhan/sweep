@@ -44,15 +44,24 @@ priv fn setting_filename(key: i32) -> str {
     if key == 0 { "purge_paths" } else if key == 1 { "whitelist" } else { "whitelist_optimize" }
 }
 
+// These are the only retired identifiers in Mole's optimization catalog.
+// Keep custom diagnostic paths and unknown task IDs intact.
+priv fn retired_optimization(rule: str) -> bool {
+    rule == "dock_refresh" || rule == "memory_pressure_relief" || rule == "launch_services_rebuild"
+}
+
 priv fn optimization_rules(base: str) -> Option<Vec<str>> needs { Directory } {
     let .Some(local) = setting(base, "sweep", 2) else { return .None }
     let .Some(upstream) = setting(base, "mole", 2) else { return .None }
     let .Some(legacy) = setting(base, "mole", 3) else { return .None }
     let names: Vec<str> = []
+    let seen = Set.new<str>()
     for text in [local.text, upstream.text, legacy.text] {
         for line in text.lines() {
             let rule = line.trim()
-            if !rule.is_empty() && !rule.starts_with("#") && !names.contains(rule) { names.push(rule) }
+            if rule.is_empty() || rule.starts_with("#") || retired_optimization(rule) { continue }
+            let expanded = if rule.starts_with("~/") { join(base, rule[2..]) } else { rule.clone() }
+            if seen.insert(move expanded) { names.push(rule) }
         }
     }
     .Some(names)
@@ -78,8 +87,44 @@ priv fn disabled(rules: Vec<str>, action: str) -> bool {
     false
 }
 
-// Preserve protections for all imported tasks, even when execution is unavailable.
-priv const OPTIMIZATIONS: str = "cache_refresh saved_state_cleanup fix_broken_configs network_optimization sqlite_vacuum prevent_network_dsstore legacy_overrides_audit network_stack_optimize disk_permissions_repair spotlight_index_optimize spotlight_orphan_rules_cleanup periodic_maintenance shared_file_list_repair disk_verify login_items_audit quarantine_cleanup launch_agents_cleanup notification_cleanup coreduet_cleanup"
+priv struct Optimization { id: str, label: str }
+
+priv fn optimization_catalog() -> Vec<Optimization> {
+    [
+        Optimization { id: "cache_refresh", label: "Finder Cache Refresh" },
+        Optimization { id: "saved_state_cleanup", label: "App State Cleanup" },
+        Optimization { id: "fix_broken_configs", label: "Broken Config Repair" },
+        Optimization { id: "network_optimization", label: "Network Cache Refresh" },
+        Optimization { id: "sqlite_vacuum", label: "Database Optimization" },
+        Optimization { id: "prevent_network_dsstore", label: "Prevent Finder .DS_Store" },
+        Optimization { id: "legacy_overrides_audit", label: "Legacy Overrides" },
+        Optimization { id: "network_stack_optimize", label: "Network Stack Refresh" },
+        Optimization { id: "disk_permissions_repair", label: "Permission Repair" },
+        Optimization { id: "spotlight_index_optimize", label: "Spotlight Optimization" },
+        Optimization { id: "spotlight_orphan_rules_cleanup", label: "Spotlight Orphan Rules" },
+        Optimization { id: "periodic_maintenance", label: "Periodic Maintenance" },
+        Optimization { id: "shared_file_list_repair", label: "Shared File Lists" },
+        Optimization { id: "disk_verify", label: "Disk Health" },
+        Optimization { id: "login_items_audit", label: "Login Items Audit" },
+        Optimization { id: "quarantine_cleanup", label: "Quarantine Database Cleanup" },
+        Optimization { id: "launch_agents_cleanup", label: "Launch Agents Cleanup" },
+        Optimization { id: "notification_cleanup", label: "Notifications" },
+        Optimization { id: "coreduet_cleanup", label: "Usage Data" },
+    ]
+}
+
+priv fn known_optimization(value: str) -> bool {
+    for task in optimization_catalog() { if task.id == value { return true } }
+    false
+}
+
+priv fn show_optimization_catalog(rules: Vec<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("Optimization whitelist  [x] protected by task name\n")?
+    for task in optimization_catalog() {
+        let mark = if disabled(rules, task.id) { "x" } else { " " }
+        std.sys.Stdio.write_out("  [${mark}] ${task.label}  ${task.id}\n")?
+    }
+}
 
 priv fn edit_settings(base: str, key: i32) -> u8 needs { Directory, std.sys.Stdio } fails { std.sys.IoError } {
     let .Some(previous) = setting(base, "sweep", key) else { return refuse("cannot safely read Sweep settings") }
@@ -90,9 +135,12 @@ priv fn edit_settings(base: str, key: i32) -> u8 needs { Directory, std.sys.Stdi
     } else {
         std.sys.Stdio.write_out("Additional protections are combined with imported rules.\n")?
     }
-    if key == 2 { std.sys.Stdio.write_out("Enter a protected path or task name: ${OPTIMIZATIONS}\n")? }
+    if key == 2 { std.sys.Stdio.write_out("Enter a protected path or task ID from the list above.\n")? }
     let entries: Vec<str> = []
-    for line in previous.text.lines() { if !line.trim().is_empty() { entries.push(line.clone()) } }
+    for line in previous.text.lines() {
+        if line.trim().is_empty() || (key == 2 && retired_optimization(line.trim())) { continue }
+        entries.push(line.clone())
+    }
     loop {
         for i in 0..entries.len() {
             std.sys.Stdio.write_out("  ${i+1}  ${terminal_path(entries[i])}\n")?
@@ -108,7 +156,7 @@ priv fn edit_settings(base: str, key: i32) -> u8 needs { Directory, std.sys.Stdi
             entries = move kept
         } else {
             if value.contains("\n") || value.contains("\r") || value.starts_with("#") { return usage_error("one entry at a time") }
-            if key == 2 && value != "*" && !OPTIMIZATIONS.split(" ").contains(value) &&
+            if key == 2 && value != "*" && !known_optimization(value) &&
                parse_paths(base, true, value).is_none() { return usage_error("unknown optimization or invalid protected path") }
             if entries.contains(value) { continue }
             entries.push(value)

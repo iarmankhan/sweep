@@ -20,6 +20,10 @@ The [command map](#command-map) covers accepted arguments and defaults. The [tes
 
 ## Latest development changes
 
+- RC 28 development builds list 19 Mole task IDs and names in `optimize --whitelist -n`. The catalog marks exclusions by task name. A listed task may have limited execution support. Imported rules stay in place.
+- Purge discovery recognizes standalone tox and nox configurations under existing project roots. Newly discovered environments are review-only, including in unattended scripts.
+- Status JSON omits unavailable process readings and preserves measured zeros. Hardware sizes use Mole’s binary rounding.
+
 - The menu refreshes the local update notice while idle. It keeps the highlighted command and checks the offer again when you press U.
 - Status watch intervals accept compound Go durations such as `1m30s` and `20ms20000us`. CPU alert windows require whole milliseconds. Actual sampling speed depends on the probes.
 - Installer scans read up to 64 MiB of ZIP directory metadata in 512 KiB windows. Sweep still checks only the first 50 names for an installer and validates the remaining directory before accepting a match.

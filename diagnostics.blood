@@ -70,7 +70,7 @@ priv fn battery_service(condition: str) -> bool {
 // Process names are already restricted to short ASCII labels by status.c.
 // Do not blame an app when the process list is incomplete or from an older poll.
 priv fn contributor(m: Metrics, partial: bool, cpu: bool) -> str {
-    if partial || m.process_stale || m.process_collected_at.is_empty() { return "" }
+    if partial || (m.process_stale ?? true) || m.process_collected_at.is_none() { return "" }
     let peak = 0.0
     let name = ""
     for row in m.top_processes {

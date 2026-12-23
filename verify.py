@@ -305,6 +305,12 @@ def purge_build_outputs(home):
         ("python/__pycache__", "app.cpython-313.pyc"),
     ]:
         put(hints / artifact / marker, b"output")
+    for folder, marker in [("legacy/.tox", "tox.ini"), ("standalone/.tox", "tox.toml"), ("sessions/.nox", "noxfile.py")]:
+        put(hints / folder / "py311/pyvenv.cfg", b"home=/fixture")
+        put((hints / folder).parent / marker)
+    put(hints / "linked/.tox/personal", b"keep")
+    (hints / "linked/tox.ini").symlink_to(hints / "legacy/tox.ini")
+    put(hints / "manual/.nox/personal", b"keep")
     put(hints / "python/.pytest_cache/CACHEDIR.TAG", tag)
     put(hints / "python/.mypy_cache/CACHEDIR.TAG", b"personal")
     put(hints / "go/go.mod")
@@ -321,6 +327,7 @@ def purge_build_outputs(home):
     data = json.loads(subprocess.check_output([BIN, "purge", "-n", "--json"], env=env))
     rows = [row for row in data["items"] if Path(row["path"]).is_relative_to(hints)]
     assert {Path(row["path"]).relative_to(hints).as_posix() for row in rows} == {
+        "legacy/.tox", "standalone/.tox", "sessions/.nox",
         "rust/target", "swift/.build", "cmake/build", "web/.next", "python/__pycache__", "python/.pytest_cache"}
     assert all(row["review_only"] for row in rows)
     before = snapshot(hints)

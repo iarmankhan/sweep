@@ -514,6 +514,22 @@ esac
     assert alias.read_bytes() == b"manual install"
 
 
+def verify_optimization_whitelist(home):
+    env = dict(HOME=str(home), TERM="dumb", PATH="/usr/bin:/bin")
+    rules = home / ".config/mole/whitelist_optimize"
+    imported = (f"dock_refresh\nmemory_pressure_relief\nlaunch_services_rebuild\n"
+                f"~/Library/Protected\n{home}/Library/Protected\ncustom_task\nsystem_maintenance\n").encode()
+    put(rules, imported)
+    rules.chmod(0o600)
+    cmd = [BIN, "optimize", "--whitelist"]
+    preview = subprocess.check_output([*cmd, "-n"], env=env)
+    assert b"[x] Network Cache Refresh  network_optimization" in preview
+    assert b"[ ] Login Items Audit  login_items_audit" in preview
+    assert json.loads(subprocess.check_output([*cmd, "--json"], env=env)) == [
+        "~/Library/Protected", "custom_task", "system_maintenance"]
+    assert rules.read_bytes() == imported and not (home / ".config/sweep").exists()
+
+
 def verify(home):
     prefix = home / "brew"
     env = dict(HOME=str(home), HOMEBREW_PREFIX=str(prefix), PATH="/usr/bin:/bin")
@@ -708,6 +724,7 @@ fi
 if __name__ == "__main__":
     os.umask(0o077)
     with tempfile.TemporaryDirectory() as tmp:
+        verify_optimization_whitelist(Path(tmp).resolve() / "optimization")
         verify(Path(tmp).resolve())
         verify_brew_relink(Path(tmp).resolve() / "relink")
         verify_standalone(Path(tmp).resolve() / "standalone")

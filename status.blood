@@ -51,8 +51,13 @@ priv struct Metrics {
     batteries: Vec<BatteryInfo>, thermal: ThermalInfo, network_history: TrafficHistory,
     health_score: u64, health_score_msg: str,
     process_watch: ProcessWatchConfig = ProcessWatchConfig {}, process_alerts: Option<Vec<ProcessAlert>> = .None,
-    top_processes: Vec<ProcessInfo>, process_collected_at: str, process_stale: bool,
-    zombie_count: Option<u64>, zombie_parents: Vec<ZombieParent>, zombie_parents_complete: bool,
+    top_processes: Vec<ProcessInfo>,
+    // Omit unavailable measurements. A measured zero or false is meaningful.
+    @std.Json(omit_empty: true) process_collected_at: Option<str>,
+    @std.Json(omit_empty: true) process_stale: Option<bool>,
+    @std.Json(omit_empty: true) zombie_count: Option<u64>,
+    zombie_parents: Vec<ZombieParent>,
+    @std.Json(omit_empty: true) zombie_parents_complete: Option<bool>,
     trash_size: u64, trash_approx: bool, proxy: ProxyStatus, disk_io: Option<Transfer>, network: Vec<Traffic>,
 }
 
@@ -61,6 +66,25 @@ priv struct Metrics {
 priv fn status_json(move m: Metrics) -> str {
     if m.disk_io.is_none() { m.disk_io = .Some(Transfer { read_rate: 0.0, write_rate: 0.0 }) }
     std.json.encode(m)
+}
+
+// Mole internal/units.BytesBin rounds hardware sizes to one decimal
+// (ties to even), promotes rounded 1024 values and stops at TB.
+priv fn hardware_size(bytes: u64) -> str {
+    if bytes < 1024 { return "${bytes} B" }
+    let units: Vec<str> = ["KB", "MB", "GB", "TB"]
+    let index = 0u64
+    let scale = 1024u64
+    while index+1 < units.len() && bytes >= scale*1024 {
+        index += 1
+        scale *= 1024
+    }
+    let fraction = (bytes%scale)*10
+    let tenths = bytes/scale*10 + fraction/scale
+    let rest = fraction%scale
+    if rest > scale/2 || (rest == scale/2 && tenths%2 == 1) { tenths += 1 }
+    if tenths == 10240 && index+1 < units.len() { return "1.0 ${units[index+1]}" }
+    "${tenths/10}.${tenths%10} ${units[index]}"
 }
 
 priv fn percent(used: u64, total: u64) -> f64 {
@@ -94,7 +118,7 @@ priv fn dashboard(m: Metrics, screen: i32, partial: bool, prefs: DashboardPrefs,
     let face = if prefs.hidden { "" } else if blink { "  (= -.- =)" } else { "  (= ^.^ =)" }
     let count = if prefs.cores == 0 { "all" } else { "${prefs.cores}" }
     let diagnosis = status_diagnosis(m, partial)
-    let alert = cpu_alert_bar(m.process_alerts, m.process_stale)
+    let alert = cpu_alert_bar(m.process_alerts, m.process_stale ?? true)
     let compact = "${title}${face}  /  ${m.health_score}/100\n${diagnosis}${alert}\nCPU     ${m.cpu.usage.to_u64()}%\nMemory  ${m.memory.used_percent.to_u64()}%\nDisk    ${m.disks[0].used_percent.to_u64()}%\nc cores (${count})  k cat  q quit"
     if screen < 3 { return compact }
     let controls = "c cores (${count})   k mascot   q quit"
@@ -422,12 +446,14 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
             path: path.clone(), capacity: sizes[0], available: sizes[1],
             host: host, collected_at: time, uptime_seconds: v[5], uptime: up_for(v[5]), platform: platform.trim(),
             process_watch: config.clone(), process_alerts: if config.enabled { .Some(watcher.alerts.clone()) } else { .None },
-            procs: processes.count, top_processes: processes.top.clone(), process_collected_at: processes.at.clone(),
-            process_stale: stale || processes.at.is_empty(), zombie_count: processes.zombies,
-            zombie_parents: processes.parents.clone(), zombie_parents_complete: processes.complete,
+            procs: processes.count, top_processes: processes.top.clone(),
+            process_collected_at: if processes.at.is_empty() { .None } else { .Some(processes.at.clone()) },
+            process_stale: if processes.at.is_empty() { .None } else { .Some(stale) },
+            zombie_count: processes.zombies, zombie_parents: processes.parents.clone(),
+            zombie_parents_complete: if processes.zombies.is_none() { .None } else { .Some(processes.complete) },
             hardware: HardwareInfo { model: sample_text(text, 448, 128), cpu_model: sample_text(text, 576, 128),
                 refresh_rate: if hz == 0 { "" } else { "${hz}Hz" },
-                total_ram: display_size(v[3]).replace("iB", "B"), disk_size: display_size(sizes[0]).replace("iB", "B"), os_version: os.trim() },
+                total_ram: hardware_size(v[3]), disk_size: hardware_size(sizes[0]), os_version: os.trim() },
             cpu: move cpu, gpu: sample_gpus(),
             memory: MemoryInfo { total: v[3], used: v[3] - v[4], available: v[4], used_percent: ram,
                 swap_used: v[19], swap_total: v[20], cached: v[21], pressure: pressure.clone() },
@@ -516,8 +542,8 @@ test "dashboard prioritizes failing SMART and attributes load only from current 
         network: [], network_history: TrafficHistory {}, health_score: 100, health_score_msg: "Excellent",
         top_processes: [ProcessInfo { pid: 1, ppid: 0, name: "Chrome", cpu: 12.0, memory: 31.0, memory_bytes: 31 },
                         ProcessInfo { pid: 2, ppid: 0, name: "Xcode", cpu: 82.0, memory: 2.0, memory_bytes: 2 }],
-        process_collected_at: "current", process_stale: false, zombie_count: .None, zombie_parents: [],
-        zombie_parents_complete: true, trash_size: 0, trash_approx: false,
+        process_collected_at: .Some("current"), process_stale: .Some(false), zombie_count: .Some(0), zombie_parents: [],
+        zombie_parents_complete: .Some(true), trash_size: 0, trash_approx: false,
         proxy: ProxyStatus { enabled: false, type: "", host: "" }, disk_io: .None,
     }
     assert dashboard(m, 1, false, DashboardPrefs {}, 14, false).contains("SMART failing, back up now")
@@ -527,11 +553,11 @@ test "dashboard prioritizes failing SMART and attributes load only from current 
     assert dashboard(m, 3, false, DashboardPrefs {}, 24, false).contains("60 B free   ~10 B purgeable")
     assert dashboard(m, 3, false, DashboardPrefs {}, 24, false).contains("Xcode high CPU")
     assert status_diagnosis(m, true) == "CPU load high"
-    m.process_stale = true
+    m.process_stale = .Some(true)
     assert status_diagnosis(m, false) == "CPU load high"
     m.cpu.usage = 20.0
     assert status_diagnosis(m, false) == "Memory pressure high"
-    m.process_stale = false
+    m.process_stale = .Some(false)
     assert status_diagnosis(m, false) == "Chrome memory pressure"
     m.memory.pressure = "normal"
     assert status_diagnosis(m, false) == "All clear"
@@ -567,7 +593,17 @@ test "dashboard prioritizes failing SMART and attributes load only from current 
     }
     let short = dashboard(m, 1, false, DashboardPrefs {}, 14, false)
     assert !short.contains("Load    ") && !short.contains("Swap    ") && !short.contains("Power   ")
+    // Mole distinguishes a successful zero count from an absent process sample.
+    let measured = std.json.encode(m)
+    assert measured.contains("\"zombie_count\":0") && measured.contains("\"process_stale\":false")
+    assert measured.contains("\"zombie_parents_complete\":true") && measured.contains("\"process_collected_at\":")
+    m.process_collected_at = .None
+    m.process_stale = .None
+    m.zombie_count = .None
+    m.zombie_parents_complete = .None
     let line = status_json(move m)
+    assert !line.contains("\"zombie_count\":") && !line.contains("\"zombie_parents_complete\":")
+    assert !line.contains("\"process_stale\":") && !line.contains("\"process_collected_at\":")
     assert line.contains("\"disk_io\":{") && line.contains("\"read_rate\":0") && line.contains("\"write_rate\":0")
 }
 
@@ -605,4 +641,11 @@ test "CPU totals weight unequal windows and preserve estimated core slots" {
     let fallback = cpu_usage(after, before, 100)
     assert fallback.per_core_estimated && fallback.per_core.len() == 2
     assert fallback.per_core[0] == 25.0 && fallback.per_core[1] == 25.0
+}
+
+test "hardware sizes round to the nearest tenth and promote at binary boundaries" {
+    assert hardware_size(500000000000) == "465.7 GB"
+    assert hardware_size(1073689395) == "1023.9 MB"
+    assert hardware_size(1073689396) == "1.0 GB"
+    assert hardware_size(1280) == "1.2 KB" && hardware_size(1792) == "1.8 KB"
 }

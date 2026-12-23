@@ -346,6 +346,10 @@ priv fn review_artifact(parent: u64, dir: u64, name: str) -> bool needs { Direct
         ".nuxt" => Directory.file(dir, "nuxt.json") == 1,
         ".pytest_cache" | ".mypy_cache" | ".ruff_cache" => !cache_tag_text(dir).is_empty(),
         "__pycache__" => python_bytecode(dir),
+        // Test runners can define their own environments without a Python
+        // package manifest. Their config is enough to offer a review only.
+        ".tox" => Directory.file(parent, "tox.ini") == 1 || Directory.file(parent, "tox.toml") == 1,
+        ".nox" => Directory.file(parent, "noxfile.py") == 1,
         "vendor" => Directory.file(parent, "composer.json") == 1 && Directory.file(dir, "autoload.php") == 1,
         ".gradle" => Directory.file(parent, "settings.gradle") == 1 || Directory.file(parent, "settings.gradle.kts") == 1,
         "build" => Directory.file(dir, "CMakeCache.txt") == 1 || Directory.file(dir, "build.ninja") == 1 ||
