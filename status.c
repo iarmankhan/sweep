@@ -514,6 +514,32 @@ extern void sweep_smart_status(const char *source, char *result, size_t cap, uin
 extern int sweep_status_external(const struct statfs *fs);
 #endif
 
+// Ask only about the startup APFS volume (including its writable Data
+// volume). Do not send Apple events to Finder or probe arbitrary mount paths.
+uint64_t sweep_volume_important_capacity(uint64_t dir) {
+#ifdef __APPLE__
+    struct statfs fs;
+    if (fstatfs(dirfd((DIR *)(uintptr_t)dir), &fs) || !(fs.f_flags & MNT_LOCAL) ||
+        strcmp(fs.f_fstypename, "apfs") || (strcmp(fs.f_mntonname, "/") &&
+        strcmp(fs.f_mntonname, "/System/Volumes/Data"))) return 0;
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)fs.f_mntonname,
+        (CFIndex)strlen(fs.f_mntonname), true);
+    if (!url) return 0;
+    CFTypeRef value = NULL;
+    int64_t bytes = 0;
+    if (CFURLCopyResourcePropertyForKey(url, kCFURLVolumeAvailableCapacityForImportantUsageKey,
+            &value, NULL) && value && CFGetTypeID(value) == CFNumberGetTypeID()) {
+        if (!CFNumberGetValue(value, kCFNumberSInt64Type, &bytes)) bytes = 0;
+    }
+    if (value) CFRelease(value);
+    CFRelease(url);
+    return bytes > 0 ? (uint64_t)bytes : 0;
+#else
+    (void)dir;
+    return 0;
+#endif
+}
+
 int32_t sweep_volume_info(uint64_t dir, uint64_t deadline, uint8_t *text, size_t cap) {
     if (cap < 2176) return -1;
     memset(text, 0, cap);

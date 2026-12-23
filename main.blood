@@ -10,7 +10,11 @@ pub extern service Directory {
     fn audit_login(mut counts: [u64]) -> i32 = "sweep_audit_login"
     fn prune_rules(expected: [u8], remove: [u8]) -> i32 = "sweep_audit_prune_rules"
     fn audit_rules(mut text: [u8]) -> i64 = "sweep_audit_rules"
+    fn brew_path(mut path: [u8]) -> i64 = "sweep_audit_brew_path"
+    fn brew_run(home: [u8], launcher: [u8], mode: i32, mut output: [u8]) -> i64 = "sweep_audit_brew_run"
+    fn brew_stamp(home: u64, save: i32) -> i32 = "sweep_audit_brew_stamp"
     fn snapshot_probe(mode: i32, mut output: [u8]) -> i64 = "sweep_audit_snapshot_probe"
+    fn docker(base: [u8], step: i32, mut id: [u64], mut output: [u8]) -> i32 = "sweep_audit_docker"
     fn dns_probe(mode: i32, mut output: [u8]) -> i64 = "sweep_audit_dns_probe"
     fn audit_lookup() -> i32 = "sweep_audit_lookup"
     fn database(dir: u64, path: [u8], mut info: [u64], apply: i32) -> i32 = "sweep_database"
@@ -22,8 +26,10 @@ pub extern service Directory {
     fn app_unique(path: [u8], id: [u8]) -> i32 = "sweep_app_unique"
     fn app_now() -> u64 = "sweep_app_now"
     fn app_last_used(path: [u8], wait_ms: u64) -> u64 = "sweep_app_last_used"
+    fn app_receipt(dir: u64, mut buf: [u8]) -> i64 = "sweep_app_receipt"
     fn app_info(dir: u64, mut buf: [u8]) -> i64 = "sweep_app_info"
     fn app_entry(dir: u64, name: [u8], mut meta: [u64]) -> i32 = "sweep_app_entry"
+    fn cask_run(home: [u8], launcher: [u8], token: [u8], timeout: i32, mut output: [u8]) -> i64 = "sweep_audit_cask"
     fn app_link(dir: u64, name: [u8], mut buf: [u8]) -> i64 = "sweep_app_link"
     fn flush_allowed() -> i32 = "sweep_flush_allowed"
     fn device(dir: u64) -> u64 = "sweep_external_device"
@@ -32,8 +38,11 @@ pub extern service Directory {
     fn local(dir: u64) -> i32 = "sweep_external_local"
     fn antigravity_idle() -> i32 = "sweep_q_antigravity_idle"
     fn editor_idle(owner: [u8]) -> i32 = "sweep_editor_idle"
+    fn volume_overview(mut ids: [u64], mut names: [u8]) -> i32 = "sweep_volume_overview"
+    fn volume_open(path: [u8], id: u64) -> u64 = "sweep_volume_open"
     fn volume_list(primary: [u8], mut data: [u64], mut text: [u8]) -> i32 = "sweep_volume_list"
     fn volume_smart(device: [u8], deadline: u64, mut result: [u8]) = "sweep_volume_smart"
+    fn volume_important_capacity(dir: u64) -> u64 = "sweep_volume_important_capacity"
     fn volume_info(dir: u64, deadline: u64, mut text: [u8]) -> i32 = "sweep_volume_info"
     fn canonical(path: [u8], mut out: [u8]) -> i64 = "sweep_external_canonical"
     fn external_uuid(dir: u64, mut out: [u8]) -> i32 = "sweep_external_uuid"
@@ -124,6 +133,7 @@ priv struct Report {
     identities: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>(),
     review_only: Vec<str> = [],
     incomplete_review: bool = false,
+    overview_mounts: Map<str, u64> = Map.new<str, u64>(),
     overview_labels: Map<str, str> = Map.new<str, str>(),
     mode: str,
     bytes: u64 = 0,

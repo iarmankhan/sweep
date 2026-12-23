@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+@derive(std.Json)
+priv struct CaskReceipt { uninstall_artifacts: Vec<Map<str, Vec<str>>> }
+
+priv fn app_only_receipt(text: str, name: str) -> bool {
+    let receipt = try { std.json.decode<CaskReceipt>(text)? } catch { std.json.Bad { .. } => { return false }, }
+    if receipt.uninstall_artifacts.len() != 1 { return false }
+    let entry = receipt.uninstall_artifacts[0]
+    let .Some(names) = entry.lookup("app") else { return false }
+    entry.len() == 1 && names.len() == 1 && names[0] == name
+}
+
+priv fn installed_artifact(room: u64, name: str) -> bool needs { Directory } {
+    let meta = Directory.open(room, ".metadata")
+    if meta == 0 { return false }
+    defer Directory.close(meta)
+    let buf = std.bytes.Bytes.zeroed(262144)
+    let n = Directory.app_receipt(meta, mut buf.slice_mut(0, 262144))
+    if n <= 0 { return false }
+    let text = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+        std.Malformed { .. } => { return false },
+    }
+    app_only_receipt(text, name)
+}
+
+// A token can install multiple bundles. Never use a selection of one app
+// as approval to remove siblings, even when they share the same receipt.
+priv fn sole_cask(app: AppListing, brew: str) -> bool needs { Directory, std.sys.Env } {
+    let token = app.uninstall_name
+    if !valid_cask_token(token) || !brew.ends_with("/bin/brew") { return false }
+    let .Some(owners) = cask_owners() else { return false }
+    let key = folded(app.path)
+    if owners.lookup(key) != .Some(token.clone()) { return false }
+    let path = join(join(brew[..brew.len()-9], "Caskroom"), token)
+    let room = Directory.open(0, path)
+    if room == 0 { return false }
+    defer Directory.close(room)
+    if !installed_artifact(room, basename(app.path)) { return false }
+    let scan = CaskScan { expected_app: app.path.clone(), deadline: Directory.clock_ms()+2000 }
+    cask_links(room, path, 1, token, mut scan) && scan.matched &&
+        scan.owners.lookup(key) == .Some(token.clone())
+}
+
+priv fn cask_listed(base: str, brew: str, token: str) -> Option<bool> needs { Directory } {
+    let buf = std.bytes.Bytes.zeroed(262144)
+    let n = Directory.cask_run(base, brew, token, 0, mut buf.slice_mut(0, 262144))
+    if n < 0 { return .None }
+    let rows = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+        std.Malformed { .. } => { return .None },
+    }
+    let installed = false
+    for line in rows.split("\n") {
+        if line.is_empty() { continue }
+        if !valid_cask_token(line) { return .None }
+        if token == line { installed = true }
+    }
+    .Some(installed)
+}
+
+priv fn uninstall_cask(base: str, app: AppListing, item: TrashEntry, trash: u64, device: u64, bytes: u64) -> u8
+    needs { Directory, Quarantine, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    if Directory.login_home(base) != 1 { return refuse(cask_guidance(app)) }
+    let .Some(brew) = verified_brew() else { return refuse(cask_guidance(app)) }
+    let token = app.uninstall_name
+    if !sole_cask(app, brew) || cask_listed(base, brew, token) != .Some(true) {
+        return refuse("cannot verify a single installed Homebrew app")
+    }
+    if Directory.browse_prepare() != 1 { return refuse("terminal unavailable") }
+    std.sys.Stdio.write_out("App  ${terminal_path(app.path)}\n${brew} uninstall --cask ${token}\nHomebrew may run uninstall scripts. No --zap or Sweep rollback.\n")?
+    if answer("Type uninstall ${token} to confirm, or Enter to cancel > ")? != "uninstall ${token}" {
+        std.sys.Stdio.write_out("Cancelled. Nothing moved.\n")?
+        return 0
+    }
+    if cask_listed(base, brew, token) != .Some(true) {
+        return refuse("Homebrew ownership changed")
+    }
+    let removal = AppRemoval { app: app.clone(), items: [item.clone()] }
+    let code = validate_removal(base, mut removal, trash, device)?
+    if code != 0 { return code }
+    if !sole_cask(app, brew) { return refuse("Homebrew receipt changed") }
+    let timeout = if bytes >= 17179869184 { 900 } else if bytes >= 6442450944 { 600 } else { 300 }
+    let buf = std.bytes.Bytes.zeroed(262144)
+    if Directory.cask_run(base, brew, token, timeout, mut buf.slice_mut(0, 262144)) < 0 ||
+       Directory.probe(app.path) != 0 || cask_listed(base, brew, token) != .Some(false) {
+        return refuse("Homebrew removal failed or could not be verified. Check the cask and app before retrying")
+    }
+    record_move(base, "permanent")
+    std.sys.Stdio.write_out("Uninstalled Homebrew cask ${token}.\n")?
+    0
+}
+
+test "a cask selection only permits a matching standalone app artifact" {
+    assert app_only_receipt("{\"version\":\"1\",\"uninstall_artifacts\":[{\"app\":[\"Toy.app\"]}]}", "Toy.app")
+    assert !app_only_receipt("{\"uninstall_artifacts\":[{\"app\":[\"Toy.app\",\"Two.app\"]}]}", "Toy.app")
+    assert !app_only_receipt("{\"uninstall_artifacts\":[{\"app\":[\"Toy.app\"],\"uninstall\":[\"script\"]}]}", "Toy.app")
+    assert !app_only_receipt("{\"uninstall_artifacts\":[{\"app\":[\"toy.app\"]}]}", "Toy.app")
+}

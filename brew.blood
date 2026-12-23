@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+priv fn verified_brew() -> Option<str> needs { Directory } {
+    let buf = std.bytes.Bytes.zeroed(4096)
+    let n = Directory.brew_path(mut buf.slice_mut(0, 4096))
+    if n <= 0 { return .None }
+    try { .Some(std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))?) } catch { std.Malformed { .. } => .None, }
+}
+
+priv fn brew_output(base: str, launcher: str, mode: i32) -> Option<str> needs { Directory } {
+    let buf = std.bytes.Bytes.zeroed(1048576)
+    let n = Directory.brew_run(base, launcher, mode, mut buf.slice_mut(0, 1048576))
+    if n < 0 { return .None }
+    try { .Some(std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))?) } catch { std.Malformed { .. } => .None, }
+}
+
+// Keep Homebrew output out of the terminal unless it belongs to a known
+// review row, and escape any control sequences in those rows.
+priv fn brew_text(value: str) -> str {
+    let quoted = terminal_path(value)
+    quoted[1..quoted.len()-1].clone()
+}
+
+priv fn brew_rows(base: str, text: str) -> str {
+    let rows = ""
+    let total = ""
+    let summary = "==> This operation would free approximately "
+    let suffix = " of disk space."
+    for line in text.lines() {
+        if line.starts_with(summary) && line.ends_with(suffix) && line.len() > summary.len()+suffix.len() {
+            total = brew_text(line[summary.len()..line.len()-suffix.len()])
+            continue
+        }
+        if !line.starts_with("Would remove: ") { continue }
+        let path = line[14..].clone()
+        let size = ""
+        let fields = path.split(" (")
+        if fields.len() > 1 && path.ends_with(")") {
+            let detail = fields[fields.len()-1]
+            let fields_text = detail[..detail.len()-1].clone()
+            let sizes = fields_text.split(", ")
+            size = sizes[sizes.len()-1].clone()
+            path = path[..path.len()-detail.len()-2].clone()
+        }
+        if path.is_empty() || size == "0B" { continue }
+        let parts = path.split("/")
+        let n = parts.len()
+        if n >= 4 && parts[n-3] == "Cellar" {
+            path = "${parts[n-2]} ${parts[n-1]}"
+        } else if path.starts_with("${base}/") { path = "~${path[base.len()..]}" }
+        rows.push("    ${brew_text(path)}")
+        if !size.is_empty() { rows.push(" · ${brew_text(size)}") }
+        rows.push("\n")
+    }
+    if rows.is_empty() { return "" }
+    let label = if total.is_empty() { "" } else { " · would free ${total}" }
+    "Homebrew cleanup${label}\n${rows}"
+}
+
+priv fn unused_formulae(text: str) -> str {
+    let names: Vec<str> = []
+    let found = false
+    for line in text.lines() {
+        let row = line.trim()
+        if !found {
+            if row.starts_with("==> Would autoremove ") || row.starts_with("Would autoremove ") {
+                let fields = row.split("autoremove ")
+                let count = fields[1].split(" ")
+                found = positive(count[0]) > 0 && row.contains(" unneeded formula")
+            }
+            continue
+        }
+        if row.is_empty() || row.starts_with("==>") { continue }
+        let normalized = row.replace("\t", " ")
+        let words = normalized.split(" ")
+        names.push(brew_text(words[0]))
+    }
+    if names.is_empty() { return "" }
+    let subject = if names.len() > 3 { "${names.len()} formulae" } else { std.text.join(names, ", ") }
+    "Homebrew unused dependencies · ${subject} · remove with brew autoremove\n"
+}
+
+priv fn brew_cleanup(base: str, preview: bool, protected_paths: Vec<str>)
+        needs { Directory, Quarantine, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    if !std.os.macos() || Directory.login_home(base) != 1 || std.sys.Env.var("MOLE_TEST_MODE").is_some() ||
+       std.sys.Env.var("MOLE_TEST_NO_AUTH").is_some() { return }
+    let .Some(launcher) = verified_brew() else { return }
+    if excluded(join(base, "Library/Caches/Homebrew"), protected_paths) {
+        std.sys.Stdio.write_out("Homebrew · skipped (whitelist)\n")?
+        return
+    }
+    let home = Directory.open(0, base)
+    if home == 0 { return }
+    defer Directory.close(home)
+    if Directory.brew_stamp(home, 0) == 1 { return }
+    let planned = brew_output(base, launcher, 0)
+    let rows = if planned is .Some(text) { brew_rows(base, text) } else { "" }
+    if planned.is_none() { std.sys.Stdio.eprintln("sweep: Homebrew cleanup preview unavailable. Skipped cleanup.") }
+    if !rows.is_empty() { std.sys.Stdio.write_out(rows)? }
+    if brew_output(base, launcher, 1) is .Some(deps) {
+        std.sys.Stdio.write_out(unused_formulae(deps))?
+    } else { std.sys.Stdio.eprintln("sweep: review unused dependencies with brew autoremove --dry-run") }
+    if preview || rows.is_empty() || Directory.terminal() == 0 || Directory.browse_prepare() != 1 { return }
+    if answer("Run ${launcher} cleanup --prune=30 permanently, outside quarantine? Type yes to continue > ")? != "yes" { return }
+    let .Some(latest) = configured_paths(base, true) else { return }
+    if excluded(join(base, "Library/Caches/Homebrew"), latest) || Directory.brew_stamp(home, 0) == 1 { return }
+    if brew_output(base, launcher, 2).is_none() {
+        std.sys.Stdio.eprintln("sweep: Homebrew cleanup failed or timed out. Check for partial changes.")
+        return
+    }
+    record_move(base, "brew-cleanup")
+    if Directory.brew_stamp(home, 1) != 1 { std.sys.Stdio.eprintln("sweep: could not record Homebrew cleanup time") }
+    std.sys.Stdio.write_out("Homebrew cleanup completed.\n")?
+}
+
+test "Homebrew cleanup reports only nonempty removals and separates review-only dependencies" {
+    let text = "Warning: Skipping foo\nWould remove: /opt/homebrew/Cellar/foo/2 (20 files, 3MB)\nWould remove: empty (0B)\n==> This operation would free approximately 3MB of disk space."
+    assert brew_rows("/home", text) == "Homebrew cleanup · would free 3MB\n    foo 2 · 3MB\n"
+    assert unused_formulae("==> Would autoremove 2 unneeded formulae:\na\nb") == "Homebrew unused dependencies · a, b · remove with brew autoremove\n"
+    assert unused_formulae("Warning: Skipping foo").is_empty()
+}

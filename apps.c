@@ -32,11 +32,11 @@ static int readable_info(const struct stat *st, size_t cap) {
 
 // Avoid opening a cloud placeholder. Recheck the opened file in case the
 // directory entry was replaced or evicted after preflight.
-int64_t sweep_app_info(uint64_t dir, uint8_t *out, size_t cap) {
+static int64_t app_metadata(const char *file, uint64_t dir, uint8_t *out, size_t cap) {
     int parent = dirfd((DIR *)(uintptr_t)dir);
     struct stat before, st;
-    if (fstatat(parent, "Info.plist", &before, AT_SYMLINK_NOFOLLOW) || !readable_info(&before, cap)) return 0;
-    int fd = openat(parent, "Info.plist", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fstatat(parent, file, &before, AT_SYMLINK_NOFOLLOW) || !readable_info(&before, cap)) return 0;
+    int fd = openat(parent, file, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return 0;
     size_t used = 0;
     if (!fstat(fd, &st) && readable_info(&st, cap) && st.st_dev == before.st_dev &&
@@ -50,6 +50,14 @@ int64_t sweep_app_info(uint64_t dir, uint8_t *out, size_t cap) {
     }
     close(fd);
     return (int64_t)used;
+}
+
+int64_t sweep_app_info(uint64_t dir, uint8_t *out, size_t cap) {
+    return app_metadata("Info.plist", dir, out, cap);
+}
+
+int64_t sweep_app_receipt(uint64_t dir, uint8_t *out, size_t cap) {
+    return app_metadata("INSTALL_RECEIPT.json", dir, out, cap);
 }
 
 int32_t sweep_app_entry(uint64_t dir, const uint8_t *name, size_t n, uint64_t *meta, size_t count) {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 namespace sweep
 
-priv const USAGE: str = "Sweep 0.3.0-rc.26  •  developer disk tools\nUsage: sweep COMMAND [OPTIONS]\nWith the optional mo alias: mo clean -n, mo slim -n, mo purge -n, mo analyze, mo history, mo optimize -n\n\n  sweep status [PATH]           live system metrics or --watch\n  sweep analyze [ROOT]          overview or rank children by size\n  sweep browse ROOT             drill down into directories by number\n  sweep scan ROOT               find project artifacts (alias purge)\n  sweep clean [HOME]            preview known tool caches\n  sweep installer [ROOT]        locate installer packages\n  sweep apps [ROOT]             measure .app bundles\n  sweep large ROOT [MiB]        files at least 100 MiB by default\n  sweep purge [-n] [--paths]    preview configured project roots\n  sweep uninstall --list        inventory apps without removing them\n  sweep slim -n                 estimate Intel slices in universal apps\n  sweep optimize [-n]           review macOS cache resets\n  sweep touchid status          inspect sudo policy on macOS\n  sweep update | remove [-n]    manage Homebrew or standalone installs\n  sweep completion SHELL        print bash, zsh or fish completions\n  sweep history [--limit N]     read Mole logs or --receipts\n  sweep quarantine PATH         preview moving one eligible artifact\n  sweep restore RECEIPT         preview recovery\n  sweep trash RECEIPT           hand off to Trash on macOS\n\nUse --json for inventories and history, --debug for scan paths.\n-n and --dry-run preview changes. Only explicit move commands accept --apply. mo and mole purge --yes permanently delete eligible outputs. sweep purge --yes quarantines them.\n"
+priv const USAGE: str = "Sweep 0.3.0-rc.27  •  developer disk tools\nUsage: sweep COMMAND [OPTIONS]\nWith the optional mo alias: mo clean -n, mo slim -n, mo purge -n, mo analyze, mo history, mo optimize -n\n\n  sweep status [PATH]           live system metrics or --watch\n  sweep analyze [ROOT]          overview or rank children by size\n  sweep browse ROOT             drill down into directories by number\n  sweep scan ROOT               find project artifacts (alias purge)\n  sweep clean [HOME]            preview known tool caches\n  sweep installer [ROOT]        locate installer packages\n  sweep apps [ROOT]             measure .app bundles\n  sweep large ROOT [MiB]        files at least 100 MiB by default\n  sweep purge [-n] [--paths]    preview configured project roots\n  sweep uninstall --list        inventory apps without removing them\n  sweep slim -n                 estimate Intel slices in universal apps\n  sweep optimize [-n]           review macOS cache resets\n  sweep touchid status          inspect sudo policy on macOS\n  sweep update | remove [-n]    manage Homebrew or standalone installs\n  sweep completion SHELL        print bash, zsh or fish completions\n  sweep history [--limit N]     read Mole logs or --receipts\n  sweep quarantine PATH         preview moving one eligible artifact\n  sweep restore RECEIPT         preview recovery\n  sweep trash RECEIPT           hand off to Trash on macOS\n\nUse --json for inventories and history, --debug for scan paths.\n-n and --dry-run preview changes. Only explicit move commands accept --apply. mo and mole purge --yes permanently delete eligible outputs. sweep purge --yes quarantines them.\n"
 
 // None is a scan failure. Zero means an optional installer location was skipped.
 priv fn inventory_directory(parent: u64, path: str, task: Task) -> Option<u64> needs { Directory } {
@@ -46,7 +46,7 @@ priv fn output(report: Report, json: bool, numbered: bool) needs { std.sys.Stdio
     let index: u64 = 0
     for item in report.items {
         index += 1
-        let size = display_size(item.bytes)
+        let size = if report.overview_mounts.lookup(item.path).is_some() { "on open" } else { display_size(item.bytes) }
         let pad = "           "[size.len()..]
         let cells = if item.bytes == 0 { 0u64 } else { 1 + (item.bytes - 1) / unit }
         let fill = "████████████████"[0..cells * 3]
@@ -244,6 +244,10 @@ priv fn inventory(command: str, opts: Options) -> u8 needs { std.sys.Env, std.sy
         if !json {
             project_hint(roots[0], protected_paths)?
             snapshot_notice(roots[0])?
+            if opts.preview || Directory.terminal() == 0 {
+                brew_cleanup(roots[0], true, protected_paths)?
+                docker_cleanup(roots[0], true, protected_paths)?
+            }
         }
         if opts.preview && !json {
             std.sys.Stdio.write_out("Dry Run Mode  No cleanup actions will run.\n")?
@@ -318,6 +322,10 @@ priv fn inventory(command: str, opts: Options) -> u8 needs { std.sys.Env, std.sy
             let result = empty_home_trash(base)?
             if result == 2 { return 0 }
             if result != 0 { return result }
+        }
+        if command == "clean" && interactive && report.errors == 0 {
+            brew_cleanup(base, false, protected_paths)?
+            docker_cleanup(base, false, protected_paths)?
         }
         return select_cleanup(report, base, opts, interactive, protected_paths)?
     }

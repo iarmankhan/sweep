@@ -67,6 +67,8 @@ jobs:
           "$RUNNER_TEMP/verify-cwd"
           cc -Wall -Wextra -Werror scripts/verify-system.c "${cwd_flags[@]}" -o "$RUNNER_TEMP/verify-system"
           "$RUNNER_TEMP/verify-system"
+          cc -Wall -Wextra -Werror scripts/verify-docker.c -o "$RUNNER_TEMP/verify-docker"
+          "$RUNNER_TEMP/verify-docker"
           if [[ "$RUNNER_OS" == macOS ]]; then
             cc -Wall -Wextra -Werror scripts/verify-editor.c -o "$RUNNER_TEMP/verify-editor"
             "$RUNNER_TEMP/verify-editor"

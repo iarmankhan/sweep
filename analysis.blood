@@ -274,13 +274,14 @@ priv fn analysis_walk(dir: u64, path: str, device: u64, depth: u64, track_large:
 }
 
 priv fn overview_browse(base: str, top: Report) -> u8 needs { Directory, std.sys.Stdio } fails { std.sys.IoError } {
-    let stack: Vec<str> = []
+    let stack: Vec<BrowseLevel> = []
     loop {
         let report = Report { mode: "browse" }
         if stack.is_empty() { report = top.clone() }
         else {
-            let path = stack[stack.len()-1]
-            let dir = Directory.open(0, path)
+            let level = stack[stack.len()-1]
+            let path = level.path
+            let dir = browse_open(level)
             if dir == 0 { return refuse("cannot open overview directory") }
             defer Directory.close(dir)
             let device = Directory.device(dir)
@@ -292,13 +293,14 @@ priv fn overview_browse(base: str, top: Report) -> u8 needs { Directory, std.sys
         output(report, false, true)?
         let choice = answer("Directory number  /  b back  /  q quit  > " )?
         if choice == "q" || choice.is_empty() { return 0 }
-        if choice == "b" { let _ = stack.pop() ?? ""; continue }
+        if choice == "b" { let _ = stack.pop() ?? BrowseLevel { path: "" }; continue }
         let n = positive(choice)
         if n == 0 || n > report.items.len() || !report.items[n-1].is_dir {
             std.sys.Stdio.eprintln("sweep: select an accessible directory")
             continue
         }
-        stack.push(report.items[n-1].path.clone())
+        let parent = if stack.is_empty() { BrowseLevel { path: "" } } else { stack[stack.len()-1].clone() }
+        stack.push(browse_child(parent, report.items[n-1].path, report))
     }
 }
 
@@ -340,9 +342,27 @@ priv fn overview_scan(base: str, debug: bool, mut scan: AnalysisScan) -> Report 
     report
 }
 
-// These are shortcuts into folders already counted in the local scan.
-// Only terminal reports get overlapping rows. Keep inventory totals intact.
-priv fn overview_shortcuts(entries: Vec<Entry>, mut report: Report) {
+priv fn overview_volume(base: str, path: str, id: u64, mut report: Report) {
+    if id == 0 || !physical(path) || excluded(path, [base.clone()]) || report.overview_mounts.lookup(path).is_some() { return }
+    report.overview_mounts.insert(path.clone(), id)
+    report.overview_labels.insert(path.clone(), "Volume")
+    report.items.push(Item { path: path.clone(), is_dir: true, bytes: 0 })
+}
+
+// Overlapping insights and unmeasured mounts are terminal navigation
+// shortcuts only. Neither contributes to the local overview total.
+priv fn overview_shortcuts(base: str, entries: Vec<Entry>, mut report: Report) needs { Directory } {
+    if std.os.macos() && Directory.login_home(base) == 1 {
+        let ids: Vec<u64> = []
+        for _ in 0..512 { ids.push(0) }
+        let names = std.bytes.Bytes.zeroed(ids.len()*1024)
+        let count = Directory.volume_overview(mut ids.items.slice_mut(0, 512), mut names.slice_mut(0, 512*1024))
+        if count > 0 {
+            for i in 0..count.to_u64() {
+                overview_volume(base, sample_text(names, i*1024, 1024), ids[i], mut report)
+            }
+        }
+    }
     for entry in entries {
         if !entry.insight || !entry.is_dir || entry.scan_status != "complete" || entry.size == 0 { continue }
         let label = if entry.name == "Old Downloads (90d+)" { "${entry.name} estimate" } else { entry.name.clone() }
@@ -372,7 +392,7 @@ priv fn analyze_overview(json: bool, debug: bool, preview: bool) -> u8 needs { D
     } else {
         std.sys.Stdio.write_out("Disk overview   ${display_size(report.bytes)}   Local folders only\n")?
         if Directory.terminal() == 1 {
-            overview_shortcuts(entries, mut report)
+            overview_shortcuts(base, entries, mut report)
             if Directory.menu_screen() == 0 { return overview_browse(base, report)? }
             return browser("", base, report, preview)?
         }

@@ -16,8 +16,8 @@ priv fn pick_apps(report: Report, apps: Vec<AppListing>, chosen: Vec<u64>, base:
         } else { 0u64 }
         labels.app_dates.push(app_date(epoch, now))
         let path = browse_display(app.path, base)
-        let block = uninstall_block(app)
-        let prefix = if block.is_empty() { "" } else { "${block}  " }
+        let block = uninstall_block(app, app.source == "Homebrew")
+        let prefix = if !block.is_empty() { "${block}  " } else if app.source == "Homebrew" { "Homebrew  " } else { "" }
         labels.items.push(Item { path: "${prefix}${app.name}  ${path}  ${app.bundle_id}",
                                  bytes: report.items[i].bytes, review_only: !block.is_empty() })
     }

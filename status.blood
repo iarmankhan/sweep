@@ -14,7 +14,7 @@ priv struct MemoryInfo {
 @derive(std.Json)
 priv struct DiskInfo {
     path: str, used: u64, total: u64, used_percent: f64,
-    mount: str, device: str, fstype: str, external: bool, smart_status: str = "unknown",
+    mount: str, device: str, fstype: str, external: bool, purgeable: u64 = 0, smart_status: str = "unknown",
 }
 @derive(std.Json)
 priv struct HardwareInfo {
@@ -112,6 +112,8 @@ priv fn dashboard(m: Metrics, screen: i32, partial: bool, prefs: DashboardPrefs,
     let used = display_size(m.memory.used)
     let ram = display_size(m.memory.total)
     let free = display_size(m.available)
+    if m.disks[0].purgeable > 0 { free.push(" free   ~${display_size(m.disks[0].purgeable)} purgeable") }
+    else { free.push(" available") }
     let throughput = match m.disk_io {
         .Some(io) => "I/O     ${display_size((io.read_rate * 1048576.0).to_u64())}/s read   ${display_size((io.write_rate * 1048576.0).to_u64())}/s written",
         .None => "I/O     unavailable",
@@ -146,7 +148,7 @@ priv fn dashboard(m: Metrics, screen: i32, partial: bool, prefs: DashboardPrefs,
     let processes = process_card(m.top_processes, partial)
     let head = "${title}${face}   ${name}   up ${m.uptime}\n${diagnosis}${alert}\nCPU     ${cpu}   ${m.cpu.logical_cpu} logical CPUs"
     let middle = "${graphics}\nMemory  ${mem}   ${used} / ${ram}${pressure}"
-    let io = "\nDisk    ${disk}   ${free} available${extra}\n${throughput}${traffic}${power}"
+    let io = "\nDisk    ${disk}   ${free}${extra}\n${throughput}${traffic}${power}"
     let tail = "${processes}\n\nHealth  ${m.health_score}/100${detail}\n\n${controls}"
     // Reserve the trailing newline and the requested core rows before adding detail.
     let reserved = 2 + line_breaks(head) + line_breaks(middle) + line_breaks(io) + line_breaks(tail)
@@ -304,6 +306,14 @@ priv fn append_rate(mut samples: Vec<f64>, value: f64) {
     samples[119] = value
 }
 
+// Like Mole, subtract raw filesystem availability from the OS estimate.
+// Cache the difference rather than mixing a stale estimate with fresh free
+// space, which would count newly written files as purgeable.
+priv fn estimated_purgeable(total: u64, free: u64, important: u64) -> u64 {
+    if important > total { return 0 }
+    delta(important, free)
+}
+
 // Counters follow status.c. Read one initial sample and use consecutive
 // deltas on later updates, so --watch doesn't pay for a second sampling loop.
 priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, debug: bool, config: ProcessWatchConfig) -> u8 needs { std.sys.Env, Directory, std.sys.Stdio } fails { std.sys.IoError } {
@@ -339,6 +349,9 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
     let hz = Directory.refresh_rate()
     let refresh_extra = Directory.clock_ms() + 5000
     let refresh_volume = Directory.clock_ms() + 120000
+    let estimate = std.os.macos() && Directory.login_home(std.sys.Env.var("HOME") ?? "") == 1 &&
+        (std.sys.Env.var("MOLE_TEST_MODE") ?? "") != "1" && (std.sys.Env.var("MOLE_TEST_NO_AUTH") ?? "") != "1"
+    let cached_purgeable = 0u64
     let history = TrafficHistory {}
     let configured = proxy_status()
     let trash = trash_sample(Directory.clock_ms())
@@ -374,7 +387,12 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
         let host = try { std.text.from_utf8_slice(text.view_range(24, 24 + v[12]))? } catch { std.Malformed { .. } => "<invalid>", }
         let cpu = cpu_usage(v, before, elapsed)
         let ram = percent(v[3] - v[4], v[3])
-        let disk_used = delta(sizes[0], sizes[1])
+        if estimate && (history.rx_history.is_empty() || now >= refresh_volume) {
+            cached_purgeable = estimated_purgeable(sizes[0], sizes[1], Directory.volume_important_capacity(dir))
+        }
+        let raw_used = delta(sizes[0], sizes[1])
+        let purgeable = if cached_purgeable <= raw_used { cached_purgeable } else { 0u64 }
+        let disk_used = raw_used - purgeable
         let disk = percent(disk_used, sizes[0])
         let pressure = match v[22] { 1 => "normal", 2 => "warn", 4 => "critical", _ => "", }
         let current_links = links()
@@ -399,12 +417,12 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
             extra = other_volumes(device, extra, now + 1000)
             refresh_extra = now + 5000
         }
-        let disks: Vec<DiskInfo> = [DiskInfo { path: path.clone(), total: sizes[0], used: disk_used, used_percent: disk,
+        let disks: Vec<DiskInfo> = [DiskInfo { path: path.clone(), total: sizes[0], used: disk_used, used_percent: disk, purgeable,
             mount: sample_text(volume, 0, 1024), device: device.clone(), fstype: sample_text(volume, 2048, 128),
             external: external == 1, smart_status: smart_status(sample_text(volume, 2176, 64)) }]
         for other in extra { disks.push(other.clone()) }
         let smart = if disk_failure(disks) { "failing" } else { disks[0].smart_status.clone() }
-        let condition = health(cpu.usage, ram, pressure, disk, sizes[1], io_rate, batteries, v[5], smart)
+        let condition = health(cpu.usage, ram, pressure, disk, sizes[0] - disk_used, io_rate, batteries, v[5], smart)
         let version = sample_text(text, 320, 128)
         let platform = if std.os.macos() { "darwin ${version}" } else { "linux ${version}" }
         let os = if std.os.macos() { "macOS ${version}" } else { "Linux ${version}" }
@@ -450,6 +468,14 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
         last = now
         delay = if interactive { 0 } else { period }
     }
+}
+
+// Mole cmd/status/metrics_disk_test.go, TestCorrectAPFSDiskUsageReportsFinderPurgeable.
+test "APFS estimates separate immediate free from purgeable capacity and reject invalid samples" {
+    let extra = estimated_purgeable(1889700000000, 522700000000, 663700000000)
+    assert extra == 141000000000
+    assert estimated_purgeable(100, 50, 40) == 0
+    assert estimated_purgeable(100, 50, 101) == 0
 }
 
 test "Mole health thresholds separate normal use from pressure, low space and service warnings" {
@@ -507,6 +533,9 @@ test "dashboard prioritizes failing SMART and attributes load only from current 
     }
     assert dashboard(m, 1, false, DashboardPrefs {}, 14, false).contains("SMART failing, back up now")
     m.disks[0].smart_status = "verified"
+    m.disks[0].purgeable = 10
+    m.available = 60
+    assert dashboard(m, 3, false, DashboardPrefs {}, 24, false).contains("60 B free   ~10 B purgeable")
     assert dashboard(m, 3, false, DashboardPrefs {}, 24, false).contains("Xcode high CPU")
     assert status_diagnosis(m, true) == "CPU load high"
     m.process_stale = true

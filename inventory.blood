@@ -110,7 +110,8 @@ priv fn cache_processes_idle(owner: str) -> bool needs { Directory } {
     Directory.editor_idle(std.text.join(helpers, "\n")) == 1
 }
 
-priv fn cache_owner_idle(home: str, path: str) -> bool needs { Directory } {
+priv fn cache_owner_idle(home: str, path: str) -> bool needs { Directory, std.sys.Env } {
+    if symbol_root(home, path) is .Some(root) { return symbol_eligible(root, path) }
     let owner = cache_owner(home, path)
     if owner.is_empty() || !std.os.macos() { return true }
     cache_unlocked(home, path, owner) && cache_processes_idle(owner)
@@ -156,6 +157,7 @@ pub fn cache_path(home: str, path: str) -> bool {
     if !path.starts_with(base) { return false }
     if std.os.macos() && !cache_owner(home, path).is_empty() { return true }
     let relative = path[base.len()..]
+    if relative.starts_with("Library/Developer/Xcode/") && symbol_root(home, path).is_some() { return true }
     let pnpm = "Library/Caches/pnpm/"
     if relative.starts_with(pnpm) { return pnpm_metadata(relative[pnpm.len()..]) }
     if developer_cache_leaves().contains(relative) { return true }

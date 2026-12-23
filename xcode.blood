@@ -15,6 +15,89 @@ priv fn version_retention(variable: str, fallback: u64) -> u64 needs { std.sys.E
     }
 }
 
+priv struct SymbolInventory {
+    versions: Vec<SymbolVersion> = [],
+    logs: Vec<Item> = [],
+}
+
+// Only one whole version or its exact nested symbol cache is ever eligible.
+priv fn symbol_root(home: str, path: str) -> Option<str> {
+    let prefix = join(home, "Library/Developer/Xcode/")
+    if !path.starts_with(prefix) { return .None }
+    let rest = path[prefix.len()..].clone()
+    let parts = rest.split("/")
+    if (parts.len() != 2 && parts.len() != 6) || parts[1].is_empty() ||
+       parts[1].starts_with(".") || parts[1] == "com.apple.e5rt.e5bundlecache" ||
+       (parts.len() == 6 && !path.ends_with("/Symbols/System/Library/Caches")) { return .None }
+    for platform in device_platforms() {
+        if parts[0] == "${platform} DeviceSupport" { return .Some(join(prefix, parts[0])) }
+    }
+    .None
+}
+
+priv fn xcode_idle() -> bool needs { Directory } {
+    !std.os.macos() || Directory.editor_idle("Xcode\nxcodebuild\nSimulator\nxctest\nXCTRunner\nsimctl") == 1
+}
+
+priv fn symbol_inventory(dir: u64, root: str, device: u64) -> Option<SymbolInventory> needs { Directory } {
+    let logs: Vec<Item> = []
+    let versions: Vec<SymbolVersion> = []
+    let buf = std.bytes.Bytes.zeroed(1024)
+    let meta: Vec<u64> = [0,0]
+    loop {
+        let n = Directory.next(dir, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, 2))
+        if n == 0 { break }
+        // Incomplete rankings could classify a retained version as stale.
+        if n < 0 { return .None }
+        let name = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+            std.Malformed { .. } => { return .None },
+        }
+        if name.starts_with(".") || meta[0] == 0 { continue }
+        let path = join(root, name)
+        if meta[0] == 1 {
+            if name.ends_with(".log") { logs.push(Item { path: move path, bytes: meta[1], is_dir: false }) }
+            continue
+        }
+        let child = Directory.open(dir, name)
+        if child == 0 { return .None }
+        defer Directory.close(child)
+        let modified = Directory.modified(child)
+        if modified == 0 || Directory.device(child) != device { return .None }
+        versions.push(SymbolVersion { path: move path, modified: modified })
+    }
+    versions.sort_by { (a: SymbolVersion, b: SymbolVersion) -> Ordering =>
+        if a.modified == b.modified { a.path.cmp(b.path) } else if a.modified > b.modified { .Less } else { .Greater }
+    }
+    .Some(SymbolInventory { versions: move versions, logs: move logs })
+}
+
+priv fn symbol_candidate(path: str, stale: bool) -> Option<str> needs { Directory } {
+    if basename(path) == "com.apple.e5rt.e5bundlecache" ||
+       Directory.probe(join(path, "com.apple.e5rt.e5bundlecache")) != 0 { return .None }
+    if stale { return .Some(path.clone()) }
+    let cache = join(path, "Symbols/System/Library/Caches")
+    if Directory.probe(join(cache, "com.apple.e5rt.e5bundlecache")) != 0 { return .None }
+    .Some(move cache)
+}
+
+// Direct quarantine and clean must both use the same current retention
+// order. Reopening the platform also catches changes during confirmation.
+priv fn symbol_eligible(root: str, target: str) -> bool needs { Directory, std.sys.Env } {
+    let dir = Directory.open(0, root)
+    if dir == 0 { return false }
+    defer Directory.close(dir)
+    let device = Directory.device(dir)
+    if device == 0 || Directory.local(dir) != 1 { return false }
+    let .Some(scan) = symbol_inventory(dir, root, device) else { return false }
+    let retain = version_retention("MOLE_XCODE_DEVICE_SUPPORT_KEEP", 2)
+    for i in 0..scan.versions.len() {
+        let version = scan.versions[i].path
+        if target != version && !target.starts_with("${version}/") { continue }
+        return symbol_candidate(version, i >= retain) == .Some(target.clone()) && xcode_idle()
+    }
+    false
+}
+
 priv fn support_preview(root: str, retain: u64, keep: Vec<str>, mut report: Report) needs { Directory, std.sys.Stdio } {
     let dir = Directory.open(0, root)
     if dir == 0 {
@@ -24,40 +107,17 @@ priv fn support_preview(root: str, retain: u64, keep: Vec<str>, mut report: Repo
     defer Directory.close(dir)
     let device = Directory.device(dir)
     if device == 0 || Directory.local(dir) != 1 { return }
-    let versions: Vec<SymbolVersion> = []
-    let buf = std.bytes.Bytes.zeroed(1024)
-    let meta: Vec<u64> = [0,0]
-    loop {
-        let n = Directory.next(dir, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, 2))
-        if n == 0 { break }
-        // Incomplete rankings could classify a retained version as stale.
-        if n < 0 { problem(root, mut report); return }
-        let name = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
-            std.Malformed { .. } => { problem(root, mut report); return },
-        }
-        if name.starts_with(".") || meta[0] == 0 { continue }
-        let path = join(root, name)
-        if meta[0] == 1 {
-            if name.ends_with(".log") && !excluded(path, keep) { clean_add(path, meta[1], false, mut report) }
-            continue
-        }
-        let child = Directory.open(dir, name)
-        if child == 0 { problem(path, mut report); return }
-        defer Directory.close(child)
-        let modified = Directory.modified(child)
-        if modified == 0 || Directory.device(child) != device { problem(path, mut report); return }
-        versions.push(SymbolVersion { path: move path, modified: modified })
+    let .Some(scan) = symbol_inventory(dir, root, device) else { problem(root, mut report); return }
+    for log in scan.logs {
+        if !excluded(log.path, keep) { clean_add(log.path, log.bytes, false, mut report) }
     }
-    versions.sort_by { (a: SymbolVersion, b: SymbolVersion) -> Ordering =>
-        if a.modified == b.modified { a.path.cmp(b.path) } else if a.modified > b.modified { .Less } else { .Greater }
-    }
-    for i in 0..versions.len() {
-        let path = versions[i].path
-        if basename(path) == "com.apple.e5rt.e5bundlecache" || excluded(path, keep) ||
-           Directory.probe(join(path, "com.apple.e5rt.e5bundlecache")) != 0 { continue }
+    for i in 0..scan.versions.len() {
+        let path = scan.versions[i].path
+        if excluded(path, keep) { continue }
         // Never charge both a whole version and its nested symbol cache.
-        if i >= retain { clean_folder(path, keep, mut report) }
-        else { clean_folder(join(path, "Symbols/System/Library/Caches"), keep, mut report) }
+        if symbol_candidate(path, i >= retain) is .Some(candidate) {
+            clean_folder(candidate, keep, mut report)
+        }
     }
 }
 
@@ -68,11 +128,7 @@ priv fn device_platforms() -> Vec<str> {
 priv fn xcode_preview(base: str, keep: Vec<str>, mut report: Report) needs { Directory, std.sys.Stdio, std.sys.Env } {
     let root = join(base, "Library/Developer/Xcode")
     if Directory.probe(root) != 1 { return }
-    if std.os.macos() {
-        for tool in ["Xcode", "xcodebuild", "Simulator", "xctest"] {
-            if Directory.editor_idle(tool) != 1 { return }
-        }
-    }
+    if !xcode_idle() { return }
     for name in ["Products", "UserData/IB Support"] { clean_folder(join(root, name), keep, mut report) }
     let retain = version_retention("MOLE_XCODE_DEVICE_SUPPORT_KEEP", 2)
     for platform in device_platforms() {

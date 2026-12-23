@@ -142,10 +142,16 @@ static int64_t millis(void) {
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+static int capture_cancelled(void) {
+    sigset_t pending;
+    return sigpending(&pending) || sigismember(&pending, SIGINT) ||
+           sigismember(&pending, SIGTERM) || sigismember(&pending, SIGHUP);
+}
+
 // Keep output in memory only. Overflow, timeout and signals block the move.
-static int capture(char *const argv[], char *result, size_t cap, size_t *length, int timeout, int from_root) {
+int sweep_capture_child(char *const argv[], char *result, size_t cap, size_t *length, int timeout, int from_root, const sigset_t *mask) {
     int64_t start = millis();
-    if (start < 0) return -1;
+    if (start < 0 || capture_cancelled()) return -1;
     int pipefd[2];
     if (pipe(pipefd)) return -1;
     pid_t pid = fork();
@@ -154,6 +160,10 @@ static int capture(char *const argv[], char *result, size_t cap, size_t *length,
             "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_OPTIONAL_LOCKS=0", NULL};
         if (setpgid(0, 0) || (from_root && chdir("/"))) _exit(127);
         close(pipefd[0]);
+        int nullfd = open("/dev/null", O_RDONLY);
+        if (nullfd < 0 || dup2(nullfd, STDIN_FILENO) < 0) _exit(127);
+        if (nullfd != STDIN_FILENO) close(nullfd);
+        if (sigprocmask(SIG_SETMASK, mask, NULL)) _exit(127);
         if (dup2(pipefd[1], STDOUT_FILENO) < 0 || dup2(pipefd[1], STDERR_FILENO) < 0) _exit(127);
         close(pipefd[1]);
         execve(argv[0], argv, env);
@@ -165,10 +175,11 @@ static int capture(char *const argv[], char *result, size_t cap, size_t *length,
     while (used < cap) {
         struct pollfd input = { .fd = pipefd[0], .events = POLLIN };
         int64_t now = millis();
-        if (now < start || now - start >= timeout) break;
-        int ready = poll(&input, 1, (int)(timeout - (now - start)));
-        if (ready < 0 && errno == EINTR) continue;
-        if (ready <= 0) break;
+        if (capture_cancelled() || now < start || now - start >= timeout) break;
+        int remaining = (int)(timeout - (now - start));
+        int ready = poll(&input, 1, remaining > 100 ? 100 : remaining);
+        if (!ready || (ready < 0 && errno == EINTR)) continue;
+        if (ready < 0) break;
         ssize_t got = read(pipefd[0], result + used, cap - used);
         if (got < 0 && errno == EINTR) continue;
         if (got < 0) { used = cap; break; }
@@ -190,7 +201,8 @@ finished:
         if (rc == pid) break;
         if (rc < 0 && errno != EINTR) return -1;
         int64_t now = millis();
-        if (now < start || now - start >= timeout) {
+        if (capture_cancelled() || now < start || now - start >= timeout) {
+            kill(-pid, SIGKILL);
             kill(pid, SIGKILL);
             while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
             return -1;
@@ -199,6 +211,32 @@ finished:
     }
     *length = used;
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+// Homebrew must restore surviving links before pending cancellation is sent.
+// Keep one mask per operation and pass the original mask to the exec child.
+int sweep_capture_block(sigset_t *previous) {
+    sigset_t signals;
+    sigemptyset(&signals);
+    sigaddset(&signals, SIGINT);
+    sigaddset(&signals, SIGTERM);
+    sigaddset(&signals, SIGHUP);
+    return sigprocmask(SIG_BLOCK, &signals, previous);
+}
+
+// Defer terminal cancellation until the private process group has been
+// stopped and reaped. Restoring the caller's mask delivers pending signals.
+static int capture(char *const argv[], char *result, size_t cap, size_t *length, int timeout, int from_root) {
+    sigset_t previous;
+    if (sweep_capture_block(&previous)) return -1;
+    int status = sweep_capture_child(argv, result, cap, length, timeout, from_root, &previous);
+    if (sigprocmask(SIG_SETMASK, &previous, NULL)) return -1;
+    return status;
+}
+
+// Shared by maintenance operations. No inherited overrides or working directory.
+int sweep_capture_root(char *const argv[], char *result, size_t cap, size_t *length, int timeout) {
+    return capture(argv, result, cap, length, timeout, 1);
 }
 
 static int probe(char *const argv[], const char *expected) {

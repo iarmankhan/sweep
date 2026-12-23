@@ -12,7 +12,51 @@ static void fixture(int dir, const char *name) {
     assert(!close(fd));
 }
 
-int main(void) {
+// Run a second copy as the captured helper so we can inspect its actual
+// exec-time mask. A cancellation must still allow the owner to finish its
+// restoration work before the caller receives the original signal.
+static void cancellation(const char *self) {
+    char executable[PATH_MAX];
+    assert(realpath(self, executable));
+    int done[2];
+    assert(!pipe(done));
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (!pid) {
+        close(done[0]);
+        assert(signal(SIGTERM, SIG_DFL) != SIG_ERR);
+        sigset_t empty, previous;
+        sigemptyset(&empty);
+        assert(!sigprocmask(SIG_SETMASK, &empty, NULL));
+        assert(!sweep_capture_block(&previous));
+        char ready[32], out[64];
+        snprintf(ready, sizeof ready, "%d", done[1]);
+        char *args[] = {executable, "cancel", ready, NULL};
+        size_t used;
+        assert(sweep_capture_child(args, out, sizeof out, &used, 3000, 1, &previous) == -1);
+        assert(capture_cancelled() && write(done[1], "x", 1) == 1);
+        sigprocmask(SIG_SETMASK, &previous, NULL);
+        _exit(1);
+    }
+    close(done[1]);
+    char marker;
+    int status;
+    assert(read(done[0], &marker, 1) == 1 && marker == 'r');
+    assert(!kill(pid, SIGTERM));
+    assert(waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM);
+    assert(read(done[0], &marker, 1) == 1 && marker == 'x');
+    close(done[0]);
+}
+
+int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "cancel")) {
+        sigset_t mask;
+        assert(!sigprocmask(SIG_SETMASK, NULL, &mask) && !sigismember(&mask, SIGTERM));
+        assert(write(atoi(argv[2]), "r", 1) == 1);
+        pause();
+        return 1;
+    }
+    cancellation(argv[0]);
     char root[] = "/tmp/sweep-system-XXXXXX";
     assert(getuid() && mkdtemp(root));
     DIR *source = opendir(root);

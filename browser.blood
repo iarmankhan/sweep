@@ -3,7 +3,20 @@ namespace sweep
 
 // Keep only the navigation history. Entry lists are rebuilt on a new scan,
 // never on a cursor movement, and the highlight follows its path across sorts.
-priv struct BrowseLevel { path: str, focus: str = "", shortcut: bool = false }
+priv struct BrowseLevel { path: str, focus: str = "", shortcut: bool = false, mount: u64 = 0 }
+
+// Insight and volume rows are read-only throughout the navigation stack.
+priv fn browse_child(parent: BrowseLevel, child: str, report: Report) -> BrowseLevel {
+    let mount = report.overview_mounts.lookup(child) ?? parent.mount
+    let shortcut = parent.shortcut || report.overview_labels.lookup(child).is_some()
+    BrowseLevel { path: child.clone(), shortcut, mount }
+}
+
+priv fn browse_open(level: BrowseLevel) -> u64 needs { Directory } {
+    if level.mount != 0 { return Directory.volume_open(level.path, level.mount) }
+    Directory.open(0, level.path)
+}
+
 // Retain only display preferences across a top-files rescan. Marks and
 // actions must always be resolved against the new list.
 priv struct TopRefresh { filter: Vec<u8>, hidden: bool, by_name: bool, focus: str }
@@ -97,7 +110,7 @@ priv fn browse_draw(path: str, report: Report, mut view: BrowseView) needs { Dir
     if view.selected.len() > 0 { status.push("  ${view.selected.len()} selected, ${display_size(view.selected_bytes)}") }
     let summary = "${display_size(report.bytes)}  /  ${count} entries  /  ${order}${hidden}${status}"
     let hint = "  insights included in total"
-    if !report.overview_labels.is_empty() && summary.len()+hint.len() < width { summary.push(hint) }
+    if report.overview_labels.len() > report.overview_mounts.len() && summary.len()+hint.len() < width { summary.push(hint) }
     out.push("${summary}\n\n")
     view.page = if height > 7 { height-7 } else { 1u64 }
     let start = view.cursor / view.page * view.page
@@ -109,11 +122,12 @@ priv fn browse_draw(path: str, report: Report, mut view: BrowseView) needs { Dir
     }
     for i in start..end {
         let item = report.items[view.rows[i]]
-        let size = display_size(item.bytes)
+        let size = if report.overview_mounts.lookup(item.path).is_some() { "on open" } else { display_size(item.bytes) }
         let marker = if i == view.cursor { "${accent}> " } else { "  " }
         let checked = if view.selected.contains(view.rows[i]) { "*" } else { "" }
         let lead = "${checked}${i+1}. ${"           "[size.len()..]}${size}  "
-        let label = if report.overview_labels.lookup(item.path) is .Some(title) { title.clone() }
+        let label = if report.overview_mounts.lookup(item.path).is_some() { item.path.clone() }
+            else if report.overview_labels.lookup(item.path) is .Some(title) { title.clone() }
             else if path.is_empty() || files { browse_display(item.path, view.display_home) }
             else { basename(item.path) }
         let room = if width > lead.len()+6 { width-lead.len()-6 } else { 8u64 }
@@ -313,11 +327,11 @@ priv fn browser(root: str, home: str, top: Report, preview: bool) -> u8 needs { 
             if first { report = top.clone() }
             else {
                 report = overview_scan(scope, false, mut scan)
-                overview_shortcuts(scan.entries, mut report)
+                overview_shortcuts(scope, scan.entries, mut report)
             }
         } else {
-            let dir = Directory.open(0, path)
-            if dir == 0 { return refuse("cannot open directory") }
+            let dir = browse_open(stack[index])
+            if dir == 0 { return refuse("cannot open directory or volume changed") }
             defer Directory.close(dir)
             let device = Directory.device(dir)
             if device == 0 || (!scope.is_empty() && Directory.local(dir) != 1) { return refuse("cannot verify volume") }
@@ -355,10 +369,8 @@ priv fn browser(root: str, home: str, top: Report, preview: bool) -> u8 needs { 
             },
             .Enter(child) => {
                 stack[index].focus = child.clone()
-                // Old Downloads estimates aged content but opens the entire
-                // folder. Keep every shortcut and its descendants read-only.
-                let shortcut = stack[index].shortcut || report.overview_labels.lookup(child).is_some()
-                stack.push(BrowseLevel { path: child.clone(), shortcut })
+                let next = browse_child(stack[index], child, report)
+                stack.push(move next)
             },
         }
         view.filter = []
@@ -450,4 +462,17 @@ test "clipboard follows visible sort order and Quick Look ignores marks" {
     view.hidden = true
     browse_rows(report, "/dir/c", mut view)
     assert browse_targets('o', report, view) == visible
+}
+
+test "overview volumes stay read-only and bound to the selected filesystem below the mount" {
+    let report = Report { mode: "analyze", bytes: 42 }
+    let base = "/Volumes/Home/user"
+    overview_volume(base, "/Volumes/Home", 1, mut report)
+    overview_volume(base, "/Volumes/外接 SSD", 2, mut report)
+    overview_volume(base, "/Volumes/外接 SSD", 3, mut report)
+    assert report.items.len() == 1 && report.bytes == 42
+    let disk = browse_child(BrowseLevel { path: "" }, report.items[0].path, report)
+    assert disk.path == "/Volumes/外接 SSD" && disk.shortcut && disk.mount == 2
+    let folder = browse_child(disk, "/Volumes/外接 SSD/photos", Report { mode: "browse" })
+    assert folder.shortcut && folder.mount == disk.mount
 }

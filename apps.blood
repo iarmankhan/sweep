@@ -728,7 +728,7 @@ priv fn uninstall_selection(report: Report, apps: Vec<AppListing>, chosen: Vec<u
             let reason = uninstall_block(app)
             if !reason.is_empty() { std.sys.Stdio.write_out("   ${reason}\n")? }
         }
-        let operation = if permanent { "Permanently remove" } else { "Move to Trash" }
+        let operation = if permanent { "Permanently remove" } else { "Select apps" }
         let hint = if permanent { "one app" } else { "comma-separated" }
         let raw = answer("${operation} by number (${hint}), or Enter to cancel > ")?
         if raw.is_empty() || raw == "q" { return 0 }
@@ -741,7 +741,8 @@ priv fn uninstall_selection(report: Report, apps: Vec<AppListing>, chosen: Vec<u
     }
     if permanent && indices.len() != 1 { return usage_error("permanent removal requires exactly one app") }
     for index in indices {
-        let reason = uninstall_block(apps[index])
+        let single_cask = indices.len() == 1 && apps[index].source == "Homebrew" && !permanent && !with_data
+        let reason = uninstall_block(apps[index], single_cask)
         if !reason.is_empty() { return refuse("${terminal_path(apps[index].name)}  ${reason}. Nothing moved") }
     }
     let trash_path = join(base, ".Trash")
@@ -761,6 +762,9 @@ priv fn uninstall_selection(report: Report, apps: Vec<AppListing>, chosen: Vec<u
         }
         let .Some(bundle) = trash_entry(app.path, true, trash, target[0], rules) else {
             return refuse("app protected, in use, requires administrator access or already in Trash. Nothing moved")
+        }
+        if app.source == "Homebrew" {
+            return uninstall_cask(base, app, bundle, trash, target[0], report.items[index].bytes)?
         }
         if permanent {
             if with_data || parent != join(base, "Applications") {

@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+@derive(Copy, std.Json)
+priv struct PruneResult { SpaceReclaimed: u64 }
+
+priv fn docker_cleanup(base: str, preview: bool, protected_paths: Vec<str>)
+    needs { Directory, Quarantine, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    if !std.os.macos() || Directory.login_home(base) != 1 || std.sys.Env.var("MOLE_TEST_MODE").is_some() ||
+       std.sys.Env.var("MOLE_TEST_NO_AUTH").is_some() { return }
+    let data = join(base, "Library/Containers/com.docker.docker/Data")
+    if excluded(data, protected_paths) {
+        std.sys.Stdio.write_out("Docker build cache and dangling images · skipped (whitelist)\n")?
+        return
+    }
+    let id: Vec<u64> = [0,0]
+    let response = std.bytes.Bytes.zeroed(256)
+    let plan = Directory.docker(base, 0, mut id.items.slice_mut(0, 2), mut response.slice_mut(0, 256))
+    if plan == 0 { return }
+    let scope = if plan == 2 { "build cache unused for 7 days and dangling images" } else { "dangling images" }
+    if preview {
+        std.sys.Stdio.write_out("Docker Desktop · would prune ${scope}\n")?
+        return
+    }
+    if Directory.terminal() != 1 || Directory.browse_prepare() != 1 ||
+       answer("Permanently prune local Docker Desktop ${scope}? Type prune > ")? != "prune" { return }
+
+    for step in [2i32, 1] {
+        if step > plan { continue }
+        let .Some(latest) = configured_paths(base, true) else { return }
+        if excluded(data, latest) || Directory.terminal() != 1 { return }
+        let name = if step == 2 { "build cache" } else { "dangling images" }
+        let buf = std.bytes.Bytes.zeroed(1048576)
+        let n = Directory.docker(base, step, mut id.items.slice_mut(0, 2), mut buf.slice_mut(0, 1048576))
+        if n <= 0 {
+            std.sys.Stdio.eprintln("sweep: unable to verify Docker ${name} cleanup. Check the local engine")
+            return
+        }
+        let result = try { std.json.decode<PruneResult>(std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))?)? } catch {
+            std.json.Bad { .. } => { std.sys.Stdio.eprintln("sweep: Docker returned an unknown cleanup result"); return },
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("sweep: invalid Docker cleanup response"); return },
+        }
+        // Shared layers can leave zero reclaimed bytes after removing image records.
+        record_move(base, "docker")
+        std.sys.Stdio.write_out("Docker ${name} · reclaimed ${display_size(result.SpaceReclaimed)}\n")?
+    }
+}

@@ -381,8 +381,31 @@ def check_device_support(home):
         else:
             expected.update({ios / "latest" / cache: 1, ios / "second" / cache: 1})
         assert {Path(row["path"]): row["bytes"] for row in preview["items"]} == expected, preview
-        assert all(row["review_only"] for row in preview["items"]) and preview["bytes"] == sum(expected.values())
+        assert {Path(row["path"]) for row in preview["items"] if row["review_only"]} == {ios / "build.log", xcode / "Products"}
+        assert preview["bytes"] == sum(expected.values())
     assert snapshot(home) == before
+
+    # Changing a sibling mtime must invalidate the selection even when
+    # the selected directory itself is unchanged.
+    env = dict(HOME=str(home), PATH="/usr/bin:/bin", MO_NO_OPLOG="1")
+    subprocess.run(["git", "init", "-q", home], check=True, env=env)
+    for folder in (ios, ios / "old"):
+        folder.chmod(0o700)
+    rows = json.loads(subprocess.check_output([BIN, "clean", "-n", "--json"], env=env))["items"]
+    index = next(i for i, row in enumerate(rows, 1) if row["path"] == str(ios / "old"))
+
+    def change_rank():
+        os.utime(ios / "second", (1, 1))
+        return b"yes\n"
+
+    interact(home, env, ["clean"], [(b"by number", f"{index}\n".encode()), (b"Type yes", change_rank)], expected=1)
+    assert (ios / "old/symbols").exists()
+    os.utime(ios / "second", (100003, 100003))
+    interact(home, env, ["clean"], [(b"by number", f"{index}\n".encode()), (b"Type yes", b"yes\n")])
+    assert not (ios / "old").exists() and (ios / "latest/symbols").exists()
+    [receipt] = json.loads(subprocess.check_output([BIN, "history", "--receipts", "--json"], env=env))
+    subprocess.run([BIN, "restore", receipt["receipt"], "--apply"], env=env, check=True, capture_output=True)
+    assert (ios / "old/symbols").read_bytes() == b"data"
 
     # Mole #2199 narrows only the imported Playwright preset and extends
     # the old iOS symbol-cache preset to every DeviceSupport platform.

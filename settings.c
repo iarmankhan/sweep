@@ -621,6 +621,7 @@ int32_t sweep_q_event(uint64_t home, int32_t event) {
         case 8: command = "quarantine"; action = "QUARANTINED"; break;
         case 9: command = "analyze"; action = "TRASHED"; break;
         case 10: command = "clean"; action = "TRASHED"; break;
+        case 11: case 12: command = "clean"; action = "REMOVED"; break;
         default: return 0;
     }
     struct timespec now;
@@ -635,4 +636,48 @@ int32_t sweep_q_event(uint64_t home, int32_t event) {
                  "# ========== %s session ended at %s, 1 items, unknown ==========\n",
                  stamp, tag, action, tag, stamp);
     return n > 0 && (size_t)n < sizeof line && append_summary(home, "sweep", "operations.log", line, (size_t)n);
+}
+
+// Share Mole's seven-day cleanup window. Preview never creates the cache.
+int32_t sweep_audit_brew_stamp(uint64_t home, int32_t save) {
+    int root = dirfd((DIR *)(uintptr_t)home);
+    int (*child)(int, const char *) = save ? owned_child : open_owned_child;
+    int cache = child(root, ".cache");
+    if (cache < 0) return 0;
+    int folder = child(cache, "mole");
+    close(cache);
+    if (folder < 0) return 0;
+    const char *name = "brew_last_cleanup";
+    time_t now = time(NULL);
+    char buf[64];
+    int ok = 0;
+    if (save && now > 0) {
+        char tmp[64];
+        snprintf(tmp, sizeof tmp, ".brew-%ld", (long)getpid());
+        int fd = openat(folder, tmp, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (fd >= 0) {
+            int len = snprintf(buf, sizeof buf, "%lld\n", (long long)now);
+            ok = write(fd, buf, len) == len && !fsync(fd);
+            if (close(fd) || !ok || renameat(folder, tmp, folder, name)) {
+                unlinkat(folder, tmp, 0);
+                ok = 0;
+            }
+        }
+    } else if (!save) {
+        int fd = openat(folder, name, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
+        if (fd >= 0) {
+            struct stat st;
+            if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
+                st.st_size > 0 && st.st_size < (off_t)sizeof buf && read(fd, buf, sizeof buf) == st.st_size) {
+                buf[st.st_size] = 0;
+                char *end;
+                long long last = strtoll(buf, &end, 10);
+                ok = last > 0 && last <= now && now - last < 604800 &&
+                     (end == buf + st.st_size || (*end == '\n' && end + 1 == buf + st.st_size));
+            }
+            close(fd);
+        }
+    }
+    close(folder);
+    return ok;
 }
