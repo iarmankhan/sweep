@@ -3,7 +3,7 @@ namespace sweep
 
 // As in Mole's slim_arm_slice, require one plain arm64 slice and only Intel
 // companions. Report logical slice sizes, never promise an app is safe to edit.
-priv fn intel_bytes(fd: i32, length: u64) -> Option<u64> needs { Directory } {
+priv fn intel_bytes(fd: i32, length: u64, mut slice: SliceRange) -> Option<u64> needs { Directory } {
     let table = std.bytes.Bytes.zeroed(520)
     let n = Directory.slim_read(fd, 0, mut table.slice_mut(0, 520))
     if n < 0 { return .None }
@@ -36,6 +36,8 @@ priv fn intel_bytes(fd: i32, length: u64) -> Option<u64> needs { Directory } {
         if cpu == 0x0100000c {
             if arm || (subtype & 0x00ffffff) == 2 { return .Some(0) }
             arm = true
+            slice.start = start
+            slice.end = start + size
         } else if cpu == 0x01000007 || cpu == 7 {
             intel += size
         } else { return .Some(0) }
@@ -59,7 +61,7 @@ priv struct SliceRange { start: u64, end: u64 }
 @derive(Copy)
 priv enum SlimWalk { Find, Bundle, Code }
 
-priv fn inspect_app(dir: u64, path: str, phase: SlimWalk, depth: u64, mut report: Report) needs { Directory, std.sys.Stdio } {
+priv fn inspect_app(dir: u64, path: str, phase: SlimWalk, depth: u64, rules: Vec<str>, mut report: Report) needs { Directory, std.sys.Stdio } {
     let buf = std.bytes.Bytes.zeroed(1024)
     let meta: Vec<u64> = [0, 0]
     loop {
@@ -81,17 +83,19 @@ priv fn inspect_app(dir: u64, path: str, phase: SlimWalk, depth: u64, mut report
                 .Bundle | .Code => .Code,
             }
             let child_path = join(path, name)
+            if phase is .Find && next is .Bundle && excluded(child_path, rules) { continue }
             if depth >= 128 { problem(child_path, mut report); continue }
             let child = Directory.open(dir, name)
             if child == 0 { problem(child_path, mut report); continue }
             defer Directory.close(child)
-            inspect_app(child, child_path, next, depth + 1, mut report)
+            inspect_app(child, child_path, next, depth + 1, rules, mut report)
         } else if phase is .Code && meta[0] == 1 && meta[1] >= 108 {
             let fd = Directory.slim_open(dir, name)
             if fd < 0 { problem(join(path, name), mut report); continue }
             defer Directory.slim_close(fd)
             report.files += 1
-            let .Some(bytes) = intel_bytes(fd, meta[1]) else { problem(join(path, name), mut report); continue }
+            let slice = SliceRange { start: 0, end: 0 }
+            let .Some(bytes) = intel_bytes(fd, meta[1], mut slice) else { problem(join(path, name), mut report); continue }
             if bytes == 0 { continue }
             if bytes > 18446744073709551615u64 - report.bytes { problem(join(path, name), mut report); continue }
             report.items.push(Item { path: join(path, name), bytes: bytes })
@@ -100,7 +104,9 @@ priv fn inspect_app(dir: u64, path: str, phase: SlimWalk, depth: u64, mut report
     }
 }
 
-priv fn slim(roots: Vec<str>, json: bool, debug: bool) -> u8 needs { Directory, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn slim(roots: Vec<str>, json: bool, debug: bool, preview: bool) -> u8 needs { Directory, Quarantine, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(base) = home_path() else { return refuse("invalid HOME") }
+    let .Some(rules) = configured_paths(base, true) else { return refuse("cannot verify slim protection rules") }
     let report = Report { mode: "slim" }
     for path in roots {
         if debug { std.sys.Stdio.eprintln("sweep: inspecting universal binaries under ${terminal_path(path)}") }
@@ -110,10 +116,114 @@ priv fn slim(roots: Vec<str>, json: bool, debug: bool) -> u8 needs { Directory, 
         let end = path.len()
         while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
         let phase = if suffix_matches(path[..end], ".app") { SlimWalk.Bundle } else { SlimWalk.Find }
-        inspect_app(dir, path, phase, 0, mut report)
+        if phase is .Bundle && excluded(path[..end], rules) { continue }
+        inspect_app(dir, path, phase, 0, rules, mut report)
     }
     rank(mut report)
+    if !preview && !json && Directory.terminal() == 1 && std.os.macos() {
+        if report.errors > 0 { return refuse("incomplete scan. No apps changed") }
+        return slim_selection(report, base)?
+    }
     output(report, json, false)?
     if !json { std.sys.Stdio.write_out("\nPreview only. Intel slice bytes in universal binaries. No signature checks or changes.\n")? }
     if report.errors == 0 { 0 } else { 1 }
+}
+
+// A hash-sealed nested file cannot be safely changed. If any change breaks
+// the seal, the staged copy fails verification and the original stays put.
+priv fn slim_copy(stage: str, original: str, report: Report) -> bool needs { Directory } {
+    let prefix = join(original, "")
+    let changed = false
+    for item in report.items {
+        if !item.path.starts_with(prefix) { continue }
+        let name = basename(item.path)
+        let parent = join(stage, item.path[prefix.len()..item.path.len() - name.len() - 1])
+        let dir = Directory.open(0, parent)
+        if dir == 0 { return false }
+        defer Directory.close(dir)
+        let fd = Directory.slim_open(dir, name)
+        if fd < 0 { return false }
+        defer Directory.slim_close(fd)
+        let len = Directory.slim_size(fd)
+        if len <= 0 { return false }
+        let arm = SliceRange { start: 0, end: 0 }
+        let .Some(bytes) = intel_bytes(fd, len.to_u64(), mut arm) else { return false }
+        if bytes != item.bytes || arm.end <= arm.start ||
+           Directory.slim_thin(dir, name, fd, arm.start, arm.end - arm.start) != 1 { return false }
+        changed = true
+    }
+    changed
+}
+
+// Keep system components and vendor-managed security products out of
+// the generic replacement path. Conservative matches only exclude apps.
+priv fn slim_selection(report: Report, base: str) -> u8 needs { Directory, Quarantine, std.sys.Stdio } fails { std.sys.IoError } {
+    let apps = Report { mode: "slim" }
+    let indices = Map.new<str, u64>()
+    let identities: Vec<Vec<u64>> = []
+    for item in report.items {
+        let end = try { item.path.find(".app/Contents/")? } catch { std.NotFound { .. } => { continue }, }
+        let path = item.path[..end + 4].clone()
+        if !physical(path) { continue }
+        let name = basename(path)
+        let parent = path[..path.len() - name.len() - 1]
+        if parent != join(base, "Applications") && parent != "/Applications" { continue }
+        let index = indices.lookup(path) ?? apps.items.len()
+        if index == apps.items.len() {
+            let handle = Directory.open(0, path)
+            if handle == 0 { continue }
+            defer Directory.close(handle)
+            let .Some(identity) = snapshot(handle, 0) else { continue }
+            identities.push(move identity)
+            indices.insert(path.clone(), index)
+            apps.items.push(Item { path: path.clone(), bytes: 0, is_dir: true })
+        }
+        apps.items[index].bytes += item.bytes
+        apps.bytes += item.bytes
+    }
+    rank(mut apps)
+    output(apps, false, true)?
+    if apps.items.is_empty() { return 0 }
+    let raw = answer("Review one app by number, or Enter to cancel > ")?
+    if raw.is_empty() || raw == "q" { return 0 }
+    let number = positive(raw)
+    if number == 0 || number > apps.items.len() { return usage_error("invalid selection") }
+    let app = apps.items[number-1].path
+    let name = basename(app)
+    let parent = app[..app.len()-name.len()-1]
+    let source = Directory.open(0, app)
+    if source == 0 { return refuse("cannot pin application") }
+    defer Directory.close(source)
+    let .Some(index) = indices.lookup(app) else { return refuse("unknown selection") }
+    let original = identities[index]
+    if !same(source, original, 0) { return refuse("application changed after scan") }
+    let trash = Directory.open(0, join(base, ".Trash"))
+    if trash == 0 { return refuse("private Trash unavailable") }
+    defer Directory.close(trash)
+    let .Some(dest) = snapshot(trash, 1) else { return refuse("unsafe Trash") }
+    let buf = std.bytes.Bytes.zeroed(262144)
+    let id = app_info(app, mut buf).id
+    if clean_cache_protected(id) || vendor_protected(id, name) ||
+       original[0] != dest[0] || Quarantine.untracked(parent, name) != 1 || Quarantine.idle(app) != 1 {
+        return refuse("protected, running, tracked or unrecognized app")
+    }
+    if answer("Remove Intel code from a copy of ${terminal_path(app)}? The original goes to Trash only after verification. Type yes > ")? != "yes" { return 0 }
+    let .Some(rules) = configured_paths(base, true) else { return refuse("cannot verify protection rules") }
+    if excluded(app, rules) || !pinned(app, original, 0) || !pinned(join(base, ".Trash"), dest, 1) {
+        return refuse("app protected or changed")
+    }
+    let location = std.bytes.Bytes.zeroed(4096)
+    let n = Directory.slim_stage(app, base, id, mut location.slice_mut(0, 4096))
+    if n <= 0 { return refuse("Apple silicon, ownership, Rosetta, signature or clone check failed. Original retained") }
+    let stage = try { std.text.from_utf8_slice(location.view_range(0, n.to_u64()))? } catch {
+        std.Malformed { .. } => { return refuse("invalid staging path") },
+    }
+    if !slim_copy(stage, app, report) || Directory.slim_finish(app, stage, id, 0) != 1 {
+        return refuse("staged copy failed verification. Original retained. Discard ${terminal_path(stage)} in Trash")
+    }
+    let .Some(current) = configured_paths(base, true) else { return refuse("cannot reload protection rules") }
+    if excluded(app, current) || !pinned(app, original, 0) || !pinned(join(base, ".Trash"), dest, 1) ||
+       Directory.slim_finish(app, stage, id, 1) != 1 { return refuse("unsafe swap. Original retained") }
+    std.sys.Stdio.write_out("Installed verified Apple silicon copy. Original in Trash at ${terminal_path(stage)}\n")?
+    0
 }

@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import plistlib
 import pty
 import select
 import subprocess
@@ -170,8 +171,19 @@ def verify(home):
     assert target.exists() and not history()
     agents = home / "Library/LaunchAgents"
     agents.mkdir(parents=True)
+    agent = agents / "fixture.plist"
+    unrelated = {"Label": "org.fixture", "ProgramArguments": ["/usr/bin/true"], "RunAtLoad": True}
+    for contents in (b"malformed", plistlib.dumps(dict(unrelated, WorkingDirectory=str(project))),
+                     plistlib.dumps(dict(unrelated, ProgramArguments=[str(data)]))):
+        agent.write_bytes(contents)
+        cli("purge", "--yes", ok=False)
+        assert target.exists() and not history()
+    agent.unlink()
+    agent.symlink_to(data)
     cli("purge", "--yes", ok=False)
-    agents.rmdir()
+    assert target.exists() and not history()
+    agent.unlink()
+    agent.write_bytes(plistlib.dumps(unrelated))
     whitelist = config / "whitelist"
     whitelist.write_text(f"{data}\n")
     cli("purge", "--yes", ok=False)
@@ -235,7 +247,7 @@ def verify(home):
         assert not installer.exists() and (trash / installer.name).read_text() == "demo"
         app = home / "Applications/Fixture.app"
         (app / "Contents").mkdir(parents=True)
-        (app / "Contents/Info.plist").write_text("<plist><dict/></plist>")
+        (app / "Contents/Info.plist").write_text("<plist><dict><key>CFBundleIdentifier</key><string>org.sweep.fixture</string></dict></plist>")
         select_in_trash(home, env, "uninstall", app)
         assert not app.exists() and (trash / app.name / "Contents/Info.plist").is_file()
     else:

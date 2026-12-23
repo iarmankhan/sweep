@@ -8,45 +8,157 @@ priv fn answer(prompt: str) -> str needs { std.sys.Stdio } fails { std.sys.IoErr
     try { buf.to_str()?.trim() } catch { std.Malformed { .. } => "cancel", }
 }
 
-priv fn touchid_active(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    if !std.sys.Fs.exists(path)? { return false }
-    let text = try { std.sys.Fs.read_text(path)? } catch {
-        std.Malformed { .. } => { fail std.sys.IoError { path: path.clone(), kind: .Invalid } },
-        _ => ?,
+priv fn invoke(args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(args[0])
+    for i in 1..args.len() { std.sys.arg(mut cmd, args[i]) }
+    let result = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => { return .None },
     }
-    for line in text.lines() {
-        let rule = line.trim()
-        if !rule.starts_with("auth") { continue }
-        let fields = rule.split("#")
-        if fields[0].contains("pam_tid.so") { return true }
+    if result.status != (std.sys.Exit.Code { code: 0 }) { return .None }
+    .Some(result.stdout.trim())
+}
+
+// The running executable must belong to this formula's keg. Never search
+// PATH for brew or use a package name taken from the command line.
+priv fn manage_package(command: str, preview: bool) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Stdio, Directory } fails { std.sys.IoError } {
+    let action = if command == "update" { "upgrade" } else { "uninstall" }
+    let formula = "iarmankhan/tap/sweep"
+    std.sys.Stdio.write_out("Homebrew: brew ${action} ${formula}. Quarantine receipts are separate.\n")?
+    if preview { return 0 }
+    if Directory.terminal() == 0 { return refuse("interactive confirmation required. Use --dry-run to preview") }
+    if (std.os.current_euid() ?? 0u32) == 0 { return refuse("Homebrew management requires a non-root account") }
+    let binary = std.sys.Process.self_path()?
+    let parts = binary.split("/Cellar/sweep/")
+    if parts.len() != 2 || !physical(parts[0]) { return refuse("this executable is not in the Sweep Homebrew Cellar") }
+    let prefix = parts[0]
+    let keg = parts[1].split("/")
+    if keg.len() != 3 || keg[1] != "bin" || keg[2] != "sweep" ||
+       (prefix != "/opt/homebrew" && prefix != "/usr/local" && prefix != "/home/linuxbrew/.linuxbrew" &&
+        prefix != (std.sys.Env.var("HOMEBREW_PREFIX") ?? "")) { return refuse("unrecognized Homebrew installation") }
+    let cellar = join(prefix, "Cellar/sweep")
+    let dir = Directory.open(0, join(cellar, keg[0]))
+    if dir == 0 { return refuse("unavailable Homebrew keg") }
+    defer Directory.close(dir)
+    if Directory.file(dir, "INSTALL_RECEIPT.json") != 1 { return refuse("missing Homebrew installation receipt") }
+    let brew = join(prefix, "bin/brew")
+    if answer("Run ${terminal_path(brew)} ${action} ${formula}? Type yes to continue > ")? != "yes" { return 0 }
+    if (invoke([brew.clone(), "--cellar", formula.clone()]) ?? "") != cellar { return refuse("Homebrew could not verify the formula cellar") }
+    if invoke([brew, action.clone(), formula]).is_none() { return refuse("Homebrew ${action} failed") }
+    std.sys.Stdio.write_out("Homebrew ${action} completed.\n")?
+    0
+}
+
+priv struct Action { key: str, title: str, command: Vec<str> }
+
+priv fn maintenance_plan(disk: bool) -> Vec<Action> {
+    let plan: Vec<Action> = [
+        Action { key: "network_optimization", title: "Flush directory service caches", command: ["/usr/bin/dscacheutil", "-flushcache"] },
+        Action { key: "cache_refresh", title: "Reset Quick Look thumbnail cache", command: ["/usr/bin/qlmanage", "-r", "cache"] },
+        Action { key: "cache_refresh", title: "Reload Quick Look generators", command: ["/usr/bin/qlmanage", "-r"] },
+    ]
+    for device in ["Network", "USB"] {
+        plan.push(Action { key: "prevent_network_dsstore", title: "Disable .DS_Store creation on ${device} volumes",
+            command: ["/usr/bin/defaults", "write", "com.apple.desktopservices", "DSDontWrite${device}Stores", "-bool", "true"] })
     }
-    false
+    for key in ["NSAppSleepDisabled", "skip-verify", "skip-verify-locked", "skip-verify-remote"] {
+        let domain = if key == "NSAppSleepDisabled" { "-g" } else { "com.apple.frameworks.diskimages" }
+        plan.push(Action { key: "legacy_overrides_audit", title: "Remove legacy override ${key}",
+            command: ["/usr/bin/defaults", "delete", domain, key.clone()] })
+    }
+    plan.push(Action { key: "periodic_maintenance", title: "Run overdue daily, weekly and monthly maintenance",
+        command: ["/usr/sbin/periodic", "daily", "weekly", "monthly"] })
+    if disk {
+        plan.push(Action { key: "disk_verify", title: "Verify startup volume (can take several minutes)",
+            command: ["/usr/sbin/diskutil", "verifyVolume", "/"] })
+    }
+    plan
+}
+
+priv fn action_state(action: Action, rules: Vec<str>, protected_paths: Vec<str>, base: str) -> str needs { Directory, std.sys.Process, std.sys.Env } {
+    if disabled(rules, action.key) { return "protected" }
+    if action.key == "periodic_maintenance" && !periodic_due() { return "skipped" }
+    if action.key == "network_optimization" {
+        let vpn = folded(std.sys.Env.var("MOLE_ASSUME_VPN_ACTIVE") ?? "")
+        if Directory.flush_allowed() == 0 || vpn == "yes" || vpn == "true" || vpn == "1" { return "skipped" }
+    }
+    if action.command[0] == "/usr/bin/defaults" {
+        let domain = action.command[2]
+        let file = if domain == "-g" { ".GlobalPreferences" } else { domain.clone() }
+        if excluded(join(base, "Library/Preferences/${file}.plist"), protected_paths) { return "protected" }
+        if !std.os.macos() { return "macOS only" }
+        let value = invoke(["/usr/bin/defaults", "read", domain.clone(), action.command[3].clone()]) ?? ""
+        let active = value == "1" || folded(value) == "true" || folded(value) == "yes"
+        if active == (action.command[1] == "write") { return "unchanged" }
+    }
+    if std.os.macos() { "ready" } else { "macOS only" }
+}
+
+// Report stale LaunchAgents without removing plists. Ignore bare command
+// names and external paths because their targets may be offline.
+priv fn inspect_agents(base: str, protections: Vec<str>) needs { Directory, std.sys.Stdio, std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let path = join(base, "Library/LaunchAgents")
+    let dir = Directory.open(0, path)
+    if dir == 0 { return }
+    defer Directory.close(dir)
+    let buf = std.bytes.Bytes.zeroed(1024)
+    let meta: Vec<u64> = [0,0]
+    let start = Directory.clock_ms()
+    let unknown = 0u64
+    loop {
+        if Directory.clock_ms() - start > 5000 { unknown += 1; break }
+        let n = Directory.next(dir, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, 2))
+        if n == 0 { break }
+        if n < 0 { unknown += 1; break }
+        if meta[0] != 1 || meta[1] > 1048576 { continue }
+        let name = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+            std.Malformed { .. } => { unknown += 1; continue },
+        }
+        let file = join(path, name)
+        if !name.ends_with(".plist") || excluded(file, protections) { continue }
+        let program = for field in ["Program", "ProgramArguments.0"] {
+            if invoke(["/usr/bin/plutil", "-extract", field.clone(), "raw", "-o", "-", file.clone()]) is .Some(value) {
+                break value
+            }
+        } else { "" }
+        if program.is_empty() { unknown += 1; continue }
+        if !physical(program) || program.starts_with("/Volumes/") { continue }
+        let exists = try { std.sys.Fs.exists(program)? } catch {
+            std.sys.IoError { .. } => { unknown += 1; continue },
+        }
+        if !exists {
+            std.sys.Stdio.write_out("  [review] Launch Agent ${terminal_path(name)} has no program at ${terminal_path(program)}. Kept.\n")?
+        }
+    }
+    if unknown > 0 { std.sys.Stdio.write_out("  [incomplete] Some Launch Agents could not be inspected.\n")? }
+}
+
+// Only run periodic when already privileged, installed and last run at
+// least a week ago. Refuse non-regular log entries and incomplete scans.
+priv fn periodic_due() -> bool needs { Directory } {
+    if (std.os.current_euid() ?? 1u32) != 0 { return false }
+    let bin = Directory.open(0, "/usr/sbin")
+    if bin == 0 { return false }
+    defer Directory.close(bin)
+    if Directory.file(bin, "periodic") != 1 { return false }
+    let dir = Directory.open(0, "/private/var/log")
+    if dir == 0 { return false }
+    defer Directory.close(dir)
+    let buf = std.bytes.Bytes.zeroed(1024)
+    let meta: Vec<u64> = [0,0,0]
+    loop {
+        let n = Directory.next(dir, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, 3))
+        if n == 0 { return true }
+        if n < 0 { return false }
+        let name = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+            std.Malformed { .. } => { return false },
+        }
+        if name == "daily.out" { return meta[0] == 1 && meta[2] == 1 }
+    }
 }
 
 priv fn maintenance(command: str, opts: Options) -> u8 needs { std.sys.Env, std.sys.Stdio, Directory, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
-    if (opts.json && !opts.whitelist) || (command != "touchid" && !opts.words.is_empty()) || opts.words.len() > 1 {
-        return usage_error("unexpected maintenance argument")
-    }
-    if command == "update" || command == "remove" {
-        let action = if command == "update" { "upgrade" } else { "uninstall" }
-        std.sys.Stdio.write_out("For Homebrew installs, use brew ${action} iarmankhan/tap/sweep. Quarantine receipts are separate.\n")?
-        if opts.preview { return 0 }
-        return refuse("self-management is disabled. No files changed")
-    }
-    if command == "touchid" {
-        let op = if opts.words.is_empty() { "status" } else { opts.words[0].clone() }
-        if op != "status" && op != "enable" && op != "disable" { return usage_error("expected status, enable or disable") }
-        if !std.sys.Fs.exists("/etc/pam.d/sudo")? || !std.sys.Fs.exists("/System/Library/CoreServices")? {
-            return refuse("Touch ID status requires macOS")
-        }
-        let active = touchid_active("/etc/pam.d/sudo_local")? || touchid_active("/etc/pam.d/sudo")?
-        let state = if active { "present" } else { "absent" }
-        std.sys.Stdio.write_out("Touch ID rule for sudo: ${state}\n")?
-        if op == "status" { return 0 }
-        if !opts.preview { return refuse("Sweep does not change PAM configuration") }
-        std.sys.Stdio.write_out("Preview: ${op} the pam_tid.so rule for sudo. No changes made.\n")?
-        return 0
-    }
+    if (opts.json && !opts.whitelist) || !opts.words.is_empty() { return usage_error("unexpected maintenance argument") }
+    if command == "update" || command == "remove" { return manage_package(command, opts.preview)? }
     let .Some(base) = home_path() else { return usage_error("invalid HOME") }
     let .Some(rules) = optimization_rules(base) else { return refuse("cannot verify optimization rules") }
     if opts.whitelist {
@@ -55,43 +167,41 @@ priv fn maintenance(command: str, opts: Options) -> u8 needs { std.sys.Env, std.
         if opts.preview || Directory.terminal() == 0 { return 0 }
         return edit_settings(base, 2)?
     }
-    let disk = try { std.os.env("MOLE_ENABLE_DISK_VERIFY")? } catch { std.NotFound { .. } => "0", }
-    let plan: Vec<Action> = [
-        Action { key: "network_optimization", title: "Flush directory service caches", command: ["/usr/bin/dscacheutil", "-flushcache"] },
-        Action { key: "cache_refresh", title: "Reset Quick Look thumbnail cache", command: ["/usr/bin/qlmanage", "-r", "cache"] },
-    ]
-    for device in ["Network", "USB"] {
-        plan.push(Action { key: "prevent_network_dsstore", title: "Disable .DS_Store creation on ${device} volumes",
-            command: ["/usr/bin/defaults", "write", "com.apple.desktopservices", "DSDontWrite${device}Stores", "-bool", "true"] })
-    }
-    if disk == "1" {
-        plan.push(Action { key: "disk_verify", title: "Verify startup volume (can take several minutes)",
-            command: ["/usr/sbin/diskutil", "verifyVolume", "/"] })
-    }
+    let .Some(protections) = configured_paths(base, true) else { return refuse("cannot verify path protections") }
+    let plan = maintenance_plan((std.sys.Env.var("MOLE_ENABLE_DISK_VERIFY") ?? "0") == "1")
     std.sys.Stdio.write_out("Maintenance plan for macOS\n")?
-    for action in plan {
-        let marker = if disabled(rules, action.key) { "protected" } else if action.key == "network_optimization" && Directory.flush_allowed() == 0 { "skipped" } else { "ready" }
+    if !disabled(rules, "saved_state_cleanup") { show_orphan_review(orphan_review(base, protections))? }
+    if std.os.macos() {
+        if !disabled(rules, "launch_agents_cleanup") { inspect_agents(base, protections)? }
+        if !disabled(rules, "spotlight_index_optimize") {
+            let state = invoke(["/usr/bin/mdutil", "-s", "/"]) ?? "unavailable"
+            std.sys.Stdio.write_out("  [status] Spotlight ${terminal_path(state)}\n")?
+        }
+    }
+    let ready: Vec<u64> = []
+    for i in 0..plan.len() {
+        let action = plan[i]
+        let marker = action_state(action, rules, protections, base)
+        if marker == "ready" { ready.push(i) }
         std.sys.Stdio.write_out("  [${marker}] ${action.title}\n")?
     }
     if opts.preview { std.sys.Stdio.write_out("Preview only. No changes made.\n")?; return 0 }
     if !std.os.macos() { return refuse("these maintenance tools require macOS") }
     if Directory.terminal() == 0 { return refuse("interactive confirmation required. Use --dry-run to preview") }
-    for action in plan {
-        if disabled(rules, action.key) { continue }
-        if action.key == "network_optimization" && Directory.flush_allowed() == 0 { continue }
+    let completed = 0u64
+    let failed = 0u64
+    for i in ready {
+        let action = plan[i]
         if answer("${action.title}? Type yes to run, Enter to skip > ")? != "yes" { continue }
         let .Some(current) = optimization_rules(base) else { return refuse("cannot verify optimization rules") }
-        if disabled(current, action.key) { continue }
-        if action.key == "network_optimization" && Directory.flush_allowed() == 0 { continue }
-        let program = action.command[0]
-        let cmd = std.sys.command(program)
-        for i in 1..action.command.len() { std.sys.arg(mut cmd, action.command[i]) }
-        if opts.debug { std.sys.Stdio.eprintln("sweep: running ${program}") }
-        let result = std.sys.Process.run_status(cmd)?
-        if result.status != (std.sys.Exit.Code { code: 0 }) { return refuse("${program} failed") }
-        std.sys.Stdio.write_out("${program} completed\n")?
+        let .Some(paths) = configured_paths(base, true) else { return refuse("cannot verify path protections") }
+        if action_state(action, current, paths, base) != "ready" { continue }
+        if opts.debug { std.sys.Stdio.eprintln("sweep: running ${action.command[0]}") }
+        if invoke(action.command).is_none() {
+            failed += 1
+            std.sys.Stdio.eprintln("sweep: ${action.title} failed")
+        } else { completed += 1 }
     }
-    0
+    std.sys.Stdio.write_out("Completed ${completed}, skipped or unchanged ${plan.len()-completed-failed}, failed ${failed}\n")?
+    if failed == 0 { 0 } else { 1 }
 }
-
-priv struct Action { key: str, title: str, command: Vec<str> }

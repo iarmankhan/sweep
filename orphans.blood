@@ -52,7 +52,7 @@ priv fn state_vendor(id: str) -> str {
     "${parts[0]}.${parts[1]}"
 }
 
-priv fn state_owners(path: str, depth: u64, agents: bool, mut owners: Set<str>, mut plist: std.bytes.Bytes, mut budget: ReviewBudget) -> bool needs { Directory } {
+priv fn state_owners(path: str, depth: u64, agents: bool, except: str, mut owners: Set<str>, mut plist: std.bytes.Bytes, mut budget: ReviewBudget) -> bool needs { Directory } {
     if depth > 6 { return false }
     let dir = Directory.open(0, path)
     if dir == 0 { return depth == 0 && Directory.probe(path) == 0 }
@@ -72,11 +72,14 @@ priv fn state_owners(path: str, depth: u64, agents: bool, mut owners: Set<str>, 
             if suffix_matches(name, ".plist") { let _ = owners.insert(state_vendor(folded(name))) }
         } else if suffix_matches(name, ".app") {
             if meta[0] != 2 { return false }
-            let info = app_info(join(path, name), mut plist)
+            let bundle = join(path, name)
+            if bundle == except { continue }
+            let info = app_info(bundle, mut plist)
             if info.id.is_empty() { return false }
-            let _ = owners.insert(state_vendor(folded(info.id)))
+            let key = if except.is_empty() { state_vendor(folded(info.id)) } else { folded(info.id) }
+            let _ = owners.insert(key)
         } else if meta[0] == 2 && !name.starts_with(".") {
-            if !state_owners(join(path, name), depth+1, false, mut owners, mut plist, mut budget) { return false }
+            if !state_owners(join(path, name), depth+1, false, except, mut owners, mut plist, mut budget) { return false }
         }
     }
 }
@@ -107,7 +110,7 @@ priv fn orphan_review(base: str, keep: Vec<str>) -> Vec<str> needs { Directory }
     let owners = Set.new<str>()
     let plist = std.bytes.Bytes.zeroed(262144)
     for path in [join(base, "Applications"), "/Applications", join(base, "Library/LaunchAgents"), "/Library/LaunchAgents"] {
-        if !state_owners(path, 0, path.ends_with("/LaunchAgents"), mut owners, mut plist, mut budget) { return [] }
+        if !state_owners(path, 0, path.ends_with("/LaunchAgents"), "", mut owners, mut plist, mut budget) { return [] }
     }
     let result: Vec<str> = []
     for name in candidates {

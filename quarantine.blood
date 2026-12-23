@@ -116,6 +116,7 @@ priv fn place(home: u64, base: str, path: str, apply: bool, unattended: bool, se
     if !ok { return refuse("protected, unreadable or unverified artifact") }
     if Quarantine.untracked(a.parent, a.name) != 1 { return refuse("tracked files or Git status unavailable") }
     if Quarantine.idle(path) != 1 { return refuse("artifact is in use or lsof could not verify it") }
+    if unattended && !agents_clear(base, a.parent) { return refuse("cannot verify LaunchAgent references") }
     let status = Quarantine.store(home, if apply { 1 } else { 0 })
     if status < 0 { return refuse("unsafe quarantine location") }
     if !apply {

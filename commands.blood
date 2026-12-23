@@ -91,8 +91,8 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, Direc
     }
     if command.is_empty() { return 0 }
     if command == "help" { return help("")? }
-    if opts.with_data && (opts.keep_data || !opts.preview || opts.list) {
-        return usage_error("--with-data requires --dry-run without --keep-data or --list")
+    if opts.with_data && (opts.keep_data || opts.list) {
+        return usage_error("--with-data conflicts with --keep-data or --list")
     }
     let dry_run = try { std.os.env("MOLE_DRY_RUN")? } catch { std.NotFound { .. } => "0", }
     if dry_run == "1" && command != "version" && command != "history" { opts.preview = true }
@@ -104,7 +104,7 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, Direc
     if opts.apply { return usage_error("--apply requires quarantine, restore or trash") }
     if command == "version" {
         if count > 0 || opts.preview || opts.json { return usage_error("unexpected version argument") }
-        std.sys.Stdio.write_out("sweep 0.3.0-rc.2\n")?
+        std.sys.Stdio.write_out("sweep 0.3.0-rc.3\n")?
         return 0
     }
     if Directory.cwd_valid() == 0 { return refuse("Cannot access the current directory. Run cd ~ and retry") }
@@ -123,16 +123,16 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, Direc
     if command == "status" { return status_command(opts.words, opts.json, opts.watch, opts.interval, opts.debug)? }
     if command == "slim" {
         if count > 1 { return usage_error("expected at most one slim root") }
-        if !opts.preview { return usage_error("slim currently supports --dry-run only") }
-        if count > 0 { return slim(opts.words, opts.json, opts.debug)? }
+        if count > 0 { return slim(opts.words, opts.json, opts.debug, opts.preview)? }
         let .Some(base) = home_path() else { return usage_error("invalid HOME") }
         let roots: Vec<str> = []
         for path in [join(base, "Applications"), "/Applications"] {
             if Directory.probe(path) != 0 { roots.push(path.clone()) }
         }
-        return slim(roots, opts.json, opts.debug)?
+        return slim(roots, opts.json, opts.debug, opts.preview)?
     }
-    if command == "touchid" || command == "optimize" || command == "update" || command == "remove" {
+    if command == "touchid" { return touch_command(opts)? }
+    if command == "optimize" || command == "update" || command == "remove" {
         return maintenance(command, opts)?
     }
     if opts.yes && (count > 0 || opts.paths || opts.json) { return usage_error("--yes requires purge without a root, --paths or --json") }

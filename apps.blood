@@ -312,12 +312,7 @@ priv fn app_preview(report: Report, apps: Vec<AppListing>, chosen: Vec<u64>, lis
             }
         }
     } else {
-        // If a second installed app uses a name or ID, skip that key even if
-        // only one app was selected. Shared data is never uniquely attributable.
-        let owners = Map.new<str, str>()
-        for app in apps {
-            for key in app_keys(app) { remember_link(mut owners, folded(key), app.path) }
-        }
+        let owners = app_owners(apps)
         let rows: Vec<AppPreview> = []
         for i in chosen { rows.push(related_paths(base, apps[i], owners, with_data)) }
         if json { std.sys.Stdio.write_out("${std.json.encode(rows)}\n")? }
@@ -331,4 +326,172 @@ priv fn app_preview(report: Report, apps: Vec<AppListing>, chosen: Vec<u64>, lis
         }
     }
     if report.errors == 0 { 0 } else { 1 }
+}
+
+// A shared name is ambiguous even if the user selected only one of its owners.
+priv fn app_owners(apps: Vec<AppListing>) -> Map<str, str> {
+    let owners = Map.new<str, str>()
+    for app in apps {
+        for key in app_keys(app) { remember_link(mut owners, folded(key), app.path) }
+    }
+    owners
+}
+
+// A name in an untrusted plist is only a hint, never permission to move
+// arbitrary dotfiles. Restrict live cleanup to a bundle's exact identity.
+priv fn live_leftover(base: str, app: AppListing, path: str) -> bool {
+    let id = folded(app.bundle_id)
+    if id.split(".").len() < 3 || id.starts_with("com.apple.") || !physical(path) { return false }
+    if !path.starts_with(join(base, "Library/")) || path.starts_with(join(base, "Library/LaunchAgents/")) { return false }
+    for sensitive in ["wallet", "keychain", "password", "bitwarden", "vault", "keepass", "browser", "chrome",
+        "firefox", "chromium", "brave", "vivaldi", "opera", "com.microsoft.edgemac", "mullvad", "crossover",
+        "openemu", "whisky", "virtualbuddy", "utmapp", "parallels", "vmware", "lmstudio", "ollama"] {
+        if id.contains(sensitive) { return false }
+    }
+    let leaf = folded(basename(path))
+    leaf == id || leaf == "${id}.plist" || leaf == "${id}.savedstate" || leaf == "${id}.binarycookies"
+}
+
+priv struct TrashEntry { path: str, destination: str, kind: i32, stamp: Vec<u64> }
+
+priv fn trash_entry(path: str, bundle: bool, trash: u64, device: u64, rules: Vec<str>) -> Option<TrashEntry> needs { Directory, Quarantine, std.sys.Stdio } {
+    if !physical(path) || excluded(path, rules) { return .None }
+    let name = basename(path)
+    let parent = path[..path.len()-name.len()-1].clone()
+    let source = Directory.open(0, parent)
+    if source == 0 { return .None }
+    defer Directory.close(source)
+    let dest = if bundle { name.clone() } else { "Sweep - ${basename(parent)} - ${name}" }
+    if Quarantine.present(trash, dest) != 0 || Quarantine.untracked(parent, name) != 1 { return .None }
+    let meta: Vec<u64> = [0,0,0]
+    let kind = Directory.app_entry(source, name, mut meta.items.slice_mut(0, 3))
+    if kind == 0 || (bundle && kind != 2) { return .None }
+    if kind == 2 {
+        let dir = Directory.open(source, name)
+        if dir == 0 { return .None }
+        defer Directory.close(dir)
+        if bundle {
+            let contents = Directory.open(dir, "Contents")
+            if contents == 0 { return .None }
+            defer Directory.close(contents)
+            if Directory.file(contents, "Info.plist") != 1 { return .None }
+        }
+        if !approved_cache(dir, path, false) { return .None }
+    }
+    let stamp: Vec<u64> = [0,0,0,0,0,0]
+    if Quarantine.candidate(source, name, path, kind - 1, mut stamp.items.slice_mut(0, 6)) != 1 ||
+       stamp[0] != device || stamp[1] != meta[1] { return .None }
+    .Some(TrashEntry { path: path.clone(), destination: dest, kind: kind, stamp: move stamp })
+}
+
+priv fn vendor_protected(id: str, name: str) -> bool {
+    if id.is_empty() { return true }
+    let bundle = folded(id)
+    let filename = folded(name)
+    for prefix in ["com.apple.", "com.eset.", "com.jamf", "com.crowdstrike.", "com.sentinel",
+                   "com.paloaltonetworks.", "com.cisco.", "com.alibaba.security.", "com.adobe.gcclient",
+                   "gocart.", "com.avast.", "com.avg.", "com.malwarebytes.", "com.teamviewer.",
+                   "com.bitdefender.", "com.intego.", "com.kaspersky.", "com.symantec.", "com.trendmicro."] {
+        if bundle.starts_with(prefix) { return true }
+    }
+    for fragment in ["eset", "jamf", "crowdstrike", "falcon", "sentinel", "globalprotect",
+                     "cisco secure client", "cisco anyconnect", "adobe genuine service", "avg antivirus", "avgantivirus"] {
+        if filename.contains(fragment) { return true }
+    }
+    false
+}
+
+priv fn uninstall_selection(report: Report, apps: Vec<AppListing>, chosen: Vec<u64>, with_data: bool, keep_data: bool) -> u8 needs { Directory, Quarantine, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    if report.errors > 0 { return refuse("incomplete application inventory") }
+    if chosen.is_empty() { return 0 }
+    let .Some(base) = home_path() else { return refuse("invalid HOME") }
+    for i in 0..chosen.len() {
+        let app = apps[chosen[i]]
+        std.sys.Stdio.write_out("${i+1}. ${terminal_path(app.name)}  ${terminal_path(app.path)}\n")?
+    }
+    let raw = answer("Move one app to Trash by number, or Enter to cancel > ")?
+    if raw.is_empty() || raw == "q" { return 0 }
+    let n = positive(raw)
+    if n == 0 || n > chosen.len() { return usage_error("invalid selection") }
+    let app = apps[chosen[n-1]]
+    let name = basename(app.path)
+    if vendor_protected(app.bundle_id, name) || vendor_protected(app.bundle_id, app.name) {
+        return refuse("protected application or missing identity. Check the vendor's uninstall instructions")
+    }
+    let parent = app.path[..app.path.len()-name.len()-1]
+    if !suffix_matches(name, ".app") || (parent != join(base, "Applications") && parent != "/Applications") {
+        return refuse("only direct application bundles are eligible")
+    }
+    let trash_path = join(base, ".Trash")
+    let trash = Directory.open(0, trash_path)
+    if trash == 0 { return refuse("private Trash unavailable") }
+    defer Directory.close(trash)
+    let .Some(target) = snapshot(trash, 1) else { return refuse("unsafe Trash") }
+    let .Some(rules) = configured_paths(base, true) else { return refuse("cannot verify protection rules") }
+    let .Some(bundle) = trash_entry(app.path, true, trash, target[0], rules) else { return refuse("app protected, in use or already in Trash") }
+    let plan: Vec<TrashEntry> = [move bundle]
+    let selected: Vec<bool> = [true]
+    // Only exact, uniquely owned IDs
+    // are eligible, even if a different installed app shares a filename.
+    let row = related_paths(base, app, app_owners(apps), !keep_data)
+    for paths in [row.disposable.clone(), row.personal] {
+        for path in paths {
+            if live_leftover(base, app, path) {
+                if trash_entry(path, false, trash, target[0], rules) is .Some(entry) {
+                    plan.push(move entry)
+                    selected.push(with_data || row.disposable.contains(path))
+                    continue
+                }
+            }
+            std.sys.Stdio.write_out("Kept  ${terminal_path(path)}\n")?
+        }
+    }
+    loop {
+        std.sys.Stdio.write_out("App  ${terminal_path(app.path)}\n")?
+        for i in 1..plan.len() {
+            let state = if selected[i] { "Trash" } else { "Keep" }
+            std.sys.Stdio.write_out("${i}. ${state}  ${terminal_path(plan[i].path)}\n")?
+        }
+        let response = answer("Type yes to move selected items to Trash, a data number to toggle, or Enter to cancel > ")?
+        if response == "yes" { break }
+        let i = positive(response)
+        if i == 0 || i >= plan.len() { return 0 }
+        selected[i] = !selected[i]
+    }
+    let .Some(current) = configured_paths(base, true) else { return refuse("cannot verify protection rules") }
+    let buf = std.bytes.Bytes.zeroed(262144)
+    if app_info(app.path, mut buf).id != app.bundle_id { return refuse("bundle identity changed") }
+    if plan.len() > 1 {
+        // Repeat discovery after confirmation. A copy installed since the
+        // preview or outside the selected root can share these data files.
+        let others = Set.new<str>()
+        let budget = ReviewBudget {}
+        for root in [join(base, "Applications"), "/Applications"] {
+            if !state_owners(root, 0, false, app.path, mut others, mut buf, mut budget) ||
+               others.contains(folded(app.bundle_id)) {
+                std.sys.Stdio.write_out("Cannot establish unique ownership. Keeping all associated data.\n")?
+                for i in 1..plan.len() { selected[i] = false }
+                break
+            }
+        }
+    }
+    for i in 0..plan.len() {
+        if !selected[i] { continue }
+        let item = plan[i]
+        let .Some(check) = trash_entry(item.path, i == 0, trash, target[0], current) else { return refuse("selection changed or no longer safe") }
+        if item.kind != check.kind || item.stamp != check.stamp { return refuse("selection changed") }
+    }
+    for i in 0..plan.len() {
+        if !selected[i] { continue }
+        let item = plan[i]
+        let leaf = basename(item.path)
+        let source = Directory.open(0, item.path[..item.path.len()-leaf.len()-1])
+        if source == 0 { return refuse("source changed. Earlier moves are in Trash") }
+        defer Directory.close(source)
+        if !pinned(trash_path, target, 1) || Quarantine.relocate(source, leaf, trash, item.destination, item.stamp) != 1 {
+            return refuse("move refused. Earlier moves are in Trash")
+        }
+        std.sys.Stdio.write_out("Moved ${terminal_path(item.path)} to Trash as ${terminal_path(item.destination)}\n")?
+    }
+    0
 }

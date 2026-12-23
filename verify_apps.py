@@ -1,10 +1,13 @@
-"""Read-only app inventory and data preview in a synthetic HOME."""
+"""App inventory, preview and Finder Trash checks in a synthetic HOME."""
 import json
 import os
 from pathlib import Path
 import plistlib
 import subprocess
+import sys
 import tempfile
+
+from verify_quarantine import interact
 
 BIN = Path(__file__).resolve().with_name("sweep")
 
@@ -57,8 +60,37 @@ def verify(home):
     assert before == {p: p.lstat().st_mtime_ns for p in home.rglob("*")}
     assert prefs.read_bytes() == b"fixture" and (data / "Containers/org.demo.fixture").is_symlink()
 
+    if sys.platform != "darwin":
+        return
+    (apps / "Alias.app").unlink()
+    subprocess.run(["git", "init", "-q", home], check=True, env=env)
+    trash = home / ".Trash"
+    trash.mkdir(mode=0o700)
+    prompts = [(b"by number", b"1\n"), (b"Type yes", b"yes\n")]
+    protected = data / "Logs/org.demo.fixture"
+    protected.mkdir(parents=True)
+    rules = home / ".config/mole/whitelist"
+    rules.parent.mkdir(parents=True)
+    rules.write_text("~/Library/Logs/org.demo.fixture\n")
+    rules.chmod(0o600)
+    interact(home, env, ("uninstall", app, "--with-data"), prompts[:-1] + [(b"Type yes", b"\n")])
+    assert app.is_dir() and cache.is_dir() and prefs.is_file() and not list(trash.iterdir())
+    interact(home, env, ("uninstall", app, "--with-data"), prompts)
+    assert not app.exists() and (trash / app.name / "Contents/Info.plist").is_file()
+    assert not cache.exists() and (trash / f"Sweep - Caches - {cache.name}").is_dir()
+    assert not prefs.exists() and (trash / f"Sweep - Preferences - {prefs.name}").read_bytes() == b"fixture"
+    assert protected.is_dir() and support.is_dir() and sibling.is_dir()
+    (trash / app.name).rename(app)
+    keep_cache = data / "Caches/org.demo.fixture"
+    keep_cache.mkdir()  # Existing destination in Trash must not be overwritten.
+    prefs.write_bytes(b"keep")
+    (trash / f"Sweep - Preferences - {prefs.name}").rename(trash / "older")
+    interact(home, env, ("uninstall", app, "--keep-data"), prompts)
+    assert not app.exists() and keep_cache.is_dir() and prefs.read_bytes() == b"keep"
+
 
 if __name__ == "__main__":
+    os.umask(0o077)
     with tempfile.TemporaryDirectory() as tmp:
         verify(Path(tmp).resolve())
     print("XML and binary app metadata, cask identity, protected data and preview checks passed")

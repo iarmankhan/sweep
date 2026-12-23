@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+priv const TOUCH_RULE: str = "auth       sufficient     pam_tid.so"
+
+priv fn pam_fields(line: str) -> str {
+    let parts: Vec<str> = []
+    for field in line.split("#")[0].replace("\t", " ").split(" ") {
+        if !field.is_empty() { parts.push(field.clone()) }
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn pam_enabled(text: str) -> bool {
+    for line in text.lines() {
+        let rule = pam_fields(line)
+        if rule == "auth sufficient pam_tid.so" || rule.starts_with("auth sufficient pam_tid.so ") { return true }
+    }
+    false
+}
+
+// Only manage the standard local policy, never rewrite a custom stack.
+priv fn pam_plan(main: str, local: str, enable: bool) -> Option<str> {
+    let included = false
+    for line in main.lines() {
+        if pam_fields(line) == "auth include sudo_local" { included = true }
+    }
+    if !included || pam_enabled(main) || local.contains("\x00") || local.contains("\\") { return .None }
+    let next: Vec<str> = []
+    let found = false
+    for line in local.lines() {
+        let rule = line.trim()
+        if rule.is_empty() { next.push(line.clone()); continue }
+        let commented = rule.starts_with("#")
+        let start = if commented { 1u64 } else { 0u64 }
+        if pam_fields(rule[start..].clone()) == "auth sufficient pam_tid.so" {
+            if found || rule[1..].contains("#") { return .None }
+            found = true
+            next.push(if enable { TOUCH_RULE.clone() } else { "#${TOUCH_RULE}" })
+        } else if commented { next.push(line.clone()) }
+        else { return .None }
+    }
+    if !found {
+        if !enable { return .None }
+        next.push(TOUCH_RULE.clone())
+    }
+    let text = std.text.join(next, "\n")
+    .Some("${text}\n")
+}
+
+priv fn touch_command(opts: Options) -> u8 needs { Directory, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    if opts.json || opts.words.len() > 1 { return usage_error("expected touchid [status|enable|disable]") }
+    let op = if opts.words.is_empty() { "" } else { opts.words[0].clone() }
+    if !op.is_empty() && op != "status" && op != "enable" && op != "disable" { return usage_error("unknown touchid command") }
+    let fixture = (std.sys.Env.var("MOLE_TEST_MODE") ?? "") == "1" && !(std.sys.Env.var("MOLE_PAM_SUDO_FILE") ?? "").is_empty()
+    let primary = if fixture { std.sys.Env.var("MOLE_PAM_SUDO_FILE") ?? "" } else { "/private/etc/pam.d/sudo" }
+    let overlay = if fixture { std.sys.Env.var("MOLE_PAM_SUDO_LOCAL_FILE") ?? "" } else { "/private/etc/pam.d/sudo_local" }
+    if !fixture && !std.os.macos() { return refuse("Touch ID status requires macOS") }
+    let .Some(policy) = read_log(primary) else { return refuse("cannot inspect sudo policy") }
+    let local = if overlay.is_empty() || Directory.probe(overlay) == 0 { "" } else {
+        let .Some(contents) = read_log(overlay) else { return refuse("cannot inspect sudo_local") }
+        contents
+    }
+    let active = pam_enabled(policy) || pam_enabled(local)
+    let state = if active { "enabled" } else { "not configured" }
+    std.sys.Stdio.write_out("Touch ID is ${state} for sudo\n")?
+    if op == "status" { return 0 }
+    let enable = op == "enable" || (op.is_empty() && !active)
+    let action = if enable { "enable" } else { "disable" }
+    if opts.preview { std.sys.Stdio.write_out("DRY RUN MODE  No files changed.\n")? }
+    if active == enable { return 0 }
+    let .Some(next) = pam_plan(policy, local, enable) else {
+        if opts.preview { std.sys.Stdio.write_out("Custom or legacy PAM configuration. Manual review required.\n")?; return 0 }
+        return refuse("custom or legacy PAM configuration. No changes made")
+    }
+    if opts.preview { std.sys.Stdio.write_out("Would ${action} Touch ID for sudo.\n")?; return 0 }
+    if fixture || Directory.terminal() == 0 { return refuse("an interactive macOS terminal is required") }
+    if Directory.pam_admin() != 1 { return refuse("requires administrator privileges. Run sudo sweep touchid ${action} to confirm") }
+    if answer("Edit /etc/pam.d/sudo_local to ${action} Touch ID? Type yes > ")? != "yes" { return 0 }
+    if Directory.pam_save(policy, local, next) != 1 { return refuse("cannot safely update sudo_local. Check permissions and policy") }
+    std.sys.Stdio.write_out("Updated /etc/pam.d/sudo_local\n")?
+    0
+}
+
+test "only toggle the local Touch ID rule in standard sudo policies" {
+    let main = "auth include sudo_local\nauth required pam_opendirectory.so\n"
+    let off = "# Local settings\n#auth sufficient pam_tid.so\n"
+    let on = "# Local settings\n${TOUCH_RULE}\n"
+    assert !pam_enabled(off)
+    assert !pam_enabled("auth sufficient pam_tid.so.other")
+    assert pam_enabled(on)
+    assert (pam_plan(main, off, true) ?? "") == on
+    assert (pam_plan(main, on, false) ?? "") == "# Local settings\n#${TOUCH_RULE}\n"
+    assert pam_plan(main, "auth required custom.so", true).is_none()
+    assert pam_plan("auth required pam_opendirectory.so", off, true).is_none()
+}

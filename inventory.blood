@@ -11,7 +11,10 @@ priv fn cache_task(relative: str, offset: u64) -> Option<Task> {
         "Library/Developer/Xcode/DerivedData", "Library/Developer/Xcode/ModuleCache.noindex",
         ".cache/pip", ".cache/uv", ".cache/yarn", ".cache/go-build", ".cache/ms-playwright",
         ".npm/_cacache", ".npm/_logs", ".gradle/caches", ".cargo/registry/cache",
-        ".local/share/pnpm/store",
+        ".local/share/pnpm/store", ".bun/install/cache", ".local/share/NuGet/http-cache",
+        ".cache/ruff", ".cache/mypy", ".cache/node-gyp", ".cache/electron", ".cache/webpack",
+        ".cache/vite", ".cache/eslint", ".cache/prettier", ".cache/swift-package-manager",
+        "Library/Developer/CoreSimulator/Caches",
     ]
     let prefix = "${relative}/"
     for location in locations {
@@ -33,6 +36,9 @@ pub fn cache_path(home: str, path: str) -> bool {
     if home.is_empty() || home == "/" { return false }
     let base = join(home, "")
     if !path.starts_with(base) { return false }
-    let .Some(Task.Size) = cache_task(path[base.len()..], 0) else { return false }
+    let relative = path[base.len()..]
+    if relative == "Library/Caches/Homebrew/downloads" || relative == "Library/Caches/pypoetry/artifacts" ||
+       relative == "Library/Caches/pypoetry/cache" || relative == "Library/Caches/pdm/http" { return true }
+    let .Some(Task.Size) = cache_task(relative, 0) else { return false }
     true
 }

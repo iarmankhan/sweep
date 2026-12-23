@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+// A positive result must prove that the configured job's only path is a
+// system executable outside the project. Refuse aliases, shell commands,
+// environment variables, working directories and unrecognized plist syntax.
+priv fn system_agent(path: str, project: str) -> bool needs { Directory } {
+    if !physical(path) || excluded(path, [project.clone()]) { return false }
+    let file = basename(path)
+    let parent = path[..path.len()-file.len()-1]
+    if parent != "/usr/bin" && parent != "/usr/sbin" && parent != "/usr/libexec" &&
+       parent != "/bin" && parent != "/sbin" { return false }
+    let dir = Directory.open(0, parent)
+    if dir == 0 { return false }
+    defer Directory.close(dir)
+    Directory.file(dir, file) == 1
+}
+
+priv fn simple_agent(xml: str, project: str) -> bool needs { Directory } {
+    for c in xml.chars() {
+        if c != 9 && c != 10 && c != 13 && (c < 32 || c > 126) { return false }
+    }
+    let tags = xml.split("<")
+    for pos in 1..tags.len() {
+        if tags[pos].is_empty() || tags[pos].byte(0) <= 32 { return false }
+    }
+    if tags.len() < 5 || !tags[0].trim().is_empty() { return false }
+    let i = 1u64
+    if tags[i].trim() == "?xml version=\"1.0\" encoding=\"UTF-8\"?>" { i += 1 }
+    if tags[i].trim() == "!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">" { i += 1 }
+    let end = tags.len() - 2
+    if i+2 >= end || tags[i].trim() != "plist version=\"1.0\">" || tags[i+1].trim() != "dict>" ||
+       tags[end].trim() != "/dict>" || tags[end+1].trim() != "/plist>" { return false }
+    i += 2
+    let keys = Set.new<str>()
+    let program = false
+    while i < end {
+        if i+2 >= end || !tags[i].starts_with("key>") || tags[i+1].trim() != "/key>" { return false }
+        let key = tags[i][4..]
+        if !keys.insert(key.clone()) { return false }
+        i += 2
+        if key == "RunAtLoad" || key == "KeepAlive" || key == "Disabled" {
+            if tags[i].trim() != "true/>" && tags[i].trim() != "false/>" { return false }
+            i += 1
+            continue
+        }
+        let array = key == "ProgramArguments"
+        if array {
+            if tags[i].trim() != "array>" { return false }
+            i += 1
+        }
+        if i+1 >= end || !tags[i].starts_with("string>") || tags[i+1].trim() != "/string>" { return false }
+        let value = tags[i][7..].clone()
+        if value.is_empty() || value.contains("&") || value.contains(">") { return false }
+        for c in value.chars() { if c < 32 || c == 127 { return false } }
+        if key != "Label" {
+            if (key != "Program" && !array) || program || !system_agent(value, project) { return false }
+            program = true
+        }
+        i += 2
+        if array {
+            if i >= end || tags[i].trim() != "/array>" { return false }
+            i += 1
+        }
+    }
+    i == end && program && keys.contains("Label")
+}
+
+priv fn agent_clear(dir: u64, name: str, project: str, size: u64) -> bool needs { Directory } {
+    if size == 0 || size > 65536 { return false }
+    let fd = Directory.slim_open(dir, name)
+    if fd < 0 { return false }
+    defer Directory.slim_close(fd)
+    let bytes = std.bytes.Bytes.zeroed(size)
+    if Directory.slim_read(fd, 0, mut bytes.slice_mut(0, size)) != size.to_i64() || Directory.slim_size(fd) != size.to_i64() { return false }
+    let xml = try { bytes.to_str()? } catch { std.Malformed { .. } => { return false }, }
+    simple_agent(xml, project)
+}
+
+priv fn agents_clear(base: str, project: str) -> bool needs { Directory } {
+    let path = join(base, "Library/LaunchAgents")
+    if Directory.probe(path) == 0 { return true }
+    let dir = Directory.open(0, path)
+    if dir == 0 { return false }
+    defer Directory.close(dir)
+    let buf = std.bytes.Bytes.zeroed(1024)
+    let meta: Vec<u64> = [0,0]
+    for _ in 0..1024 {
+        let n = Directory.next(dir, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, 2))
+        if n == 0 { return true }
+        if n < 0 || meta[0] != 1 { return false }
+        let name = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+            std.Malformed { .. } => { return false },
+        }
+        if suffix_matches(name, ".plist") && !agent_clear(dir, name, project, meta[1]) { return false }
+    }
+    false
+}

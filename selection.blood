@@ -19,18 +19,21 @@ priv fn select_cleanup(report: Report, base: str, yes: bool, protected_paths: Ve
     if report.mode == "clean" {
         std.sys.Stdio.write_out("Only verified developer cache directories can be quarantined. Other entries are informational.\n")?
     }
-    let choice: u64 = 0
+    let choices = Set.new<u64>()
     if !yes {
-        let response = answer("\nQuarantine one item by number, or Enter to leave everything in place > ")?
+        let response = answer("\nQuarantine by number (comma-separated), or Enter to leave everything in place > ")?
         if response.is_empty() || response == "q" { return 0 }
-        choice = positive(response)
-        if choice == 0 || choice > report.items.len() { return usage_error("invalid selection") }
+        for value in response.split(",") {
+            let choice = positive(value.trim())
+            if choice == 0 || choice > report.items.len() { return usage_error("invalid selection") }
+            let _ = choices.insert(choice)
+        }
     }
     let code: u8 = 0
     let index: u64 = 0
     for item in report.items {
         index += 1
-        if !yes && index != choice { continue }
+        if !yes && !choices.contains(index) { continue }
         if !item.path.starts_with(join(base, "")) || excluded(item.path, protected_paths) ||
             (report.mode == "clean" && !cache_path(base, item.path)) || artifact(base, item.path).is_none() {
             std.sys.Stdio.eprintln("sweep: protected or unsupported ${terminal_path(item.path)}")
@@ -43,14 +46,11 @@ priv fn select_cleanup(report: Report, base: str, yes: bool, protected_paths: Ve
         Directory.close(dir)
         let .Some(identity) = expected else { return refuse("unsafe candidate") }
         if !yes {
-            if answer("Move ${terminal_path(item.path)} to private quarantine? Type yes > ")? != "yes" { return 0 }
+            if answer("Move ${terminal_path(item.path)} to private quarantine? Type yes > ")? != "yes" { return code }
         }
         let .Some(rules) = configured_paths(base, true) else { return refuse("cannot verify protection rules") }
         if excluded(item.path, rules) || !pinned(item.path, identity, 0) {
             return refuse("candidate or protection rules changed")
-        }
-        if yes && Directory.probe(join(base, "Library/LaunchAgents")) != 0 {
-            return refuse("cannot verify LaunchAgent references")
         }
         // Re-run the exact same ownership, Git, open-file and identity checks
         // as a single-item quarantine. Never turn a list of paths into rm.
@@ -70,12 +70,7 @@ priv fn trash_selection(report: Report, base: str) -> u8 needs { Directory, Quar
     if !physical(item.path) || !std.os.macos() { return refuse("expected a local macOS path") }
     let name = basename(item.path)
     let parent = item.path[..item.path.len() - name.len() - 1]
-    if report.mode == "uninstall" {
-        if !item.is_dir || !suffix_matches(name, ".app") ||
-           (parent != join(base, "Applications") && parent != "/Applications") {
-            return refuse("only direct application bundles are eligible")
-        }
-    } else if report.mode != "installer" || item.is_dir || !installer(name) || parent != join(base, "Downloads") {
+    if report.mode != "installer" || item.is_dir || !installer(name) || parent != join(base, "Downloads") {
         return refuse("only installers directly in Downloads are eligible")
     }
     let source = Directory.open(0, parent)
@@ -86,22 +81,11 @@ priv fn trash_selection(report: Report, base: str) -> u8 needs { Directory, Quar
     defer Directory.close(trash)
     let .Some(target) = snapshot(trash, 1) else { return refuse("unsafe Trash") }
     let expected: Vec<u64> = [0,0,0,0,0,0]
-    let kind: i32 = if item.is_dir { 1 } else { 0 }
+    let kind: i32 = 0
     if Quarantine.candidate(source, name, item.path, kind, mut expected.items.slice_mut(0, 6)) != 1 ||
         target[0] != expected[0] { return refuse("item in use, unsafe, or on another volume") }
-    if answer("Move ${terminal_path(item.path)} to Trash? App data stays in place. Type yes > ")? != "yes" { return 0 }
+    if answer("Move ${terminal_path(item.path)} to Trash? Type yes > ")? != "yes" { return 0 }
     let .Some(rules) = configured_paths(base, true) else { return refuse("cannot verify protection rules") }
-    if item.is_dir {
-        let bundle = Directory.open(source, name)
-        if bundle == 0 { return refuse("cannot verify app bundle") }
-        defer Directory.close(bundle)
-        let contents = Directory.open(bundle, "Contents")
-        if contents == 0 { return refuse("missing app contents") }
-        defer Directory.close(contents)
-        if Directory.file(contents, "Info.plist") != 1 || !approved_cache(bundle, item.path, false) {
-            return refuse("missing app metadata or protected app contents")
-        }
-    }
     let current: Vec<u64> = [0,0,0,0,0,0]
     if excluded(item.path, rules) || Quarantine.untracked(parent, name) != 1 ||
         Quarantine.candidate(source, name, item.path, kind, mut current.items.slice_mut(0, 6)) != 1 ||
