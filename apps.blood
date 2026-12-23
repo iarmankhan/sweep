@@ -106,14 +106,20 @@ priv fn plist_string(data: [u8], table: PlistTable, slot: u64) -> str {
     try { std.json.decode<str>(encoded)? } catch { std.json.Bad { .. } => "<invalid>", }
 }
 
-priv fn binary_app(data: [u8]) -> AppInfo {
-    let info = AppInfo {}
+priv fn plist_table(data: [u8]) -> Option<PlistTable> {
+    if data.len() < 40 { return .None }
     let end = data.len() - 32
     let table = PlistTable { end: plist_uint(data, end + 24, 8), width: data[end + 6].to_u64(),
         refs: data[end + 7].to_u64(), count: plist_uint(data, end + 8, 8) }
     if table.width == 0 || table.width > 8 || table.refs == 0 || table.refs > 8 ||
-        table.end < 8 || table.end > end || table.count > (end - table.end) / table.width { return info }
-    let root = plist_object(data, table, plist_uint(data, end + 16, 8))
+        table.end < 8 || table.end > end || table.count > (end - table.end) / table.width { return .None }
+    .Some(table)
+}
+
+priv fn binary_app(data: [u8]) -> AppInfo {
+    let info = AppInfo {}
+    let .Some(table) = plist_table(data) else { return info }
+    let root = plist_object(data, table, plist_uint(data, data.len() - 16, 8))
     if root >= table.end || data[root] >> 4 != 13 { return info }
     let dict = plist_span(data, root, table.end)
     if dict.count > 4096 || dict.start + 2 * dict.count * table.refs > table.end { return info }
@@ -617,6 +623,7 @@ priv fn app_preview(report: Report, apps: Vec<AppListing>, chosen: Vec<u64>, opt
             }
             if opts.with_data && !opts.permanent && !loaded {
                 hints = app_hints(base, prefixes)
+                if report.errors == 0 { jetbrains_hints(base, apps, chosen, mut hints) }
                 loaded = true
             }
             if opts.permanent {

@@ -179,6 +179,24 @@ def verify_installer_index(home):
     invalid[invalid.rindex(b"PK\x06\x07") + 8] ^= 1
     large.write_bytes(invalid)
     assert candidates() == {"app [1].zip", "disk.ISO"}
+    # Legacy CP437 names can identify an installer for review. The byte
+    # sequence must match the local header and cannot claim to be UTF-8.
+    legacy = downloads / "legacy.zip"
+    with zipfile.ZipFile(legacy, "w") as archive:
+        archive.writestr("D_mo.app/Contents/Info.plist", b"fixture")
+    raw = legacy.read_bytes().replace(b"D_mo", b"D\x82mo")
+    legacy.write_bytes(raw)
+    legacy.chmod(0o600)
+    rows = json.loads(subprocess.check_output([BINARY, "installer", "-n", "--json"], env=env))["items"]
+    assert any(row["path"] == str(legacy) and row["review_only"] for row in rows)
+    legacy.write_bytes(raw.replace(b"D\x82mo", b"D\x83mo", 1))
+    assert legacy.name not in candidates()
+    bad_flags = bytearray(raw)
+    bad_flags[7] |= 8
+    bad_flags[raw.rindex(b"PK\x01\x02") + 9] |= 8
+    legacy.write_bytes(bad_flags)
+    assert legacy.name not in candidates()
+    legacy.unlink()
     # Nested downloads may be selected, but a package or project must
     # never become a source of installer moves just because it has a disk image.
     for folder in ("Tool.app", "Project"):

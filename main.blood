@@ -438,10 +438,11 @@ priv fn walk(dir: u64, path: str, task: Task, depth: u64, mut report: Report) ->
                     if defaults && !mac_installer(name) && !suffix_matches(name, ".zip") { continue }
                     if path.contains("/Library/Mobile Documents/") && suffix_matches(name, ".zip") { continue }
                     let identity: Vec<u64> = [meta[8],meta[7],meta[9],meta[10],meta[11],meta[12],meta[5]]
-                    if !installer_file(dir, name, size, identity) { continue }
+                    let candidate = installer_file(dir, name, size, identity)
+                    if candidate is .Skip { continue }
                     let file = join(path, name)
                     if defaults { report.identities.insert(file.clone(), move identity) }
-                    report.items.push(Item { path: move file, bytes: size, review_only: !defaults || meta[13] != 1 })
+                    report.items.push(Item { path: move file, bytes: size, review_only: !defaults || meta[13] != 1 || candidate is .Review })
                 },
                 .Candidate | .Nested(_) if report.mode == "clean" => { report.files += 1 },
                 .Size | .Candidate | .Nested(_) | .Activity(_) => {},

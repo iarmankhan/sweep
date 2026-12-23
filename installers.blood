@@ -42,55 +42,66 @@ priv fn installer_status(report: Report, deadline: u64) -> u8 needs { Directory,
     if expired { 124 } else { 1 }
 }
 
+@derive(Copy)
+priv enum InstallerMatch { Skip, Review, Candidate }
+
 // Read the ZIP index and matching local headers through one descriptor. Never extract
 // a member or pass a user-supplied filename through a shell or glob parser.
-priv fn installer_zip(parent: u64, name: str, length: u64, stamp: Vec<u64>) -> bool needs { Directory } {
-    if length < 22 || length > 9223372036854775807 { return false }
+priv fn installer_zip(parent: u64, name: str, length: u64, stamp: Vec<u64>) -> InstallerMatch needs { Directory } {
+    if length < 22 || length > 9223372036854775807 { return .Skip }
     let fd = Directory.installer_archive(parent, name, stamp)
-    if fd < 0 { return false }
+    if fd < 0 { return .Skip }
     defer Directory.slim_close(fd)
-    if Directory.slim_size(fd) != length.to_i64() { return false }
+    if Directory.slim_size(fd) != length.to_i64() { return .Skip }
     let n = if length < 65557 { length } else { 65557u64 }
     let tail = std.bytes.Bytes.zeroed(n)
-    if Directory.slim_read(fd, length-n, mut tail.slice_mut(0, n)) != n.to_i64() { return false }
+    if Directory.slim_read(fd, length-n, mut tail.slice_mut(0, n)) != n.to_i64() { return .Skip }
     let p = n-22
     loop {
         if std.bytes.load_u32_le(tail, p) == 0x06054b50 &&
             p + 22 + std.bytes.load_u16_le(tail, p+20).to_u64() == n { break }
-        if p == 0 { return false }
+        if p == 0 { return .Skip }
         p -= 1
     }
     let entries = std.bytes.load_u16_le(tail, p+10).to_u64()
     let bytes = std.bytes.load_u32_le(tail, p+12).to_u64()
     let start = std.bytes.load_u32_le(tail, p+16).to_u64()
     let end = length-n+p
-    if std.bytes.load_u32_le(tail, p+4) != 0 || entries != std.bytes.load_u16_le(tail, p+8).to_u64() { return false }
+    if std.bytes.load_u32_le(tail, p+4) != 0 || entries != std.bytes.load_u16_le(tail, p+8).to_u64() { return .Skip }
     if start + bytes != end {
-        let .Some(info) = zip64_index(fd, end, entries, bytes, start) else { return false }
+        let .Some(info) = zip64_index(fd, end, entries, bytes, start) else { return .Skip }
         entries = info.entries
         bytes = info.bytes
         start = info.start
     }
-    if bytes == 0 || bytes > 8388608 || entries > bytes / 46 { return false }
+    if bytes == 0 || bytes > 8388608 || entries > bytes / 46 { return .Skip }
     let index = std.bytes.Bytes.zeroed(bytes)
-    if Directory.slim_read(fd, start, mut index.slice_mut(0, bytes)) != bytes.to_i64() { return false }
+    if Directory.slim_read(fd, start, mut index.slice_mut(0, bytes)) != bytes.to_i64() { return .Skip }
     let pos = 0u64
-    let found = false
+    let found = InstallerMatch.Skip
     for i in 0..entries {
-        if pos + 46 > bytes || std.bytes.load_u32_le(index, pos) != 0x02014b50 { return false }
+        if pos + 46 > bytes || std.bytes.load_u32_le(index, pos) != 0x02014b50 { return .Skip }
         let size = std.bytes.load_u16_le(index, pos+28).to_u64()
         let member_start = pos + 46
         let extra_end = member_start + size + std.bytes.load_u16_le(index, pos+30).to_u64()
         let next = extra_end + std.bytes.load_u16_le(index, pos+32).to_u64()
-        if size == 0 || next > bytes { return false }
-        let .Some(info) = zip64_member(index, pos, member_start+size, extra_end) else { return false }
+        if size == 0 || next > bytes { return .Skip }
+        let .Some(info) = zip64_member(index, pos, member_start+size, extra_end) else { return .Skip }
         let offset = info.offset
         let compressed = info.compressed
-        if offset > start || start-offset < 30 || compressed > start-offset-30 { return false }
+        if offset > start || start-offset < 30 || compressed > start-offset-30 { return .Skip }
+        let utf8 = (std.bytes.load_u16_le(index, pos+8) & 0x0800) != 0
         pos = next
-        if found || i >= 50 { continue }
+        if found is .Candidate || i >= 50 { continue }
+        // Older ZIPs may encode filenames in CP437. Match only ASCII
+        // suffixes, never display the decoded name or authorize a move.
+        let legacy = false
         let member = try { std.text.from_utf8_slice(index.view_range(member_start, member_start+size))? } catch {
-            std.Malformed { .. } => { continue },
+            std.Malformed { .. } => {
+                if utf8 { continue }
+                legacy = true
+                std.text.from_utf8_lossy(index.view_range(member_start, member_start+size))
+            },
         }
         if member.starts_with("/") || member.contains("\x00") || member.contains("\n") ||
            member.contains("\r") || member.split("/").contains("..") { continue }
@@ -103,21 +114,22 @@ priv fn installer_zip(parent: u64, name: str, length: u64, stamp: Vec<u64>) -> b
                    Directory.slim_read(fd, offset, mut local.slice_mut(0, 30+size)) != (30+size).to_i64() ||
                    std.bytes.load_u32_le(local, 0) != 0x04034b50 ||
                    std.bytes.load_u16_le(local, 26).to_u64() != size ||
-                   offset+30+size+std.bytes.load_u16_le(local, 28).to_u64()+compressed > start { return false }
+                   offset+30+size+std.bytes.load_u16_le(local, 28).to_u64()+compressed > start { return .Skip }
+                if legacy && (std.bytes.load_u16_le(local, 6) & 0x0800) != 0 { return .Skip }
                 for j in 0..size {
-                    if local.view_range(30, 30+size)[j] != member.byte(j) { return false }
+                    if local.view_range(30, 30+size)[j] != index.view_range(member_start, member_start+size)[j] { return .Skip }
                 }
-                found = true
+                found = if legacy { InstallerMatch.Review } else { InstallerMatch.Candidate }
                 break
             }
         }
     }
-    found && pos == bytes
+    if pos == bytes { found } else { .Skip }
 }
 
-priv fn installer_file(parent: u64, name: str, size: u64, stamp: Vec<u64>) -> bool needs { Directory } {
-    installer(name) ||
-        (suffix_matches(name, ".zip") && installer_zip(parent, name, size, stamp))
+priv fn installer_file(parent: u64, name: str, size: u64, stamp: Vec<u64>) -> InstallerMatch needs { Directory } {
+    if installer(name) { return .Candidate }
+    if suffix_matches(name, ".zip") { installer_zip(parent, name, size, stamp) } else { .Skip }
 }
 
 // Keep shared, iCloud and Mail inventories read-only. Recheck this policy

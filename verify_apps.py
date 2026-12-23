@@ -228,6 +228,47 @@ def verify(home):
     assert "official TeamViewer uninstaller" in text
     assert before == {p: p.lstat().st_mtime_ns for p in home.rglob("*")}
 
+    # Renamed IDEs share versioned settings by selector, not display name.
+    ide = apps / "Custom IDE.app"
+    other_ide = apps / "Other IDE.app"
+    settings = [data / folder / "IdeaIC2026.2" for folder in (
+        "Application Support/JetBrains", "Logs/JetBrains", "Caches/JetBrains", "Preferences",
+    )]
+    for folder in settings:
+        folder.mkdir(parents=True, exist_ok=True)
+    (settings[0].parent / "IdeaIC2026.20").mkdir()
+    (settings[1].parent / "PyCharm2026.2").symlink_to(support)
+    (settings[2].parent / "PyCharm2026.2").touch()
+
+    def ide_info(bundle, ident, selector, fmt):
+        contents = bundle / "Contents"
+        contents.mkdir(parents=True, exist_ok=True)
+        (contents / "Info.plist").write_bytes(plistlib.dumps({
+            "CFBundleIdentifier": ident,
+            "JVMOptions": {"Properties": {"idea.paths.selector": selector}},
+            "Helper": {"idea.paths.selector": "IdeaIC2026.20"},
+        }, fmt=fmt))
+
+    for fmt in (plistlib.FMT_XML, plistlib.FMT_BINARY):
+        ide_info(ide, "COM.JETBRAINS.custom", "IdeaIC2026.2", fmt)
+        [result] = invoke(ide, "-n", "--with-data", "--json")
+        assert set(result["review_only"]) == set(map(str, settings)), result
+        assert not result["disposable"] and not result["personal"], result
+    info = ide / "Contents/Info.plist"
+    ide_info(ide, "COM.JETBRAINS.custom", "IdeaIC2026.2", plistlib.FMT_XML)
+    xml = info.read_bytes()
+    for malformed in (xml.replace(b"</plist>", b""), xml.replace(b"</dict>", b"</array>", 1),
+                      xml.replace(b"<key>JVMOptions</key>", b"<key>JVMOptions</key><false/><key>JVMOptions</key>")):
+        info.write_bytes(malformed)
+        assert not invoke(ide, "-n", "--with-data", "--json")[0]["review_only"]
+    info.write_bytes(xml)
+    for selector in ("IdeaIC2026.2", "../IdeaIC2026.2"):
+        ide_info(other_ide, "com.jetbrains.other", selector, plistlib.FMT_XML)
+        assert not invoke(ide, "-n", "--with-data", "--json")[0]["review_only"]
+    ide_info(other_ide, "com.jetbrains.other", "PyCharm2026.2", plistlib.FMT_XML)
+    assert not invoke(other_ide, "-n", "--with-data", "--json")[0]["review_only"]
+    assert not invoke(ide, "-n", "--keep-data", "--json")[0]["review_only"]
+
     if sys.platform != "darwin":
         return
     (apps / "Alias.app").unlink()

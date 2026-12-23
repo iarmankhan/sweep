@@ -56,6 +56,13 @@ priv struct Metrics {
     trash_size: u64, trash_approx: bool, proxy: ProxyStatus, disk_io: Option<Transfer>, network: Vec<Traffic>,
 }
 
+// Mole always emits a disk_io object, even without a baseline. Preserve
+// the distinction between unavailable and idle until the JSON boundary.
+priv fn status_json(move m: Metrics) -> str {
+    if m.disk_io.is_none() { m.disk_io = .Some(Transfer { read_rate: 0.0, write_rate: 0.0 }) }
+    std.json.encode(m)
+}
+
 priv fn interval_ms(raw: str) -> u64 {
     if raw.is_empty() { return 1000 }
     let factor = if raw.ends_with("ms") { 1u64 } else if raw.ends_with("s") { 1000u64 }
@@ -141,7 +148,9 @@ priv fn dashboard(m: Metrics, screen: i32, partial: bool, prefs: DashboardPrefs,
     let head = "${title}${face}   ${name}   up ${m.uptime}\n${diagnosis}${alert}\nCPU     ${cpu}   ${m.cpu.logical_cpu} logical CPUs"
     let tail = "${graphics}\nMemory  ${mem}   ${used} / ${ram}${pressure}\nDisk    ${disk}   ${free} available${extra}\n${throughput}${traffic}${power}${processes}\n\nHealth  ${m.health_score}/100${detail}\n\n${controls}"
     let reserved = head.split("\n").len() + tail.split("\n").len()
-    let cores = busiest_cores(m.cpu.per_core, prefs.cores, delta(rows, reserved), color)
+    let room = delta(rows, reserved)
+    let cores = if m.cpu.per_core_estimated && room > 0 { "\nPer-core data unavailable, using averaged load" }
+        else { busiest_cores(m.cpu.per_core, prefs.cores, room, color) }
     "${head}${cores}${tail}"
 }
 
@@ -184,8 +193,9 @@ priv fn sample_gpus() -> Vec<GpuInfo> needs { Directory } {
 
 priv fn cpu_usage(v: Vec<u64>, before: Vec<u64>, elapsed: u64) -> CpuInfo {
     let cores: Vec<f64> = []
-    let total = 0.0
-    let estimated = v[34] != v[2] || v[34] != before[34]
+    let busy_sum = 0.0
+    let span_sum = 0.0
+    let estimated = v[34] != v[2] || v[34] != before[34] || v[35] == 0
     if !estimated {
         // Apple silicon can stop accumulating idle ticks for parked cores.
         let window = elapsed.to_f64() * v[35].to_f64() / 1000.0
@@ -196,10 +206,18 @@ priv fn cpu_usage(v: Vec<u64>, before: Vec<u64>, elapsed: u64) -> CpuInfo {
             let span = if ticks < window { window } else { ticks }
             let pct = if span == 0.0 { 0.0 } else if busy >= span { 100.0 } else { busy * 100.0 / span }
             cores.push(pct)
-            total += pct
+            busy_sum += busy
+            span_sum += span
         }
     }
-    let average = if estimated { percent(delta(v[0], before[0]), delta(v[1], before[1])) } else { total / v[2].to_f64() }
+    // As in Mole's perCoreUsageFromTimes, weight the aggregate by elapsed
+    // ticks. Per-core percentages can have different denominators.
+    let average = if estimated {
+        let load = percent(delta(v[0], before[0]), delta(v[1], before[1]))
+        for _ in 0..v[2] { cores.push(load) }
+        load
+    } else if span_sum == 0.0 { 0.0 } else if busy_sum >= span_sum { 100.0 }
+      else { busy_sum * 100.0 / span_sum }
     CpuInfo { usage: average, logical_cpu: v[2], core_count: if v[13] > 0 { v[13] } else { v[2] },
         p_core_count: v[14], e_core_count: v[15], per_core: move cores, per_core_estimated: estimated,
         load1: v[16].to_f64()/1000.0, load5: v[17].to_f64()/1000.0, load15: v[18].to_f64()/1000.0 }
@@ -352,7 +370,7 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
         let network = traffic_rows(current_links, previous_links, elapsed, mut history)
         remember_links(mut current_links, previous_links, elapsed)
         previous_links = move current_links
-        let io: Option<Transfer> = if v[11] != 0 && before[11] == v[11] && v[9] >= before[9] && v[10] >= before[10] {
+        let io: Option<Transfer> = if v[11] != 0 && before[11] == v[11] {
             .Some(Transfer { read_rate: rate(v[9], before[9], elapsed), write_rate: rate(v[10], before[10], elapsed) })
         } else { .None }
         let io_rate = match io { .Some(t) => t.read_rate + t.write_rate, .None => 0.0, }
@@ -413,7 +431,7 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
             std.sys.Stdio.write_out("\x1b[H\x1b[2J${frame}\n")?
             if dashboard_key(Directory.status_key(), mut prefs) { return 0 }
         } else {
-            std.sys.Stdio.write_out("${std.json.encode(m)}\n")?
+            std.sys.Stdio.write_out("${status_json(move m)}\n")?
             if !watch { return 0 }
         }
         before = move v
@@ -498,6 +516,9 @@ test "dashboard prioritizes failing SMART and attributes load only from current 
     assert full.contains("Integrated\"  8 cores") && full.contains("Discrete\"  16 cores")
     assert full.contains("Tunnel") && !full.contains("Proxy") && full.contains("▁▁▃▅█")
     assert !full.contains("utun4")
+    assert full.contains("I/O     unavailable")
+    let line = status_json(move m)
+    assert line.contains("\"disk_io\":{") && line.contains("\"read_rate\":0") && line.contains("\"write_rate\":0")
 }
 
 test "GPU readings keep per-device identity and distinguish idle from missing load" {
@@ -511,4 +532,27 @@ test "GPU readings keep per-device identity and distinguish idle from missing lo
     assert cards[0].usage == -1.0 && !cards[0].note.is_empty()
     assert cards[1].name == "Discrete" && cards[1].usage == 25.37 && cards[1].memory_used == 3.0
     assert cards[2].name == "Idle" && cards[2].usage == 0.0 && cards[2].note.is_empty()
+}
+
+// Mole weights each busy interval by its sampled span, including the
+// wall-clock floor for parked Apple silicon cores.
+test "CPU totals weight unequal windows and preserve estimated core slots" {
+    let before = sample_slots()
+    let after = sample_slots()
+    before[34] = 2
+    after[34] = 2
+    after[2] = 2
+    after[35] = 100
+    after[40] = 1
+    after[41] = 1
+    after[42] = 11
+    after[43] = 14
+    let measured = cpu_usage(after, before, 100)
+    assert measured.usage == 50.0 && measured.per_core[0] == 10.0 && !measured.per_core_estimated
+    before[34] = 0
+    after[0] = 3
+    after[1] = 12
+    let fallback = cpu_usage(after, before, 100)
+    assert fallback.per_core_estimated && fallback.per_core.len() == 2
+    assert fallback.per_core[0] == 25.0 && fallback.per_core[1] == 25.0
 }

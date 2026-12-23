@@ -98,9 +98,9 @@ def verify(home):
             cpu, mem = sample["cpu"], sample["memory"]
             assert 0 < cpu["core_count"] <= cpu["logical_cpu"]
             assert 0 <= cpu["usage"] <= 100
-            if not cpu["per_core_estimated"]:
-                assert len(cpu["per_core"]) == cpu["logical_cpu"]
-                assert all(0 <= load <= 100 for load in cpu["per_core"])
+            assert len(cpu["per_core"]) == cpu["logical_cpu"]
+            assert all(0 <= load <= 100 for load in cpu["per_core"])
+            assert all(sample["disk_io"][key] >= 0 for key in ("read_rate", "write_rate"))
             assert 0 <= mem["swap_used"] <= mem["swap_total"]
             assert mem["pressure"] in ("", "normal", "warn", "critical")
             volume = sample["disks"][0]

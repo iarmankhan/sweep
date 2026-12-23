@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+// Mole e1180cc's idea.paths.selector is a product identifier followed by
+// a four-digit year, a release number and an optional patch number.
+priv fn valid_selector(value: str) -> bool {
+    if value.len() > 255 { return false }
+    let parts = value.split(".")
+    if parts.len() != 2 && parts.len() != 3 { return false }
+    let product = parts[0]
+    if product.len() < 5 { return false }
+    for i in 0..product.len() {
+        let c = product.byte(i)
+        if i > 0 && c >= '0' && c <= '9' { continue }
+        if i >= product.len()-4 || !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) { return false }
+    }
+    decimal_field(parts[1]).is_some() && (parts.len() == 2 || decimal_field(parts[2]).is_some())
+}
+
+priv fn binary_selector(data: [u8]) -> str {
+    let .Some(table) = plist_table(data) else { return "" }
+    let slot = data.len()-16
+    let at = plist_object(data, table, plist_uint(data, slot, 8))
+    for field in ["JVMOptions", "Properties", "idea.paths.selector"] {
+        if at >= table.end || data[at] >> 4 != 13 { return "" }
+        let dict = plist_span(data, at, table.end)
+        if dict.count > 4096 || dict.start + 2 * dict.count * table.refs > table.end { return "" }
+        slot = 0
+        for i in 0..dict.count {
+            let key = dict.start + i * table.refs
+            if plist_string(data, table, key) != field { continue }
+            if slot != 0 { return "" }
+            slot = key + dict.count * table.refs
+        }
+        if slot == 0 { return "" }
+        at = plist_object(data, table, plist_uint(data, slot, table.refs))
+    }
+    plist_string(data, table, slot)
+}
+
+// Descend only through the two named dictionaries. A similarly named key
+// in a helper, array or comment is not the selected IDE's configuration.
+priv fn xml_selector(text: str) -> str {
+    if text.contains("<!--") || text.contains("<![") { return "" }
+    let containers: Vec<bool> = []
+    let path = ["JVMOptions", "Properties", "idea.paths.selector"]
+    let seen: Vec<bool> = [false, false, false]
+    let opened = false
+    let finished = false
+    let matched = 0u64
+    let key = ""
+    let selector = ""
+    for tag in text.split("<") {
+        let depth = containers.len()
+        if tag.starts_with("plist ") || tag.starts_with("plist>") {
+            if opened { return "" }
+            opened = true
+            continue
+        }
+        if !opened { continue }
+        if finished {
+            if tag.trim() == "/plist>" && text.trim().ends_with("</plist>") { return selector }
+            return ""
+        }
+        if tag.starts_with("dict>") || tag.starts_with("array>") {
+            if depth >= 128 { return "" }
+            containers.push(tag.starts_with("dict>"))
+            if tag.starts_with("dict>") && ((depth == 0 && matched == 0) ||
+               (depth == 1 && matched == 1 && key == "JVMOptions") ||
+               (depth == 2 && matched == 2 && key == "Properties")) { matched += 1 }
+        } else if tag.starts_with("/dict>") || tag.starts_with("/array>") {
+            let dict = containers.pop() ?? { return "" }
+            if dict != tag.starts_with("/dict>") { return "" }
+            if containers.len() < matched { matched = containers.len() }
+            finished = containers.is_empty()
+        } else if depth == matched && tag.starts_with("key>") {
+            key = tag[4..].clone()
+            if depth > 0 && depth <= 3 && key == path[depth-1] {
+                if seen[depth-1] { return "" }
+                seen[depth-1] = true
+            }
+            continue
+        } else if tag.starts_with("/key>") { continue }
+        else if depth == 3 && matched == 3 && key == "idea.paths.selector" && tag.starts_with("string>") {
+            if !selector.is_empty() { return "" }
+            selector = tag[7..].clone()
+        }
+        key = ""
+    }
+    ""
+}
+
+priv struct IdeSelector { name: str, id: str, path: str }
+
+// Like Mole's uninstall_bundles_share_remnants, an unreadable second IDE
+// cannot establish exclusive ownership. Withhold all selector hints then.
+priv fn jetbrains_hints(base: str, apps: Vec<AppListing>, chosen: Vec<u64>, mut hints: Vec<AppHint>) needs { Directory } {
+    let selected = for i in chosen {
+        if folded(apps[i].bundle_id).starts_with("com.jetbrains.") { break true }
+    } else { false }
+    if !selected { return }
+    let plist = std.bytes.Bytes.zeroed(262144)
+    let selectors: Vec<IdeSelector> = []
+    let owners = Map.new<str, str>()
+    for app in apps {
+        if !folded(app.bundle_id).starts_with("com.jetbrains.") { continue }
+        if selectors.len() >= 128 { return }
+        let dir = Directory.open(0, join(app.path, "Contents"))
+        if dir == 0 { return }
+        defer Directory.close(dir)
+        let size = Directory.app_info(dir, mut plist.slice_mut(0, 262144))
+        if size <= 0 || metadata_plist(plist, size.to_u64()).id != app.bundle_id { return }
+        let data = plist.view_range(0, size.to_u64())
+        let selector = if size >= 40 && std.bytes.load_u64_be(plist, 0) == 0x62706c6973743030 {
+            binary_selector(data)
+        } else {
+            let text = try { std.text.from_utf8_slice(data)? } catch { std.Malformed { .. } => { return }, }
+            xml_selector(text)
+        }
+        if !valid_selector(selector) { return }
+        remember_link(mut owners, folded(selector), app.path)
+        selectors.push(IdeSelector { name: move selector, id: app.bundle_id.clone(), path: app.path.clone() })
+    }
+    let meta: Vec<u64> = [0,0,0]
+    for entry in selectors {
+        let wanted = for i in chosen { if apps[i].path == entry.path { break true } } else { false }
+        if !wanted { continue }
+        if (owners.lookup(folded(entry.name)) ?? "") != entry.path { continue }
+        for folder in ["Application Support/JetBrains", "Caches/JetBrains", "Logs/JetBrains", "Preferences"] {
+            let dir = Directory.open(0, join(base, "Library/${folder}"))
+            if dir == 0 { continue }
+            defer Directory.close(dir)
+            if Directory.app_entry(dir, entry.name, mut meta.items.slice_mut(0, 3)) == 2 {
+                hints.push(AppHint { folder: folder.clone(), name: entry.name.clone(), owner: entry.id.clone() })
+            }
+        }
+    }
+}

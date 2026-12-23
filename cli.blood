@@ -170,7 +170,10 @@ priv fn inventory(command: str, opts: Options) -> u8 needs { std.sys.Env, std.sy
         }
         let read_only = opts.preview || json || paths || (!opts.yes && Directory.terminal() == 0)
         let .Some(locations) = inventory_locations(command, base, opts.yes, read_only) else { return setting_refusal(base, 0, "incomplete discovery or unsafe ~/.config/{sweep,mole}/purge_paths") }
-        if command == "uninstall" && filter.starts_with(join(base, "Applications/")) {
+        // Previewing related IDE settings needs all standard owners, even
+        // when an explicit path selects a single home application.
+        let check_owners = opts.preview && opts.with_data && !opts.permanent && Directory.login_home(base) == 1
+        if command == "uninstall" && !check_owners && filter.starts_with(join(base, "Applications/")) {
             roots.push(join(base, "Applications"))
         } else { roots = move locations }
     } else { roots = words.clone() }

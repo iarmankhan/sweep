@@ -145,7 +145,7 @@ priv fn file_move(item: Item, base: str, rules: Vec<str>, trash: u64, device: u6
     let meta: Vec<u64> = [0,0,0]
     let stamp: Vec<u64> = [0,0,0,0,0,0]
     if Directory.app_entry(source, name, mut meta.items.slice_mut(0, 3)) != 1 ||
-        meta[0] != device || meta[2] != item.bytes || (!analyzer && !installer_file(source, name, item.bytes, expected)) ||
+        meta[0] != device || meta[2] != item.bytes || (!analyzer && !(installer_file(source, name, item.bytes, expected) is .Candidate)) ||
         Quarantine.untracked(parent, name) != 1 ||
         Quarantine.candidate(source, name, item.path, 0, mut stamp.items.slice_mut(0, 6)) != 1 ||
         stamp[0] != device || stamp[1] != meta[1] { return .None }
