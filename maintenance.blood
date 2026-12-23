@@ -40,11 +40,14 @@ priv fn brew_install() -> Option<BrewInstall> needs { Directory, std.sys.Process
 priv fn manage_package(command: str, preview: bool) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Stdio, Directory } fails { std.sys.IoError } {
     let action = if command == "update" { "upgrade" } else { "uninstall" }
     let formula = "iarmankhan/tap/sweep"
-    std.sys.Stdio.write_out("Homebrew: brew ${action} ${formula}. Quarantine receipts are separate.\n")?
+    let detected = brew_install()
+    let fetch = if detected is .Some(keg) { command == "update" && keg.keg.starts_with("HEAD-") } else { false }
+    let display = if fetch { "upgrade --fetch-HEAD" } else { action.clone() }
+    std.sys.Stdio.write_out("Homebrew: brew ${display} ${formula}. Quarantine receipts are separate.\n")?
     if preview { return 0 }
     if Directory.terminal() == 0 { return refuse("interactive confirmation required. Use --dry-run to preview") }
     if (std.os.current_euid() ?? 0u32) == 0 { return refuse("Homebrew management requires a non-root account") }
-    let .Some(install) = brew_install() else { return refuse("expected a verified Sweep Homebrew installation receipt") }
+    let .Some(install) = detected else { return refuse("expected a verified Sweep Homebrew installation receipt") }
     // Reporting a custom keg does not authorize running its brew executable.
     let prefix = install.prefix
     if prefix != "/opt/homebrew" && prefix != "/usr/local" && prefix != "/home/linuxbrew/.linuxbrew" &&
@@ -53,10 +56,11 @@ priv fn manage_package(command: str, preview: bool) -> u8 needs { std.sys.Proces
     }
     let cellar = join(prefix, "Cellar/sweep")
     let brew = join(prefix, "bin/brew")
-    if answer("Run ${terminal_path(brew)} ${action} ${formula}? Type yes to continue > ")? != "yes" { return 0 }
+    if answer("Run ${terminal_path(brew)} ${display} ${formula}? Type yes to continue > ")? != "yes" { return 0 }
     if (invoke([brew.clone(), "--cellar", formula.clone()]) ?? "") != cellar { return refuse("Homebrew could not verify the formula cellar") }
     let cmd = std.sys.command(brew)
     std.sys.arg(mut cmd, action)
+    if fetch { std.sys.arg(mut cmd, "--fetch-HEAD") }
     std.sys.arg(mut cmd, formula)
     let result = try { std.sys.Process.run_status(cmd)? } catch {
         std.sys.IoError { .. } => { return refuse("could not run Homebrew ${action}") },
@@ -327,7 +331,7 @@ priv fn repair_one(base: str, item: Repair, protections: Vec<str>) -> i32 needs 
         if answer("Saved state may contain unsaved work. Move ${terminal_path(item.path)} to Trash? Type ${id} to move > ")? != id { return 0 }
     } else if answer("Move ${terminal_path(item.path)} to Trash? Type yes to move, Enter to keep > ")? != "yes" { return 0 }
     let .Some(current) = optimization_rules(base) else { return -1 }
-    let .Some(paths) = configured_paths(base, true) else { return -1 }
+    let .Some(paths) = optimization_paths(base, current) else { return -1 }
     if disabled(current, item.key) { return -1 }
     let .Some(check) = trash_entry(item.path, false, trash, target[0], paths) else { return -1 }
     if check.kind != review.kind || check.stamp != review.stamp || !pinned(trash_path, target, 1) { return -1 }
@@ -341,8 +345,8 @@ priv fn repair_one(base: str, item: Repair, protections: Vec<str>) -> i32 needs 
         if !same(state, review.stamp, 0) || Quarantine.idle(item.path) != 1 ||
            !stale_state(source, leaf, 0, mut budget) || Directory.app_absent(state_identifier(leaf)) != 1 { return -1 }
     }
-    let .Some(latest) = configured_paths(base, true) else { return -1 }
     let .Some(latest_actions) = optimization_rules(base) else { return -1 }
+    let .Some(latest) = optimization_paths(base, latest_actions) else { return -1 }
     if disabled(latest_actions, item.key) || excluded(item.path, latest) || !pinned(trash_path, target, 1) ||
        !pinned(parent, origin, 0) || Quarantine.relocate(source, leaf, trash, review.destination, review.stamp) != 1 { return -1 }
     if !arrived(trash, review.destination, review.stamp) || !pinned(trash_path, target, 1) {
@@ -382,7 +386,7 @@ priv fn maintenance(command: str, opts: Options) -> u8 needs { std.sys.Env, std.
         if opts.preview || Directory.terminal() == 0 { return 0 }
         return edit_settings(base, 2)?
     }
-    let .Some(protections) = configured_paths(base, true) else { return setting_refusal(base, 1, "cannot verify path protections") }
+    let .Some(protections) = optimization_paths(base, rules) else { return setting_refusal(base, 1, "cannot verify path protections") }
     let plan = maintenance_plan((std.sys.Env.var("MOLE_ENABLE_DISK_VERIFY") ?? "0") == "1")
     std.sys.Stdio.write_out("Maintenance plan for macOS\n")?
     if opts.preview { std.sys.Stdio.write_out("DRY RUN MODE, No maintenance actions will run\n")? }
@@ -447,7 +451,7 @@ priv fn maintenance(command: str, opts: Options) -> u8 needs { std.sys.Env, std.
         let consent = if action.key == "disk_permissions_repair" { "reset permissions" } else { "yes" }
         if answer("${action.title}? Type ${consent} to run, Enter to skip > ")? != consent { continue }
         let .Some(current) = optimization_rules(base) else { std.sys.Stdio.eprintln("sweep: cannot verify optimization rules"); failed += 1; break }
-        let .Some(paths) = configured_paths(base, true) else { std.sys.Stdio.eprintln("sweep: cannot verify path protections"); failed += 1; break }
+        let .Some(paths) = optimization_paths(base, current) else { std.sys.Stdio.eprintln("sweep: cannot verify path protections"); failed += 1; break }
         let state = action_state(action, current, paths, base, mut permissions)
         if action.key == "disk_permissions_repair" && state == "unavailable" {
             std.sys.Stdio.eprintln("sweep: permission targets changed or cannot be verified. No permissions reset.")
@@ -458,7 +462,7 @@ priv fn maintenance(command: str, opts: Options) -> u8 needs { std.sys.Env, std.
         if action.key == "spotlight_index_optimize" {
             if Directory.spotlight_probe(1) != 1 || Directory.spotlight_probe(2) != 1 { continue }
             let .Some(latest) = optimization_rules(base) else { std.sys.Stdio.eprintln("sweep: cannot verify optimization rules"); failed += 1; break }
-            let .Some(protected) = configured_paths(base, true) else { std.sys.Stdio.eprintln("sweep: cannot verify path protections"); failed += 1; break }
+            let .Some(protected) = optimization_paths(base, latest) else { std.sys.Stdio.eprintln("sweep: cannot verify path protections"); failed += 1; break }
             if disabled(latest, action.key) || !protected.is_empty() { continue }
         }
         if opts.debug { std.sys.Stdio.eprintln("sweep: running ${action.command[0]}") }

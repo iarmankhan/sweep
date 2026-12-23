@@ -76,7 +76,7 @@ priv fn compact_database(base: str, item: Database) -> i32
     if Quarantine.candidate(dir, item.name, item.path, 0, mut current.items.slice_mut(0, 6)) != 1 { return -1 }
     for i in 0..6 { if current[i] != stamp[i] { return -1 } }
     let .Some(rules) = optimization_rules(base) else { return -1 }
-    let .Some(paths) = configured_paths(base, true) else { return -1 }
+    let .Some(paths) = optimization_paths(base, rules) else { return -1 }
     if disabled(rules, "sqlite_vacuum") || excluded(item.path, paths) || !databases_idle() { return -1 }
     let result = Directory.database(dir, item.path, mut stamp.items.slice_mut(0, 9), 1)
     if result != 1 { std.sys.Stdio.eprintln("sweep: unable to verify or compact ${item.folder}/${item.name}") }

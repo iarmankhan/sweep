@@ -94,12 +94,14 @@ jobs:
           if [[ "$RUNNER_OS" == macOS ]]; then args+=(--analyzer "$RUNNER_TEMP/analyze-go"); fi
           python3 benchmark.py "${args[@]}" > samples.csv
           python3 benchmark.py --mole reference --history > history.csv
+          python3 benchmark.py --mole reference --operations > operations.csv
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: samples-${{ matrix.os }}
           path: |
             samples.csv
             history.csv
+            operations.csv
             upstream.tap
           if-no-files-found: error
       - name: Package verified executable

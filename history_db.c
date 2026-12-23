@@ -13,6 +13,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+int32_t sweep_audit_same_log(int32_t first, int32_t second) {
+    struct stat a, b;
+    if (fstat(first, &a) || fstat(second, &b)) return -1;
+    return a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+}
+
 int64_t sweep_audit_user_dir(uint8_t *path, size_t cap) {
 #ifdef __APPLE__
     size_t n = confstr(_CS_DARWIN_USER_DIR, (char *)path, cap);

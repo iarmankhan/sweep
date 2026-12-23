@@ -122,6 +122,13 @@ def verify_repairs(home):
     assert b"[protected] Reset Quick Look" in preview and str(quicklook).encode() not in preview
     assert b"Finder cache" in preview and str(cache).encode() in preview
     assert b"com.apple.iconservices.store" not in preview and (cache / "thumb").is_file()
+    original_rules = rules.read_bytes()
+    rules.write_bytes(original_rules.replace(b"network_optimization", b"system_maintenance") +
+                      b"~/Library/Caches/com.apple.iconservices")
+    protected = subprocess.check_output([BIN, "optimize", "-n"], env=env)
+    assert b"Finder cache" not in protected and (cache / "thumb").is_file()
+    assert b"[protected] Flush directory service caches" in protected
+    rules.write_bytes(original_rules)
     if sys.platform != "darwin":
         return
 
@@ -218,6 +225,17 @@ fi
     try:
         version = subprocess.check_output([dev / "bin/sweep", "--version"], env=dict(HOME=str(home)))
         assert b"Install: Homebrew (HEAD 1a2b3c4)" in version
+        assert b"upgrade --fetch-HEAD iarmankhan/tap/sweep" in subprocess.check_output(
+            [dev / "bin/sweep", "update", "-n"], env=env)
+        if os.geteuid() != 0:
+            previous = verify_quarantine.BINARY
+            try:
+                verify_quarantine.BINARY = dev / "bin/sweep"
+                verify_quarantine.interact(home, env, ("update",), [(b"Type yes", b"yes\n")])
+                assert changes.read_text().splitlines() == ["upgrade --fetch-HEAD iarmankhan/tap/sweep"]
+                changes.unlink()
+            finally:
+                verify_quarantine.BINARY = previous
     finally:
         dev.rename(keg)
     if os.geteuid() == 0:

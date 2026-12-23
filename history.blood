@@ -162,22 +162,55 @@ priv fn read_log(path: str) -> Option<str> needs { Directory } {
     .Some(std.text.from_utf8_lossy(bytes))
 }
 
-// A session can start in a rotated file and finish in the live log. Stream
-// each pinned file to its initial end. Re-read only an incomplete final row
-// with its next chunk, so UTF-8 and unterminated per-file rows stay intact.
-priv fn read_operations(path: str, mut runs: Runs) -> Option<bool> needs { Directory } {
-    let fd = open_log(path)
-    if fd < 0 { return .Some(false) }
-    defer Directory.slim_close(fd)
-    let size = Directory.slim_size(fd)
-    if size < 0 { return .None }
-    let end = size.to_u64()
+priv fn same_log_name(path: str, fd: i32) -> bool needs { Directory } {
+    let current = open_log(path)
+    if current < 0 { return fd < 0 }
+    defer Directory.slim_close(current)
+    fd >= 0 && Directory.same_log(fd, current) == 1
+}
+
+@derive(Copy)
+priv struct LogPair { old: i32, live: i32, old_size: u64, live_size: u64 }
+
+priv fn close_pair(pair: LogPair) needs { Directory } {
+    if pair.old >= 0 { Directory.slim_close(pair.old) }
+    if pair.live >= 0 { Directory.slim_close(pair.live) }
+}
+
+// Pin both names before reading either file. A rotation after validation
+// cannot change the descriptors or the lengths used for this snapshot.
+priv fn log_pair(path: str, rotated: bool) -> Option<LogPair> needs { Directory } {
+    let old_name = "${path}.old"
+    let old = if rotated { open_log(old_name) } else { -1 }
+    let live = open_log(path)
+    let old_size = if old >= 0 { Directory.slim_size(old) } else { 0 }
+    let live_size = if live >= 0 { Directory.slim_size(live) } else { 0 }
+    if old_size < 0 || live_size < 0 || (old >= 0 && live >= 0 && Directory.same_log(old, live) != 0) ||
+       (rotated && !same_log_name(old_name, old)) || !same_log_name(path, live) {
+        if old >= 0 { Directory.slim_close(old) }
+        if live >= 0 { Directory.slim_close(live) }
+        return .None
+    }
+    .Some(LogPair { old: old, live: live, old_size: old_size.to_u64(), live_size: live_size.to_u64() })
+}
+
+priv fn read_operations(path: str, rotated: bool, mut runs: Runs) -> Option<bool> needs { Directory } {
+    let .Some(pair) = log_pair(path, rotated) else { return .None }
+    defer close_pair(pair)
+    if pair.old >= 0 && !stream_operations(pair.old, pair.old_size, mut runs) { return .None }
+    if pair.live >= 0 && !stream_operations(pair.live, pair.live_size, mut runs) { return .None }
+    .Some(pair.old >= 0 || pair.live >= 0)
+}
+
+// Re-read an incomplete row with the next chunk so UTF-8 and unterminated
+// per-file rows stay intact.
+priv fn stream_operations(fd: i32, end: u64, mut runs: Runs) -> bool needs { Directory } {
     let offset = 0u64
     let window = 65536u64
     while offset < end {
         let n = if window < end - offset { window } else { end - offset }
         let bytes = std.bytes.Bytes.zeroed(n)
-        if Directory.slim_read(fd, offset, mut bytes.slice_mut(0, n)) != n.to_i64() { return .None }
+        if Directory.slim_read(fd, offset, mut bytes.slice_mut(0, n)) != n.to_i64() { return false }
         let raw = bytes.view_of()
         let start = 0u64
         while start < n {
@@ -185,39 +218,34 @@ priv fn read_operations(path: str, mut runs: Runs) -> Option<bool> needs { Direc
             if stop == n && offset+n < end { break }
             if stop > start && (raw[start] == 35 || raw[start] == 91) {
                 log_line(mut runs, std.text.from_utf8_lossy(bytes.view_range(start, stop)))
-                if runs.retained > 67108864 { return .None }
+                if runs.retained > 67108864 { return false }
             }
             start = if stop < n { stop+1 } else { n }
         }
         if start == 0 {
             // Preserve the former 16 MiB allocation ceiling per record.
-            if window >= 16777216 { return .None }
+            if window >= 16777216 { return false }
             window *= 2
         } else {
             offset += start
             window = 65536
         }
     }
-    .Some(true)
+    true
 }
 
 // A deletion is self-contained, unlike a session that can span log files.
 // Read backward from the pinned file's original end, retrying a split row
 // with its prefix before decoding UTF-8. Bound work on malformed logs.
-priv fn recent_deletions(path: str, mut audit: Audit) needs { Directory } {
-    let fd = open_log(path)
-    if fd < 0 { return }
-    defer Directory.slim_close(fd)
-    let size = Directory.slim_size(fd)
-    if size <= 0 { return }
-    let end = size.to_u64()
+priv fn recent_deletions(fd: i32, size: u64, mut audit: Audit) -> bool needs { Directory } {
+    let end = size
     let floor = if end > 16777216 { end - 16777216 } else { 0u64 }
     let window = 65536u64
     while end > floor && audit.deletions.len() < audit.limit {
         let n = if window < end - floor { window } else { end - floor }
         let start = end - n
         let bytes = std.bytes.Bytes.zeroed(n)
-        if Directory.slim_read(fd, start, mut bytes.slice_mut(0, n)) != n.to_i64() { return }
+        if Directory.slim_read(fd, start, mut bytes.slice_mut(0, n)) != n.to_i64() { return false }
         let raw = bytes.view_of()
         let stop = n
         let pos = n
@@ -231,16 +259,17 @@ priv fn recent_deletions(path: str, mut audit: Audit) needs { Directory } {
             if stop > 0 && audit.deletions.len() < audit.limit {
                 deletion_row(std.text.from_utf8_lossy(bytes.view_range(0, stop)), mut audit)
             }
-            return
+            return true
         }
         if stop == n {
-            if start == floor { return }
+            if start == floor { return true }
             window *= 2
         } else {
             end = start + stop
             window = 65536
         }
     }
+    true
 }
 
 priv fn deletion_row(line: str, mut audit: Audit) {
@@ -263,21 +292,22 @@ priv fn log_history(json: bool, limit: u64) -> u8 needs { std.sys.Env, Directory
     let audit = Audit { logs: logs.clone(), limit: if limit == 0 { 20u64 } else { limit }, sessions: [], deletions: [] }
     let runs = Runs { latest: Map.new<str,u64>() }
     let present = false
-    let operation_files: Vec<str> = ["${logs.operations}.old", logs.operations.clone()]
+    let operation_files: Vec<str> = [logs.operations.clone()]
     if logs.operations == join(root, "operations.log") {
         operation_files.push(join(base, "Library/Logs/sweep/operations.log"))
     }
     for path in operation_files {
-        let .Some(found) = read_operations(path, mut runs) else {
-            return refuse("cannot read complete operation history. The log changed or exceeded the 16 MiB record or 64 MiB session budget")
+        let .Some(found) = read_operations(path, path == logs.operations, mut runs) else {
+            return refuse("cannot read complete operation history. Check for rotation, overlapping files or exceeded limits (16 MiB per record, 64 MiB of session data)")
         }
         if !found { continue }
         if !present && path == join(base, "Library/Logs/sweep/operations.log") { audit.logs.operations = path.clone() }
         present = true
     }
-    for path in [logs.deletions.clone(), "${logs.deletions}.old"] {
-        if audit.deletions.len() == audit.limit { break }
-        recent_deletions(path, mut audit)
+    let .Some(pair) = log_pair(logs.deletions, true) else { return refuse("cannot verify deletion log rotation") }
+    defer close_pair(pair)
+    if !recent_deletions(pair.live, pair.live_size, mut audit) || !recent_deletions(pair.old, pair.old_size, mut audit) {
+        return refuse("deletion log changed during read")
     }
     runs.rows.sort_by { (a: Run, b: Run) -> Ordering =>
         if a.row.started_at != b.row.started_at { b.row.started_at.cmp(a.row.started_at) }

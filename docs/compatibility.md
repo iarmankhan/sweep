@@ -18,6 +18,11 @@ After building from source, run these commands from the checkout. The parenthese
 )
 ```
 
+## Changes after RC 15
+
+- Optimization checks now honor path rules in `whitelist_optimize` and the older `whitelist_checks` file, including after confirmation. A legacy `system_maintenance` opt-out still protects DNS refresh. The editor accepts both task names and paths.
+- History opens the current and rotated logs together before reading. If both names lead to the same file, Sweep refuses to double-count it. Run `python3 benchmark.py --mole reference --operations` to compare complete JSON sessions across rotations.
+
 ## Changes after RC 14
 
 - `status --watch --proc-cpu-threshold 100 --proc-cpu-window 5m` reports sustained CPU use in `process_alerts`. Use `--proc-cpu-alerts=false` to disable alerts. A stale sample shows the last known alerts until a fresh reading arrives. The tracker uses PID, parent PID and short name to avoid collecting command arguments. Durations must resolve to whole milliseconds.

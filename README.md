@@ -38,6 +38,17 @@ This test runs both CLIs with `history --json --limit 20` against generated dele
 
 [Raw history samples](benchmarks/history-linux-x86_64.csv) · [Benchmark script](benchmark.py)
 
+## Reading a session across rotated logs
+
+One cleanup starts in `operations.log.old` and ends in `operations.log`. Both commands must return the same JSON session, start and end times, and action counts. In the larger fixture the rotated file alone exceeds 16 MiB. These are RC 16 medians on Linux x86-64 over 11 rounds after warmup, alternating command order.
+
+| Actions | Sweep | Mole |
+| ---: | ---: | ---: |
+| 100 | 0.833 ms | 23.509 ms |
+| 75,000 | 34.100 ms | 131.686 ms |
+
+[Raw operation samples](benchmarks/rc16-operations-linux-x86_64.csv) · [Benchmark script](benchmark.py)
+
 ## Trying the Mole command interface
 
 [Download the 0.3.0 RC 12 prerelease](https://github.com/iarmankhan/sweep/releases/tag/v0.3.0-rc.12) for Apple silicon or Linux. It includes `mo` and `mole` entry points, a Blood-themed menu, live status, multi-path JSON Lines analysis and reversible project cleanup. It runs without a Mole installation. Homebrew v0.2.0 predates these changes.
@@ -77,7 +88,9 @@ To build from source, install [Blood](https://blood-lang.org/) 0.0.19 and a C co
 
 ## Development builds
 
-[Changes since RC 7](docs/compatibility.md#changes-after-rc-11) include installer selection, analyzer Trash moves, multi-volume status, additional cleanup and uninstall previews, and dashboard diagnostics. The [Linux development samples](benchmarks/rc11-linux-x86_64.csv) measure project discovery and analysis. The Apple silicon numbers above are from RC 12. On Linux x86-64, RC 11 passed 117 selected unchanged Mole CLI tests, 12 Blood tests and 10 Python integration suites.
+Main adds CPU alerts, a read-only Trash preview, protected paths in optimization settings and history across large rotated logs. The Linux x86-64 RC 16 build passed 132 selected upstream cases, 13 Blood tests and 10 Python suites. For Homebrew HEAD installs, `mo update` now checks new commits with `brew upgrade --fetch-HEAD` after confirmation.
+
+[Changes since RC 7](docs/compatibility.md#changes-after-rc-15) include installer selection, analyzer Trash moves, multi-volume status, additional cleanup and uninstall previews, and dashboard diagnostics. The [Linux development samples](benchmarks/rc11-linux-x86_64.csv) measure project discovery and analysis. The Apple silicon numbers above are from RC 12. On Linux x86-64, RC 11 passed 117 selected unchanged Mole CLI tests, 12 Blood tests and 10 Python integration suites.
 
 In RC 12 and development builds, `mo clean -n` and `mole clean -n` save an absolute-path preview report under `~/.config/mole` and a summary in Mole’s operations log. Use `sweep clean -n` for terminal output alone or see [how to disable the reports](docs/compatibility.md#changes-after-rc-10).
 
@@ -176,6 +189,7 @@ git -C reference checkout --detach e1180cc9e61de3461f4179e51d8da640848784bc
 scripts/verify-mole.sh reference  # requires bats-core
 python3 benchmark.py --mole reference > samples.csv
 python3 benchmark.py --mole reference --history > history.csv
+python3 benchmark.py --mole reference --operations > operations.csv
 # On macOS with the Go toolchain requested by reference/go.mod
 if [ "$(uname)" = Darwin ]; then
   (cd reference && go build -mod=readonly -o ../.blood/analyze-go ./cmd/analyze)

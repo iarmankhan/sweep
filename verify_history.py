@@ -40,6 +40,15 @@ def check_history(home):
     empty = json.loads(subprocess.check_output([BIN, "history", "--json"], env=hidden))
     assert empty["sessions"] == [] and empty["deletions"] == []
 
+    # Never present duplicated actions if both rotation names point to the
+    # same underlying file, even when their full paths differ.
+    alias = home / "aliased"
+    os.link(ops, alias)
+    os.link(ops, alias.with_suffix(".old"))
+    duplicate = subprocess.run([BIN, "history", "--json"], env=dict(env, OPERATIONS_LOG_FILE=str(alias)),
+                               capture_output=True, timeout=5)
+    assert duplicate.returncode == 1 and not duplicate.stdout and b"cannot read complete" in duplicate.stderr
+
     # Split a UTF-8 scalar across the 64 KiB read boundary in a log that
     # exceeds the whole-file limit. Preserve a final unterminated record.
     tail = b"\nignored\nt2\ttrash\t4\tok\t/latest"

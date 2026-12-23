@@ -2,6 +2,7 @@
 namespace sweep
 
 pub extern service Directory {
+    fn same_log(a: i32, b: i32) -> i32 = "sweep_audit_same_log"
     fn history_stats(dir: u64, mode: i32, mut info: [u64]) -> i32 = "sweep_audit_history"
     fn darwin_user_dir(mut path: [u8]) -> i64 = "sweep_audit_user_dir"
     fn audit_login(mut counts: [u64]) -> i32 = "sweep_audit_login"
