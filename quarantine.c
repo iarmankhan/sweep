@@ -444,7 +444,7 @@ static int running_image(const struct stat *st) {
     uint64_t address = (uintptr_t)_dyld_get_image_header(0);
     if (!address || proc_pidinfo(getpid(), PROC_PIDREGIONPATHINFO, address,
                                  &region, sizeof region) != (int)sizeof region) return 0;
-    return region.prp_vip.vip_vi.vi_stat.vst_dev == st->st_dev &&
+    return region.prp_vip.vip_vi.vi_stat.vst_dev == (uint32_t)st->st_dev &&
            region.prp_vip.vip_vi.vi_stat.vst_ino == st->st_ino;
 #else
     struct stat image;
