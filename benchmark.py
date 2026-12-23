@@ -58,8 +58,11 @@ def compare(base, projects, files, source, writer, analyzer=None):
         ]
     if analyzer:
         commands["mole-analyze"] = [analyzer, "--json", root]
+        commands["analyze-stat"] = commands["analyze"]
     results = {name: [] for name in commands}
     env.pop("MO_ANALYZE_PATH", None)
+    env.pop("SWEEP_ANALYZE_BULK", None)
+    individual = dict(env, SWEEP_ANALYZE_BULK="0")
     expected = {}
     for project in totals:
         stats = (p.stat() for p in project.rglob("*") if p.is_file())
@@ -69,20 +72,21 @@ def compare(base, projects, files, source, writer, analyzer=None):
         for name in names[i % len(names):] + names[:i % len(names)]:
             if name == "mole-find":
                 out.unlink(missing_ok=True)
+            environment = individual if name == "analyze-stat" else env
             start = time.perf_counter_ns()
-            data = subprocess.check_output(commands[name], env=env, timeout=60)
+            data = subprocess.check_output(commands[name], env=environment, timeout=60)
             elapsed = time.perf_counter_ns() - start
             if name == "mole-find":
                 paths = list(map(Path, out.read_text().splitlines()))
                 assert sorted(paths) == sorted(candidates), paths
             else:
                 result = json.loads(data)
-                if name in ("analyze", "mole-analyze"):
+                if name in ("analyze", "analyze-stat", "mole-analyze"):
                     checked_analysis(result, root, totals, files, expected)
                 if name != "mole-analyze":
                     sizes = {Path(p["path"]): p["bytes"] for p in result["items"]}
                     assert result["errors"] == 0 and len(sizes) == len(result["items"])
-                    assert sizes == (totals if name == "analyze" else candidates)
+                    assert sizes == (totals if name in ("analyze", "analyze-stat") else candidates)
             if i:
                 writer.writerow([projects, files, name, i, elapsed])
                 results[name].append(elapsed)

@@ -79,7 +79,9 @@ pub extern service Directory {
     fn open(parent: u64, path: [u8]) -> u64 = "sweep_open"
     fn space(dir: u64, mut sizes: [u64]) -> i32 = "sweep_space"
     fn close(dir: u64) = "sweep_close"
+    fn analysis_next(dir: u64, mut name: [u8], mut meta: [u64], mut workspace: [u8]) -> i64 = "sweep_analysis_next"
     fn next(dir: u64, mut name: [u8], mut meta: [u64]) -> i64 = "sweep_next"
+    fn login_target(parent: [u8], name: [u8]) -> i32 = "sweep_login_target"
     fn file(dir: u64, name: [u8]) -> i32 = "sweep_file"
 }
 

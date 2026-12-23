@@ -16,74 +16,74 @@ priv fn system_agent(path: str, project: str) -> bool needs { Directory } {
     Directory.file(dir, file) == 1
 }
 
-priv fn simple_agent(xml: str, project: str) -> bool needs { Directory } {
+priv fn simple_agent(xml: str) -> str {
     for c in xml.chars() {
-        if c != 9 && c != 10 && c != 13 && (c < 32 || c > 126) { return false }
+        if c != 9 && c != 10 && c != 13 && (c < 32 || c > 126) { return "" }
     }
     let tags = xml.split("<")
     for pos in 1..tags.len() {
-        if tags[pos].is_empty() || tags[pos].byte(0) <= 32 { return false }
+        if tags[pos].is_empty() || tags[pos].byte(0) <= 32 { return "" }
     }
-    if tags.len() < 5 || !tags[0].trim().is_empty() { return false }
+    if tags.len() < 5 || !tags[0].trim().is_empty() { return "" }
     let i = 1u64
     if tags[i].trim() == "?xml version=\"1.0\" encoding=\"UTF-8\"?>" { i += 1 }
     if tags[i].trim() == "!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">" { i += 1 }
     let end = tags.len() - 2
     if i+2 >= end || tags[i].trim() != "plist version=\"1.0\">" || tags[i+1].trim() != "dict>" ||
-       tags[end].trim() != "/dict>" || tags[end+1].trim() != "/plist>" { return false }
+       tags[end].trim() != "/dict>" || tags[end+1].trim() != "/plist>" { return "" }
     i += 2
     let keys = Set.new<str>()
-    let program = false
+    let program = ""
     while i < end {
-        if i+2 >= end || !tags[i].starts_with("key>") || tags[i+1].trim() != "/key>" { return false }
+        if i+2 >= end || !tags[i].starts_with("key>") || tags[i+1].trim() != "/key>" { return "" }
         let key = tags[i][4..]
-        if !keys.insert(key.clone()) { return false }
+        if !keys.insert(key.clone()) { return "" }
         i += 2
         if key == "RunAtLoad" || key == "KeepAlive" || key == "Disabled" {
-            if tags[i].trim() != "true/>" && tags[i].trim() != "false/>" { return false }
+            if tags[i].trim() != "true/>" && tags[i].trim() != "false/>" { return "" }
             i += 1
             continue
         }
         let array = key == "ProgramArguments"
         if array {
-            if tags[i].trim() != "array>" { return false }
+            if tags[i].trim() != "array>" { return "" }
             i += 1
         }
-        if i+1 >= end || !tags[i].starts_with("string>") || tags[i+1].trim() != "/string>" { return false }
+        if i+1 >= end || !tags[i].starts_with("string>") || tags[i+1].trim() != "/string>" { return "" }
         let value = tags[i][7..].clone()
-        if value.is_empty() || value.contains("&") || value.contains(">") { return false }
-        for c in value.chars() { if c < 32 || c == 127 { return false } }
+        if value.is_empty() || value.contains("&") || value.contains(">") { return "" }
+        for c in value.chars() { if c < 32 || c == 127 { return "" } }
         if key != "Label" {
-            if (key != "Program" && !array) || program || !system_agent(value, project) { return false }
-            program = true
+            if (key != "Program" && !array) || !program.is_empty() { return "" }
+            program = value.clone()
         }
         i += 2
         if array {
-            if i >= end || tags[i].trim() != "/array>" { return false }
+            if i >= end || tags[i].trim() != "/array>" { return "" }
             i += 1
         }
     }
-    i == end && program && keys.contains("Label")
+    if i == end && keys.contains("Label") { program } else { "" }
 }
 
-priv fn agent_clear(dir: u64, name: str, project: str, size: u64) -> bool needs { Directory } {
-    if size == 0 || size > 65536 { return false }
+priv fn agent_program(dir: u64, name: str, size: u64) -> str needs { Directory } {
+    if size == 0 || size > 65536 { return "" }
     let fd = Directory.slim_open(dir, name)
-    if fd < 0 { return false }
+    if fd < 0 { return "" }
     defer Directory.slim_close(fd)
     let bytes = std.bytes.Bytes.zeroed(size)
-    if Directory.slim_read(fd, 0, mut bytes.slice_mut(0, size)) != size.to_i64() || Directory.slim_size(fd) != size.to_i64() { return false }
+    if Directory.slim_read(fd, 0, mut bytes.slice_mut(0, size)) != size.to_i64() || Directory.slim_size(fd) != size.to_i64() { return "" }
     if size >= 40 && std.bytes.load_u64_be(bytes, 0) == 0x62706c6973743030 {
         let out = std.bytes.Bytes.zeroed(65536)
         let n = Directory.agent_xml(bytes.view_of(), mut out.slice_mut(0, 65536))
-        if n <= 0 { return false }
+        if n <= 0 { return "" }
         let text = try { std.text.from_utf8_slice(out.view_range(0, n.to_u64()))? } catch {
-            std.Malformed { .. } => { return false },
+            std.Malformed { .. } => { return "" },
         }
-        return simple_agent(text, project)
+        return simple_agent(text)
     }
-    let xml = try { bytes.to_str()? } catch { std.Malformed { .. } => { return false }, }
-    simple_agent(xml, project)
+    let xml = try { bytes.to_str()? } catch { std.Malformed { .. } => { return "" }, }
+    simple_agent(xml)
 }
 
 priv fn agents_clear(base: str, project: str) -> bool needs { Directory } {
@@ -101,7 +101,40 @@ priv fn agents_clear(base: str, project: str) -> bool needs { Directory } {
         let name = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
             std.Malformed { .. } => { return false },
         }
-        if suffix_matches(name, ".plist") && !agent_clear(dir, name, project, meta[1]) { return false }
+        if suffix_matches(name, ".plist") && !system_agent(agent_program(dir, name, meta[1]), project) { return false }
     }
     false
+}
+
+// A missing bundle is only a review hint. Never select its job for cleanup.
+priv fn stale_login_items(base: str, keep: Vec<str>) needs { Directory, std.sys.Stdio } fails { std.sys.IoError } {
+    let path = join(base, "Library/LaunchAgents")
+    let dir = Directory.open(0, path)
+    if dir == 0 { return }
+    defer Directory.close(dir)
+    let buf = std.bytes.Bytes.zeroed(1024)
+    let meta: Vec<u64> = [0,0]
+    let hits = 0u64
+    for _ in 0..1024 {
+        let n = Directory.next(dir, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, 2))
+        if n <= 0 { break }
+        if meta[0] != 1 { continue }
+        let name = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+            std.Malformed { .. } => { continue },
+        }
+        if name.starts_with("com.apple.") || !name.ends_with(".plist") || excluded(join(path, name), keep) { continue }
+        let program = agent_program(dir, name, meta[1])
+        if !physical(program) || excluded(program, keep) { continue }
+        let scoped = program.starts_with("/Applications/") || program.starts_with(join(base, "Applications/")) ||
+            program.starts_with(join(base, "Library/Application Support/")) || program.starts_with("/Library/Input Methods/")
+        if !(scoped && program.contains(".app/")) && !program.starts_with("/Library/PrivilegedHelperTools/") { continue }
+        let file = basename(program)
+        let state = Directory.login_target(program[..program.len()-file.len()-1], file)
+        if state <= 0 { continue }
+        let reason = if state == 1 { "program missing" } else { "program not executable" }
+        let display = terminal_path(join("~/Library/LaunchAgents", name))
+        std.sys.Stdio.write_out("Stale login item   ${display} (${reason}, review only)\n")?
+        hits += 1
+        if hits == 3 { break }
+    }
 }

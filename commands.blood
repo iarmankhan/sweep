@@ -131,7 +131,7 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, Direc
     if opts.apply { return usage_error("--apply requires quarantine, restore or trash") }
     if command == "version" {
         if count > 0 || opts.preview || opts.json { return usage_error("unexpected version argument") }
-        version_info("0.3.0-rc.13")?
+        version_info("0.3.0-rc.14")?
         return 0
     }
     if Directory.cwd_valid() == 0 { return refuse("Cannot access the current directory. Run cd ~ and retry") }

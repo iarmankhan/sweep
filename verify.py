@@ -476,9 +476,20 @@ def compare_analyzer(reference, home):
     (root / "sources/broken").symlink_to("absent")
     # Compare the containing directory's charge. Enumeration order can change
     # which clone gets the shared bytes. Files remain distinct in total_files.
+    # Exercise multiple native directory batches with nested descent, a
+    # repeated hard link and a final non-ASCII name in a partial batch.
+    batch = root / "sources/batch"
+    for i in range(750):
+        put(batch / f"part-{i:04d}", b"x" * (i + 1))
+    os.link(batch / "part-0001", batch / "another name")
+    put(batch / "nested/雪", b"data")
     original = root / "sources/clones/original"
     put(original, os.urandom(64 << 10))
     if sys.platform == "darwin":
+        forked = batch / "forked"
+        put(forked, b"")
+        with open(str(forked) + "/..namedfork/rsrc", "wb") as resource:
+            resource.write(os.urandom(8192))
         subprocess.run(["/bin/cp", "-c", original, original.with_name("copy")], check=True)
         changed = original.with_name("changed")
         subprocess.run(["/bin/cp", "-c", original, changed], check=True)
@@ -487,14 +498,24 @@ def compare_analyzer(reference, home):
     missing = home / "missing"
     before = snapshot(root)
 
-    def scan(command):
+    def scan(command, bulk=None):
+        env = dict(HOME=str(home), PATH="/usr/bin:/bin")
+        if bulk is not None:
+            env["SWEEP_ANALYZE_BULK"] = str(bulk)
         proc = subprocess.run([*command, "--json", root, missing, root / "sources"],
-                              env=dict(HOME=str(home), PATH="/usr/bin:/bin"),
+                              env=env,
                               capture_output=True, timeout=30)
         assert proc.returncode == 1, (command, proc.stderr)
+        if bulk is not None and sys.platform == "darwin":
+            assert (b"read directory metadata in batches" in proc.stderr) == bool(bulk), proc.stderr
         first, error, last = map(json.loads, proc.stdout.splitlines())
         assert error["path"] == str(missing) and error["error"], error
         assert snapshot(root) == before and not missing.exists()
+        if bulk is not None:
+            for row in (first, last):
+                logical = sum(p.stat().st_size for p in Path(row["path"]).rglob("*")
+                              if not p.is_symlink() and p.is_file())
+                assert row["bytes"] == logical, (row["bytes"], logical)
         # Ignore timings, optional fields and enumeration order.
         return [(row["path"], row["overview"], row["scan_status"], row["total_size"],
                  row["total_files"], sorted((e["path"], e["name"], e["is_dir"], e["size"], e["scan_status"])
@@ -503,8 +524,9 @@ def compare_analyzer(reference, home):
                 for row in (first, last)]
 
     expected = scan([reference])
-    actual = scan([BIN, "analyze"])
-    assert actual == expected, (actual, expected)
+    for bulk in (0, 1):
+        actual = scan([BIN, "analyze", "--debug"], bulk)
+        assert actual == expected, (actual, expected)
     print("Mole and Sweep agree on analyzer paths, sizes, counts, large files and mixed errors")
 
 

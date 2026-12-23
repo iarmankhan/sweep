@@ -22,12 +22,42 @@
 // Extended attributes are returned in forkattr order, with 4-byte alignment.
 // Check the file ID as well so a concurrent replacement cannot supply a clone
 // identity for the stat result of a different file.
-static uint64_t shared_clone(int parent, const char *name, const struct stat *st) {
+static uint64_t shared_clone(int parent, const char *name, const struct stat *st, uint64_t *total) {
     struct attrlist attrs = {
         .bitmapcount = ATTR_BIT_MAP_COUNT,
         .commonattr = ATTR_CMN_FILEID,
         .forkattr = ATTR_CMNEXT_CLONEID | ATTR_CMNEXT_EXT_FLAGS,
     };
+    if (total) {
+        // Only the 11-field analyzer asks for the logical size of all forks.
+        // Optional fields pack consecutively in the order reported by the mask.
+        struct {
+            uint32_t length;
+            attribute_set_t returned;
+            uint64_t file_id, values[3];
+        } sizes = {0};
+        struct attrlist query = attrs;
+        query.commonattr |= ATTR_CMN_RETURNED_ATTRS;
+        query.fileattr = ATTR_FILE_TOTALSIZE;
+        if (!getattrlistat(parent, name, &query, &sizes, sizeof sizes,
+                           FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED)) {
+            attribute_set_t got = sizes.returned;
+            size_t fixed = sizeof sizes - sizeof sizes.values;
+            if (sizes.length < fixed || sizes.length > sizeof sizes ||
+                (got.commonattr & ~ATTR_CMN_RETURNED_ATTRS) != ATTR_CMN_FILEID ||
+                got.dirattr || got.volattr || (got.fileattr & ~ATTR_FILE_TOTALSIZE) ||
+                sizes.file_id != st->st_ino) return 0;
+            size_t first = got.fileattr ? 1 : 0;
+            if (first && sizes.length >= fixed + 8 && sizes.values[0] >= *total &&
+                sizes.values[0] <= INT64_MAX) *total = sizes.values[0];
+            if (got.forkattr == attrs.forkattr && sizes.length == fixed + (first + 2) * 8 &&
+                (sizes.values[first + 1] & EF_SHARES_ALL_BLOCKS)) return sizes.values[first];
+            return 0;
+        }
+        // A filesystem rejecting the extra request may still support the
+        // original clone-only query. Keep the stat size in that case.
+        if (!*total || st->st_blocks <= 0) return 0;
+    }
     struct __attribute__((packed, aligned(4))) {
         uint32_t length;
         uint64_t file_id, clone_id, flags;
@@ -166,6 +196,45 @@ void sweep_close(uint64_t dir) {
     closedir((DIR *)(uintptr_t)dir);
 }
 
+static void entry_metadata(int fd, const char *s, const struct stat *st, uint64_t *meta, size_t count) {
+#ifndef __APPLE__
+    (void)fd;
+    (void)s;
+#endif
+    if (count >= 3) meta[2] = inactive(st->st_mtime);
+    if (count >= 4) meta[3] = st->st_mtime > 0 && time(NULL) - st->st_mtime >= 2592000;
+    if (count >= 5) meta[4] = st->st_atime > 0 ? (uint64_t)st->st_atime : 0;
+    if (count >= 6) meta[5] = st->st_blocks > 0 ? (uint64_t)st->st_blocks * 512 : 0;
+    if (count >= 7) meta[6] = st->st_nlink;
+    if (count >= 8) meta[7] = st->st_ino;
+    if (count >= 9) meta[8] = st->st_dev;
+    meta[0] = S_ISREG(st->st_mode) ? 1 : S_ISDIR(st->st_mode) ? 2 : 0;
+    meta[1] = S_ISREG(st->st_mode) && st->st_size > 0 ? (uint64_t)st->st_size : 0;
+    if (count == 11 || count == 16) {
+        meta[10] = 0;
+        if (S_ISLNK(st->st_mode)) {
+            meta[0] = 3;
+            meta[1] = st->st_size > 0 ? (uint64_t)st->st_size : 0;
+        }
+        if (count == 11) meta[9] = meta[1];
+#ifdef __APPLE__
+        if (meta[0] == 1 && (count == 11 || (meta[1] && meta[5])))
+            meta[10] = shared_clone(fd, s, st, count == 11 ? &meta[9] : NULL);
+#endif
+    }
+}
+
+#ifdef __APPLE__
+// A bulk record may omit individual attributes. Resolve just this name
+// without advancing (or switching) the directory stream.
+int sweep_analysis_stat(int fd, const char *name, uint64_t *meta) {
+    struct stat st;
+    if (fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW)) return 0;
+    entry_metadata(fd, name, &st, meta, 11);
+    return 1;
+}
+#endif
+
 // Return name length, zero on end, -1 to skip a failed entry or -2 to stop.
 // Only detailed analysis requests eleven slots. All other callers continue to
 // see links as type 0, including the code that selects cleanup candidates.
@@ -183,18 +252,11 @@ int64_t sweep_next(uint64_t dir, uint8_t *name, size_t cap, uint64_t *meta, size
         size_t n = strlen(s);
         if (n > cap || count < 2) return -1;
         struct stat st;
-        if (fstatat(dirfd(stream), s, &st, AT_SYMLINK_NOFOLLOW))
+        int fd = dirfd(stream);
+        if (fstatat(fd, s, &st, AT_SYMLINK_NOFOLLOW))
             return count == 14 && denied() ? -4 : -1;
         memcpy(name, s, n);
-        if (count >= 3) meta[2] = inactive(st.st_mtime);
-        if (count >= 4) meta[3] = st.st_mtime > 0 && time(NULL) - st.st_mtime >= 2592000;
-        if (count >= 5) meta[4] = st.st_atime > 0 ? (uint64_t)st.st_atime : 0;
-        if (count >= 6) meta[5] = st.st_blocks > 0 ? (uint64_t)st.st_blocks * 512 : 0;
-        if (count >= 7) meta[6] = st.st_nlink;
-        if (count >= 8) meta[7] = st.st_ino;
-        if (count >= 9) meta[8] = st.st_dev;
-        meta[0] = S_ISREG(st.st_mode) ? 1 : S_ISDIR(st.st_mode) ? 2 : 0;
-        meta[1] = S_ISREG(st.st_mode) && st.st_size > 0 ? (uint64_t)st.st_size : 0;
+        entry_metadata(fd, s, &st, meta, count);
         if (count == 10) meta[9] = st.st_uid == geteuid() && !(st.st_mode & 07022) &&
             (S_ISDIR(st.st_mode) || (S_ISREG(st.st_mode) && st.st_nlink == 1));
         // Bind installer selections to the scanned file, including edits that
@@ -236,19 +298,27 @@ int64_t sweep_next(uint64_t dir, uint8_t *name, size_t cap, uint64_t *meta, size
             meta[15] = local && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
                 !(st.st_mode & 07133) && st.st_nlink == 1;
         }
-        if (count == 11 || count == 16) {
-            meta[10] = 0;
-            if (S_ISLNK(st.st_mode)) {
-                meta[0] = 3;
-                meta[1] = st.st_size > 0 ? (uint64_t)st.st_size : 0;
-            }
-#ifdef __APPLE__
-            if (meta[0] == 1 && meta[1] && meta[5])
-                meta[10] = shared_clone(dirfd(stream), s, &st);
-#endif
-        }
         return (int64_t)n;
     }
+}
+
+// Read-only stale job hints. Inaccessible paths and links are inconclusive.
+int32_t sweep_login_target(const uint8_t *parent, size_t len, const uint8_t *s, size_t n) {
+    if (!n || n > NAME_MAX || memchr(s, '/', n) || memchr(s, 0, n)) return 0;
+    errno = 0;
+    uint64_t dir = sweep_open(0, parent, len);
+    if (!dir) return errno == ENOENT;
+    char name[NAME_MAX + 1];
+    memcpy(name, s, n);
+    name[n] = 0;
+    struct stat st;
+    int result = 0;
+    if (fstatat(dirfd((DIR *)(uintptr_t)dir), name, &st, AT_SYMLINK_NOFOLLOW))
+        result = errno == ENOENT;
+    else if (!S_ISLNK(st.st_mode) && (!S_ISREG(st.st_mode) || !(st.st_mode & 0111)))
+        result = 2;
+    sweep_close(dir);
+    return result;
 }
 
 int32_t sweep_file(uint64_t dir, const uint8_t *s, size_t n) {

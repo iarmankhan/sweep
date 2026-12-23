@@ -27,6 +27,7 @@ priv struct ScanFailure { path: str, error: str }
 priv struct AnalysisScan {
     home: str, deadline: u64, remaining: u64 = 1000000,
     entries: Vec<Entry> = [],
+    batch_enabled: bool = false, batch_used: bool = false,
     explicit: bool = false, details: bool = false, measured: u64 = 0,
     seen: Set<str> = Set.new<str>(), large: Vec<FileEntry> = [],
 }
@@ -137,13 +138,22 @@ priv fn analysis_walk(dir: u64, path: str, device: u64, depth: u64, track_large:
     let trash = report.mode == "trash_size"
     let browser_files = depth == 0 && report.mode == "browse" && scan.details && basename(path) == "Downloads"
     let fields = if browser_files { 16u64 } else if scan.details { 11u64 } else { 2u64 }
+    // Every recursive walk owns its cursor. Keep the top-level and
+    // actionable browser metadata on the individual stat path.
+    let bulk = scan.batch_enabled && depth > 0 && fields == 11
+    let batch = std.bytes.Bytes.zeroed(if bulk { 32768u64 } else { 0u64 })
     let total = 0u64
     loop {
         if !scan.explicit && (scan.remaining == 0 || Directory.clock_ms() >= scan.deadline) {
             report.errors += 1
             break
         }
-        let n = Directory.next(dir, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, fields))
+        let n = if bulk {
+            Directory.analysis_next(dir, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, fields), mut batch.slice_mut(0, 32768))
+        } else {
+            Directory.next(dir, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, fields))
+        }
+        if bulk && !scan.batch_used && batch.view_of()[0] == 1 { scan.batch_used = true }
         if n == 0 { break }
         if !scan.explicit { scan.remaining -= 1 }
         if n < 0 { report.errors += 1; if n == -2 { break }; continue }
@@ -196,7 +206,8 @@ priv fn analysis_walk(dir: u64, path: str, device: u64, depth: u64, track_large:
             if !link { report.files += 1 }
             if scan.details && (link || meta[6] <= 1 || scan.seen.insert("${meta[8]}:${meta[7]}")) &&
                 (meta[10] == 0 || scan.seen.insert("clone:${meta[8]}:${meta[10]}")) {
-                let actual = if meta[5] < size { meta[5] } else { size }
+                let charge = if fields == 11 && !link { meta[9] } else { size }
+                let actual = if meta[5] < charge { meta[5] } else { charge }
                 if scan.measured > 18446744073709551615u64 - actual { report.errors += 1; break }
                 scan.measured += actual
                 if link {
@@ -363,10 +374,12 @@ priv fn analyze(words: Vec<str>, json: bool, debug: bool, preview: bool) -> u8 n
         if debug { std.sys.Stdio.eprintln("sweep: checking ${terminal_path(root)}") }
         let start = Directory.clock_ms()
         let result = Report { mode: "analyze" }
-        let scan = AnalysisScan { home: "", deadline: 0, explicit: true, details: json }
+        let scan = AnalysisScan { home: "", deadline: 0, explicit: true, details: json,
+            batch_enabled: json && std.os.macos() && (std.sys.Env.var("SWEEP_ANALYZE_BULK") ?? "1") != "0" }
         let device = Directory.device(dir)
         if device == 0 { result.errors += 1 }
         else { result.bytes = analysis_walk(dir, root, device, 0, json, mut scan, mut result) }
+        if debug && scan.batch_used { std.sys.Stdio.eprintln("sweep: read directory metadata in batches") }
         rank(mut result)
         if result.errors != 0 { code = 1 }
         if !json { output(result, false, false)?; continue }

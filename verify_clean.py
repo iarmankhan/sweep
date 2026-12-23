@@ -103,7 +103,17 @@ def check_clean(home):
         rules.write(b"~/Library/Group Containers/group.com.example.shared/Library/Caches/keep\n")
     whitelist.chmod(0o600)
     env = dict(HOME=str(home), CARGO_HOME=str(caches / "MovedRust/tools"))
+    program = home / "Applications/Fixture.app/Contents/MacOS/Fixture"
+    put(program, b"non-executable")
+    program.chmod(0o600)
+    agents = home / "Library/LaunchAgents"
+    for label in ("com.apple.ignore", "com.example.fixture"):
+        put(agents / f"{label}.plist", (f'<plist version="1.0"><dict><key>Label</key><string>{label}</string>'
+                                       f'<key>Program</key><string>{program}</string></dict></plist>').encode())
     before = snapshot(home)
+    preview = subprocess.check_output([BIN, "clean", "-n"], env=env)
+    assert preview.count(b"Stale login item") == 1 and b"com.example.fixture.plist" in preview
+    assert b"program not executable" in preview and snapshot(home) == before
     data = json.loads(subprocess.check_output([BIN, "clean", "-n", "--json"], env=env))
     assert data["errors"] == 0 and data["bytes"] == sum(expected.values()), data
     assert data["files"] == len(expected) + 1, data

@@ -18,6 +18,11 @@ After building from source, run these commands from the checkout. The parenthese
 )
 ```
 
+## Changes after RC 13
+
+- Text previews with `clean -n` show up to three stale third-party login items. Sweep checks simple LaunchAgent jobs for missing or non-executable app programs. It skips linked targets and unfamiliar plist formats. These warnings never contribute to cleanup totals or selections.
+- On macOS, `analyze --json PATH` requests nested file metadata in batches. Use `--debug` to check whether the scan decoded a file directly. Set `SWEEP_ANALYZE_BULK=0` to compare with individual file lookups. The benchmark runs both paths against the same directory when you supply the native Mole analyzer.
+
 ## Changes after RC 12
 
 With the `mo` or `mole` alias, `purge --paths` opens the active settings file in `EDITOR` or `VISUAL` when configured, even without a terminal. Use `-n` or `--json` to print paths without opening an editor. The first edit creates a private template in `~/.config/mole/purge_paths` if no file exists. A nonempty local Sweep configuration takes precedence. The external editor receives the actual file path after ownership and link checks. Use only a trusted editor. It controls the save, so changes remain on disk even if validation fails. Quoted arguments are supported. Shell expansions and pipelines are not evaluated.
