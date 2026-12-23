@@ -42,13 +42,21 @@ priv fn output(report: Report, json: bool, numbered: bool) needs { std.sys.Stdio
     }
 }
 
-priv fn browse(root: str) -> u8 needs { Directory, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn browse(root: str) -> u8 needs { Directory, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     let stack: Vec<str> = [root.clone()]
     let buf = std.bytes.Bytes.new()
     let cursor: u64 = 0
     loop {
         let path = stack[stack.len() - 1].clone()
-        let report = collect(path, "browse", Task.Analyze)
+        let report = Report { mode: "browse" }
+        let dir = Directory.open(0, path)
+        if dir == 0 { return refuse("cannot open directory") }
+        let device = Directory.device(dir)
+        let scan = AnalysisScan { home: "", deadline: 0, explicit: true }
+        let absolute = std.path.normalize(if path.starts_with("/") { path.clone() } else { join(std.sys.Fs.resolve(".")?, path) })
+        if device != 0 { report.bytes = analysis_walk(dir, absolute, device, 0, false, mut scan, mut report) }
+        Directory.close(dir)
+        if device == 0 { return refuse("cannot identify filesystem") }
         rank(mut report)
         if report.errors > 0 { return 1 }
         std.sys.Stdio.write_out("\n${terminal_path(path)}\n")?

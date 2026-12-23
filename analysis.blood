@@ -27,7 +27,7 @@ priv struct ScanFailure { path: str, error: str }
 priv struct AnalysisScan {
     home: str, deadline: u64, remaining: u64 = 1000000,
     entries: Vec<Entry> = [],
-    explicit: bool = false, measured: u64 = 0,
+    explicit: bool = false, details: bool = false, measured: u64 = 0,
     seen: Set<str> = Set.new<str>(), large: Vec<FileEntry> = [],
 }
 
@@ -103,6 +103,29 @@ priv fn record_large(path: str, name: str, size: u64, mut files: Vec<FileEntry>)
     if files.len() > 20 { let _ = files.pop() ?? { return } }
 }
 
+// Folded directories contribute to size and file counts. Their contents
+// are not individual large-file suggestions in a parent scan.
+priv fn folded_directory(parent: str, name: str) -> bool {
+    match name {
+        ".git" | ".svn" | ".hg" | "node_modules" | ".npm" | "_npx" | "_cacache" |
+        "_logs" | "_locks" | "_quick" | "_libvips" | "_prebuilds" | "_update-notifier-last-checked" | ".yarn" |
+        ".pnpm-store" | ".next" | ".nuxt" | "bower_components" | ".vite" | ".turbo" | ".parcel-cache" |
+        ".nx" | ".rush" | "tnpm" | ".tnpm" | ".bun" | ".deno" | "__pycache__" |
+        ".pytest_cache" | ".mypy_cache" | ".ruff_cache" | "venv" | ".venv" | "virtualenv" | ".tox" |
+        "site-packages" | ".eggs" | "*.egg-info" | ".pyenv" | ".poetry" | ".pip" | ".pipx" |
+        "vendor" | ".bundle" | "gems" | ".rbenv" | "target" | ".gradle" | ".m2" |
+        ".ivy2" | "out" | "pkg" | "composer.phar" | ".composer" | ".cargo" | "build" |
+        "dist" | ".output" | "coverage" | ".coverage" | ".idea" | ".vscode" | ".vs" |
+        ".fleet" | ".cache" | "__MACOSX" | ".DS_Store" | ".Trash" | "Caches" | ".Spotlight-V100" |
+        ".fseventsd" | ".DocumentRevisions-V100" | ".TemporaryItems" | "$$RECYCLE.BIN" | ".temp" | ".tmp" | "_temp" |
+        "_tmp" | ".Homebrew" | ".rustup" | ".sdkman" | ".nvm" | "Application Scripts" | "Saved Application State" |
+        "Mobile Documents" | ".docker" | ".containerd" | "Pods" | "DerivedData" | ".build" | "xcuserdata" |
+        "Carthage" | ".dart_tool" | ".angular" | ".svelte-kit" | ".astro" | ".solid" | ".mysql" |
+        ".postgres" | "mongodb" | ".terraform" | ".vagrant" | "tmp" | "temp" => true,
+        _ => (parent.contains("/.npm/") || parent.contains("/.tnpm/")) && (name.len() == 1 || basename(parent).starts_with("_")),
+    }
+}
+
 priv fn skip_analysis_dir(path: str, name: str) -> bool {
     match name {
         "nfs" | "PHD" | "Permissions" | "OrbStack" | "Colima" | "VMware Fusion" | "VirtualBox VMs" |
@@ -116,10 +139,10 @@ priv fn skip_analysis_dir(path: str, name: str) -> bool {
 
 // The overview only descends into local trees on the same device. Measure
 // nested insight rows during that walk, without counting their bytes twice.
-priv fn analysis_walk(dir: u64, path: str, device: u64, depth: u64, mut scan: AnalysisScan, mut report: Report) -> u64 needs { Directory } {
+priv fn analysis_walk(dir: u64, path: str, device: u64, depth: u64, track_large: bool, mut scan: AnalysisScan, mut report: Report) -> u64 needs { Directory } {
     let buf = std.bytes.Bytes.zeroed(1024)
     let meta: Vec<u64> = [0,0,0,0,0,0,0,0,0]
-    let fields = if scan.explicit { 9u64 } else { 2u64 }
+    let fields = if scan.details { 9u64 } else { 2u64 }
     let total = 0u64
     loop {
         if !scan.explicit && (scan.remaining == 0 || Directory.clock_ms() >= scan.deadline) {
@@ -146,7 +169,7 @@ priv fn analysis_walk(dir: u64, path: str, device: u64, depth: u64, mut scan: An
             let child = Directory.open(dir, name)
             if child == 0 {
                 report.errors += 1
-                if scan.explicit && depth == 0 {
+                if scan.details && depth == 0 {
                     scan.entries.push(Entry { name: name.clone(), path: join(path, name), size: 0,
                         is_dir: true, scan_status: "unavailable" })
                 }
@@ -156,15 +179,15 @@ priv fn analysis_walk(dir: u64, path: str, device: u64, depth: u64, mut scan: An
             let child_device = Directory.device(child)
             if child_device == 0 { report.errors += 1; continue }
             if child_device != device {
-                if scan.explicit && depth == 0 {
+                if scan.details && depth == 0 {
                     scan.entries.push(Entry { name: name.clone(), path: join(path, name), size: 0,
                         is_dir: true, scan_status: "complete" })
                 }
                 continue
             }
             let target = join(path, name)
-            if scan.explicit && depth == 0 { cleanable = cleanable_entry(child, target, name) }
-            size = analysis_walk(child, target, device, depth+1, mut scan, mut report)
+            if scan.details && depth == 0 { cleanable = cleanable_entry(child, target, name) }
+            size = analysis_walk(child, target, device, depth+1, track_large && !folded_directory(path, name), mut scan, mut report)
             if !scan.explicit && report.mode == "analyze" && size > 0 && target.starts_with(join(scan.home, "")) {
                 let title = insight_name(target[scan.home.len()+1..])
                 if !title.is_empty() {
@@ -174,18 +197,18 @@ priv fn analysis_walk(dir: u64, path: str, device: u64, depth: u64, mut scan: An
             }
         } else {
             report.files += 1
-            if scan.explicit && (meta[6] <= 1 || scan.seen.insert("${meta[8]}:${meta[7]}")) {
+            if scan.details && (meta[6] <= 1 || scan.seen.insert("${meta[8]}:${meta[7]}")) {
                 let actual = if meta[5] < size { meta[5] } else { size }
                 if scan.measured > 18446744073709551615u64 - actual { report.errors += 1; break }
                 scan.measured += actual
-                record_large(path, name, actual, mut scan.large)
+                if track_large { record_large(path, name, actual, mut scan.large) }
             }
         }
         if total > 18446744073709551615u64 - size { report.errors += 1; break }
         if depth == 0 && (scan.explicit || report.mode == "browse") {
             let partial = errors != report.errors
             report.items.push(Item { path: join(path, name), bytes: size, is_dir: meta[0] == 2, partial: partial })
-            if scan.explicit {
+            if scan.details {
                 scan.entries.push(Entry { name: name.clone(), path: join(path, name), size: scan.measured - before,
                     is_dir: meta[0] == 2, scan_status: if partial { "partial" } else { "complete" },
                     cleanable: cleanable && !partial, last_access: if meta[0] == 1 { access_time(meta[4]) } else { "" } })
@@ -209,7 +232,7 @@ priv fn overview_browse(base: str, top: Report) -> u8 needs { Directory, std.sys
             let device = Directory.device(dir)
             if device == 0 || Directory.local(dir) != 1 { return refuse("cannot verify a local volume") }
             let scan = AnalysisScan { home: base.clone(), deadline: Directory.clock_ms()+15000 }
-            report.bytes = analysis_walk(dir, path, device, 0, mut scan, mut report)
+            report.bytes = analysis_walk(dir, path, device, 0, false, mut scan, mut report)
             rank(mut report)
         }
         output(report, false, true)?
@@ -255,7 +278,7 @@ priv fn analyze_overview(json: bool, debug: bool) -> u8 needs { Directory, std.s
         let device = Directory.device(dir)
         if device == 0 || Directory.local(dir) != 1 { problem(path, mut report); continue }
         let errors = report.errors
-        let size = analysis_walk(dir, path, device, 0, mut scan, mut report)
+        let size = analysis_walk(dir, path, device, 0, false, mut scan, mut report)
         if size == 0 && errors == report.errors { continue }
         if size > 18446744073709551615u64 - report.bytes { problem(path, mut report); continue }
         report.bytes += size
@@ -324,10 +347,10 @@ priv fn analyze(words: Vec<str>, json: bool, debug: bool) -> u8 needs { Director
         if debug { std.sys.Stdio.eprintln("sweep: checking ${terminal_path(root)}") }
         let start = Directory.clock_ms()
         let result = Report { mode: "analyze" }
-        let scan = AnalysisScan { home: "", deadline: 0, explicit: true }
+        let scan = AnalysisScan { home: "", deadline: 0, explicit: true, details: json }
         let device = Directory.device(dir)
         if device == 0 { result.errors += 1 }
-        else { result.bytes = analysis_walk(dir, root, device, 0, mut scan, mut result) }
+        else { result.bytes = analysis_walk(dir, root, device, 0, json, mut scan, mut result) }
         rank(mut result)
         if result.errors != 0 { code = 1 }
         if !json { output(result, false, false)?; continue }

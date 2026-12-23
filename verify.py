@@ -111,7 +111,9 @@ def check(root):
     os.utime(archive, (1700000000, 1700000100))
     put(archive.parent / "code.JS", b"x" * (1 << 20))
     put(archive.parent / "nested/second.bin", b"y" * (1 << 20))
+    put(archive.parent / "node_modules/nested.bin", b"z" * (2 << 20))
     result = json.loads(subprocess.check_output([BIN, "analyze", archive.parent, "--json"]))
+    assert result["total_files"] == 4
     assert [f["name"] for f in result["large_files"]] == ["old.bin", "second.bin"]
     assert next(e for e in result["entries"] if e["name"] == "old.bin")["last_access"] == "2023-11-14T22:13:20Z"
 

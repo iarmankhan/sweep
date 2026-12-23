@@ -198,7 +198,7 @@ priv fn protected(name: str, top: bool) -> bool {
 }
 
 @derive(Copy)
-priv enum Task { Discover, Analyze, Size, Candidate, Nested, Apps, Installer, Large(u64), Caches(u64) }
+priv enum Task { Discover, Size, Candidate, Nested, Apps, Installer, Large(u64), Caches(u64) }
 
 // Keep terminal controls and directional overrides out of human output.
 pub fn terminal_path(path: str) -> str {
@@ -216,8 +216,8 @@ priv fn join(path: str, name: str) -> str {
     if path.ends_with("/") { "${path}${name}" } else { "${path}/${name}" }
 }
 
-// Discovery records only outermost artifacts. Analyze records immediate
-// children. Size and candidate walks never add rows, so totals cannot overlap.
+// Discovery records only outermost artifacts.
+// Size and candidate walks never add rows, so totals cannot overlap.
 priv fn walk(dir: u64, path: str, task: Task, depth: u64, mut report: Report) -> Option<u64> needs { Directory, std.sys.Stdio } {
     let buf = std.bytes.Bytes.zeroed(1024)
     let meta: Vec<u64> = [0, 0, 0]
@@ -272,7 +272,7 @@ priv fn walk(dir: u64, path: str, task: Task, depth: u64, mut report: Report) ->
                     let .Some(choice) = candidate else { continue }
                     choice
                 },
-                .Analyze | .Size => .Size,
+                .Size => .Size,
                 .Caches(_) => planned,
                 .Apps => if suffix_matches(name, ".app") { .Size } else { .Apps },
                 .Installer => if suffix_matches(name, ".pkg") || suffix_matches(name, ".mpkg") { .Size } else { .Installer },
@@ -290,12 +290,11 @@ priv fn walk(dir: u64, path: str, task: Task, depth: u64, mut report: Report) ->
                 report.items.push(Item { path: child_path, bytes: size, is_dir: true, partial: errors != report.errors })
             }
         } else {
-            if report.mode == "analyze" { report.files += 1 }
             match task {
                 .Discover | .Apps | .Caches(_) => continue,
                 .Installer if !installer(name) => continue,
                 .Large(minimum) if size < minimum => continue,
-                .Installer | .Large(_) | .Analyze => {
+                .Installer | .Large(_) => {
                     report.items.push(Item { path: join(path, name), bytes: size })
                 },
                 .Size | .Candidate | .Nested => {},
