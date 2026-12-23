@@ -63,6 +63,12 @@ jobs:
           persist-credentials: false
       - name: Run upstream CLI tests against Sweep
         run: PATH="$PWD/bats/bin:$PATH" scripts/verify-mole.sh reference
+      - name: Install Go for the reference analyzer
+        if: runner.os == 'macOS'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: reference/go.mod
+          cache: false
       - name: Compare analyzer JSON against the pinned Mole binary
         if: runner.os == 'macOS'
         run: |
