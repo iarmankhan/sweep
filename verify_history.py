@@ -59,6 +59,16 @@ def check_history(home):
     recent = json.loads(history("--json", "--limit", "2"))["deletions"]
     assert [row["path"] for row in recent] == ["/latest", "/" + suffix.decode()]
 
+    # A long malformed suffix must not make an older rotated row
+    # displace a valid live one. Tabs inside the final field are data.
+    with audit.open("wb") as stream:
+        stream.write(b"t1\t\ttrash\t4\tok\t/foo\tbar\n")
+        stream.write((b"x" * 4095 + b"\n") * 4097)
+        stream.write(b"t2\ttrash\t1\tok\t/latest")
+    recent = json.loads(history("--json", "--limit", "2"))["deletions"]
+    assert [row["path"] for row in recent] == ["/latest", "/foo\tbar"], recent
+    assert recent[1]["size_kb"] == 4
+
     # Ignore non-regular inputs without following a link or blocking on a pipe.
     ops.rename(home / "target")
     ops.symlink_to(home / "target")

@@ -236,13 +236,12 @@ priv fn stream_operations(fd: i32, end: u64, mut runs: Runs) -> bool needs { Dir
 
 // A deletion is self-contained, unlike a session that can span log files.
 // Read backward from the pinned file's original end, retrying a split row
-// with its prefix before decoding UTF-8. Bound work on malformed logs.
-priv fn recent_deletions(fd: i32, size: u64, mut audit: Audit) -> bool needs { Directory } {
+// with its prefix before decoding UTF-8. Bound each record, not the distance to the next valid row.
+priv fn recent_deletions(fd: i32, size: u64, mut audit: Audit, mut retained: u64) -> bool needs { Directory } {
     let end = size
-    let floor = if end > 16777216 { end - 16777216 } else { 0u64 }
     let window = 65536u64
-    while end > floor && audit.deletions.len() < audit.limit {
-        let n = if window < end - floor { window } else { end - floor }
+    while end > 0 && audit.deletions.len() < audit.limit {
+        let n = std.num.min(window, end)
         let start = end - n
         let bytes = std.bytes.Bytes.zeroed(n)
         if Directory.slim_read(fd, start, mut bytes.slice_mut(0, n)) != n.to_i64() { return false }
@@ -252,18 +251,18 @@ priv fn recent_deletions(fd: i32, size: u64, mut audit: Audit) -> bool needs { D
         while pos > 0 && audit.deletions.len() < audit.limit {
             pos -= 1
             if raw[pos] != 10 { continue }
-            if pos + 1 < stop { deletion_row(std.text.from_utf8_lossy(bytes.view_range(pos+1, stop)), mut audit) }
+            if pos + 1 < stop && !deletion_row(std.text.from_utf8_lossy(bytes.view_range(pos+1, stop)), mut audit, mut retained) { return false }
             stop = pos
         }
         if start == 0 {
             if stop > 0 && audit.deletions.len() < audit.limit {
-                deletion_row(std.text.from_utf8_lossy(bytes.view_range(0, stop)), mut audit)
+                return deletion_row(std.text.from_utf8_lossy(bytes.view_range(0, stop)), mut audit, mut retained)
             }
             return true
         }
         if stop == n {
-            if start == floor { return true }
-            window *= 2
+            if window >= 16777217 { return false }
+            window = std.num.min(window*2, 16777217)
         } else {
             end = start + stop
             window = 65536
@@ -272,12 +271,27 @@ priv fn recent_deletions(fd: i32, size: u64, mut audit: Audit) -> bool needs { D
     true
 }
 
-priv fn deletion_row(line: str, mut audit: Audit) {
-    let parts = line.split("\t")
-    if parts.len() < 4 || parts[0].is_empty() || parts[1].is_empty() || parts[3].is_empty() { return }
-    let name = std.text.join(parts.slice(4, parts.len()), "\t")
-    audit.deletions.push(Deletion { timestamp: parts[0].clone(), mode: parts[1].clone(),
-        size_kb: decimal_field(parts[2]), status: parts[3].clone(), path: move name })
+priv fn deletion_row(line: str, mut audit: Audit, mut retained: u64) -> bool {
+    if line.len() > 16777216 { return false }
+    // Bash read with IFS=tab collapses separator runs for the four
+    // fixed fields. All remaining fields belong to the same path.
+    let fields: Vec<str> = []
+    let pos = 0u64
+    for _ in 0..4 {
+        while pos < line.len() && line.byte(pos) == 9 { pos += 1 }
+        if pos == line.len() { return true }
+        let start = pos
+        while pos < line.len() && line.byte(pos) != 9 { pos += 1 }
+        fields.push(line[start..pos].clone())
+    }
+    while pos < line.len() && line.byte(pos) == 9 { pos += 1 }
+    let end = line.len()
+    while end > pos && line.byte(end-1) == 9 { end -= 1 }
+    retained += line.len()
+    if retained > 67108864 { return false }
+    audit.deletions.push(Deletion { timestamp: fields[0].clone(), mode: fields[1].clone(),
+        size_kb: decimal_field(fields[2]), status: fields[3].clone(), path: line[pos..end].clone() })
+    true
 }
 
 priv fn log_history(json: bool, limit: u64) -> u8 needs { std.sys.Env, Directory, std.sys.Stdio } fails { std.sys.IoError } {
@@ -306,8 +320,10 @@ priv fn log_history(json: bool, limit: u64) -> u8 needs { std.sys.Env, Directory
     }
     let .Some(pair) = log_pair(logs.deletions, true) else { return refuse("cannot verify deletion log rotation") }
     defer close_pair(pair)
-    if !recent_deletions(pair.live, pair.live_size, mut audit) || !recent_deletions(pair.old, pair.old_size, mut audit) {
-        return refuse("deletion log changed during read")
+    let retained = 0u64
+    if !recent_deletions(pair.live, pair.live_size, mut audit, mut retained) ||
+       !recent_deletions(pair.old, pair.old_size, mut audit, mut retained) {
+        return refuse("cannot read complete deletion history. Check for changes or exceeded limits (16 MiB per row, 64 MiB retained)")
     }
     runs.rows.sort_by { (a: Run, b: Run) -> Ordering =>
         if a.row.started_at != b.row.started_at { b.row.started_at.cmp(a.row.started_at) }
