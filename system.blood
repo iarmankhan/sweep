@@ -99,6 +99,7 @@ priv fn system_preview(home: str, keep: Vec<str>, mut report: Report) needs { Di
         let device = Directory.device(dir)
         if device == 0 || Directory.local(dir) != 1 { continue }
         if !system_tree(dir, path, device, policy.group, policy.depth, keep, mut budget, mut report) {
+            report.incomplete_review = true
             std.sys.Stdio.eprintln("sweep: system preview incomplete. All system entries are review only.")
             return
         }
@@ -120,6 +121,7 @@ priv fn sandbox_preview(home: str, keep: Vec<str>, mut report: Report) needs { D
         let meta: Vec<u64> = [0,0,0,0,0,0,0,0,0]
         loop {
             if budget.remaining == 0 || budget.matches == 0 || Directory.clock_ms() >= budget.deadline {
+                report.incomplete_review = true
                 std.sys.Stdio.eprintln("sweep: sandbox cache preview incomplete")
                 return
             }
@@ -133,7 +135,9 @@ priv fn sandbox_preview(home: str, keep: Vec<str>, mut report: Report) needs { D
             let id = folded(name)
             let group = relative == "Library/Group Containers"
             let owner = if group && id.starts_with("group.") { id[6..].clone() } else { id.clone() }
-            if review_identifier(owner).is_empty() || system_protected(owner) { continue }
+            // Mole has a separate App Store cache pass. This exception is
+            // limited to the exact sandbox, never an Apple group container.
+            if (group || name != "com.apple.AppStore") && (review_identifier(owner).is_empty() || system_protected(owner)) { continue }
             let leaves: Vec<str> = if group { ["Caches", "Library/Caches"] } else { ["Data/Library/Caches"] }
             for leaf in leaves {
                 let subpath = join(name, leaf)
@@ -142,6 +146,7 @@ priv fn sandbox_preview(home: str, keep: Vec<str>, mut report: Report) needs { D
                 defer Directory.close(cache)
                 if Directory.device(cache) != device { continue }
                 if !system_tree(cache, join(root, subpath), device, .Sandbox, 8, keep, mut budget, mut report) {
+                    report.incomplete_review = true
                     std.sys.Stdio.eprintln("sweep: sandbox cache preview incomplete")
                     return
                 }

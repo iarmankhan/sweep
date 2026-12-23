@@ -15,18 +15,22 @@
 #include <termios.h>
 #include <unistd.h>
 
+int32_t sweep_menu_mole_alias(void) {
+#ifdef __APPLE__
+    const char *name = getprogname();
+#else
+    const char *name = program_invocation_short_name;
+#endif
+    return name && (!strcmp(name, "mo") || !strcmp(name, "mole"));
+}
+
 // OSC 7501 is only for interactive terminals. No user text enters the
 // escape sequence, including when invoked through an arbitrary symlink.
 void sweep_menu_state(int32_t state) {
     if (!isatty(STDERR_FILENO) || !isatty(STDOUT_FILENO) || !isatty(STDIN_FILENO)) return;
     const char *term = getenv("TERM");
     if (term && !strcmp(term, "dumb")) return;
-#ifdef __APPLE__
-    const char *name = getprogname();
-#else
-    const char *name = program_invocation_short_name;
-#endif
-    const char *app = name && (!strcmp(name, "mo") || !strcmp(name, "mole")) ? "mole" : "sweep";
+    const char *app = sweep_menu_mole_alias() ? "mole" : "sweep";
     const char *value = state == 1 ? "idle" : state == 2 ? "working" : "clear";
     fprintf(stderr, "\033]7501;state=%s:app=%s\033\\", value, app);
 }

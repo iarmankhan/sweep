@@ -38,6 +38,9 @@ pub extern service Directory {
     fn pam_save(policy: [u8], old: [u8], data: [u8]) -> i32 = "sweep_pam_save"
     fn install_completion(home: u64, shell: i32, script: [u8], mut reviewed: [u64]) -> i32 = "sweep_completion_install"
     fn optimize_log(home: u64, items: u64, failed: u64, preview: i32) -> i32 = "sweep_optimize_log"
+    fn mole_alias() -> i32 = "sweep_menu_mole_alias"
+    fn clean_preview(home: u64, data: [u8]) -> i32 = "sweep_clean_preview"
+    fn clean_summary(home: u64, count: u64) -> i32 = "sweep_clean_summary"
     fn debug_log(home: u64, items: u64, bytes: u64, errors: u64, preview: i32) -> i32 = "sweep_debug_log"
     fn cwd_valid() -> i32 = "sweep_cwd_valid"
     fn clock_ms() -> u64 = "sweep_clock_ms"
@@ -85,6 +88,7 @@ priv struct Report {
     // Internal identities are never serialized to an inventory.
     identities: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>(),
     review_only: Vec<str> = [],
+    incomplete_review: bool = false,
     mode: str,
     bytes: u64 = 0,
     items: Vec<Item> = [],

@@ -3,7 +3,7 @@
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE 1
 #else
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE 1
 #endif
 #include <dirent.h>
 #include <errno.h>
@@ -123,6 +123,124 @@ static int append_summary(uint64_t home, const char *subdir, const char *file, c
         st.st_nlink == 1 && st.st_size >= 0 && (uint64_t)st.st_size <= 1048576 - n && write(fd, line, n) == (ssize_t)n;
     close(fd);
     return ok;
+}
+
+static const char preview_name[] = "clean-list.txt";
+static const char preview_header[] = "# Sweep cleanup preview v1\n";
+
+static int still_named(int parent, const char *name, int fd) {
+    struct stat visible, held;
+    return !fstat(fd, &held) && !fstatat(parent, name, &visible, AT_SYMLINK_NOFOLLOW) &&
+           held.st_dev == visible.st_dev && held.st_ino == visible.st_ino;
+}
+
+static int private_report_mode(int fd) {
+    struct stat st;
+#ifdef __APPLE__
+    // Extended access may survive mode 0600. Refuse inherited ACLs before
+    // writing any path, including to a temporary file.
+    filesec_t security = filesec_init();
+    if (!security) return 0;
+    int acl = 1;
+    int ok = !fstatx_np(fd, &st, security) &&
+             !filesec_query_property(security, FILESEC_ACL, &acl) && !acl;
+    filesec_free(security);
+    if (!ok) return 0;
+#else
+    if (fstat(fd, &st)) return 0;
+#endif
+    return S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
+        (st.st_mode & 07777) == 0600 && st.st_nlink == 1 && st.st_size <= 1048576;
+}
+
+static int private_report(int fd) {
+    char header[sizeof preview_header - 1];
+    return private_report_mode(fd) &&
+        pread(fd, header, sizeof header, 0) == (ssize_t)sizeof header &&
+        !memcmp(header, preview_header, sizeof header);
+}
+
+// Never replace an unseen file. On refresh the previous file remains at
+// the temporary name until its identity and report marker are verified.
+static int publish_report(int folder, const char *tmp, int refresh) {
+#ifdef __APPLE__
+    return !renameatx_np(folder, tmp, folder, preview_name, refresh ? RENAME_SWAP : RENAME_EXCL);
+#else
+    return !renameat2(folder, tmp, folder, preview_name, refresh ? RENAME_EXCHANGE : RENAME_NOREPLACE);
+#endif
+}
+
+int32_t sweep_clean_preview(uint64_t home, const uint8_t *data, size_t size) {
+    if (!home || !data || size < sizeof preview_header - 1 || size > 1048576 ||
+        memcmp(data, preview_header, sizeof preview_header - 1) || memchr(data, 0, size)) return 0;
+    int root = dirfd((DIR *)(uintptr_t)home);
+    struct stat st;
+    if (fstat(root, &st) || st.st_uid != geteuid() || (st.st_mode & 0022)) return 0;
+    int config = owned_child(root, ".config");
+    if (config < 0) return 0;
+    int folder = owned_child(config, "mole");
+    int previous = -1, fd = -1, ok = 0;
+    char tmp[64];
+    if (folder < 0 || flock(folder, LOCK_EX | LOCK_NB)) goto done;
+    if (!fstatat(folder, preview_name, &st, AT_SYMLINK_NOFOLLOW)) {
+        if (!S_ISREG(st.st_mode)) goto done;
+        previous = openat(folder, preview_name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        if (previous < 0 || flock(previous, LOCK_EX | LOCK_NB) || !private_report(previous)) goto done;
+    } else if (errno != ENOENT) goto done;
+
+    uint64_t nonce;
+#ifdef __APPLE__
+    arc4random_buf(&nonce, sizeof nonce);
+#else
+    if (getentropy(&nonce, sizeof nonce)) goto done;
+#endif
+    snprintf(tmp, sizeof tmp, ".sweep-preview-%016llx", (unsigned long long)nonce);
+    fd = openat(folder, tmp, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0 || !private_report_mode(fd)) goto done;
+    size_t used = 0;
+    while (used < size) {
+        ssize_t n = write(fd, data + used, size - used);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) goto done;
+        used += (size_t)n;
+    }
+    if (fsync(fd) || !private_report(fd) || !still_named(root, ".config", config) ||
+        !still_named(config, "mole", folder) || !still_named(folder, tmp, fd)) goto done;
+    if (previous >= 0 && (!private_report(previous) || !still_named(folder, preview_name, previous))) goto done;
+    if (!publish_report(folder, tmp, previous >= 0)) goto done;
+    if (previous >= 0) {
+        if (!private_report(previous) || !still_named(folder, tmp, previous)) {
+            // A concurrent replacement won the race. Swap back only while
+            // our new report is still visible. Never unlink the unknown file.
+            if (!still_named(folder, preview_name, fd) || !publish_report(folder, tmp, 1))
+                fprintf(stderr, "sweep: report changed during publication, inspect ~/.config/mole/%s\n", tmp);
+            goto done;
+        }
+        if (unlinkat(folder, tmp, 0)) goto done;
+    }
+    ok = still_named(folder, preview_name, fd) && private_report(fd);
+done:
+    if (fd >= 0) {
+        if (!ok && still_named(folder, tmp, fd)) unlinkat(folder, tmp, 0);
+        close(fd);
+    }
+    if (previous >= 0) close(previous);
+    if (folder >= 0) close(folder);
+    close(config);
+    return ok;
+}
+
+int32_t sweep_clean_summary(uint64_t home, uint64_t count) {
+    struct timespec now;
+    struct tm tm;
+    char stamp[32], line[256];
+    if (!home || clock_gettime(CLOCK_REALTIME, &now) || !localtime_r(&now.tv_sec, &tm) ||
+        !strftime(stamp, sizeof stamp, "%Y-%m-%d %H:%M:%S", &tm)) return 0;
+    int n = snprintf(line, sizeof line,
+        "# ========== clean-dry-run run=%lld-%09ld-%ld session ended at %s, %llu items, 0B ==========\n",
+        (long long)now.tv_sec, now.tv_nsec, (long)getpid(), stamp, (unsigned long long)count);
+    return n > 0 && (size_t)n < sizeof line &&
+        append_summary(home, "mole", "operations.log", line, (size_t)n);
 }
 
 int32_t sweep_debug_log(uint64_t home, uint64_t items, uint64_t bytes, uint64_t errors, int32_t preview) {

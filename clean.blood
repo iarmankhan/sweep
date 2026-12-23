@@ -270,3 +270,48 @@ priv fn profile_caches(path: str, leaves: Vec<str>, scope: ProfileScope, keep: V
         }
     }
 }
+
+// Only mo/mole text previews publish the compatibility report. Keep review
+// rows commented so scripts cannot mistake them for eligible cleanup paths.
+priv fn clean_report(base: str, report: Report, eligible: u64, count: u64) needs { Directory, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let save = (std.sys.Env.var("SWEEP_NO_PREVIEW_FILE") ?? "") != "1"
+    let log = (std.sys.Env.var("MO_NO_OPLOG") ?? "") != "1"
+    if !save && !log { return }
+    let home = Directory.open(0, base)
+    if home == 0 { std.sys.Stdio.eprintln("sweep: cannot open HOME for cleanup report"); return }
+    defer Directory.close(home)
+    if log && Directory.clean_summary(home, count) != 1 {
+        std.sys.Stdio.eprintln("sweep: could not log clean preview")
+    }
+    if !save { return }
+    let body = "# Sweep cleanup preview v1\n# Paths are informational. Quarantine does not free disk space.\n"
+    let seen = Set.new<str>()
+    for item in report.items {
+        if item.review_only || !seen.insert(item.path.clone()) { continue }
+        // An unescaped newline could create an extra target in the export.
+        for ch in item.path.chars() {
+            if ch >= 32 && ch != 127 { continue }
+            std.sys.Stdio.eprintln("Cleanup preview file could not be written safely")
+            return
+        }
+        body.push("${item.path}  # ${display_size(item.bytes)}\n")
+        if body.len() > 1048576 { break }
+    }
+    let categories = if count == 0 { 0u64 } else { 1u64 }
+    body.push("# Potential cleanup: ${display_size(eligible)}\n# Items: ${count}\n# Categories: ${categories}\n")
+    if report.incomplete_review { body.push("# Review-only scan incomplete\n") }
+    for item in report.items {
+        if !item.review_only || !seen.insert(item.path.clone()) { continue }
+        let line = "# Review only: ${terminal_path(item.path)}\n"
+        if body.len() + line.len() + 64 > 1048576 {
+            body.push("# Further review-only paths omitted\n")
+            break
+        }
+        body.push(line)
+    }
+    if body.len() > 1048576 || Directory.clean_preview(home, body) != 1 {
+        std.sys.Stdio.eprintln("Cleanup preview file could not be written safely")
+        return
+    }
+    std.sys.Stdio.write_out("Detailed file list: ${terminal_path(join(base, ".config/mole/clean-list.txt"))}\n")?
+}

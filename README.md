@@ -24,9 +24,9 @@ This test runs both CLIs with `history --json --limit 20` against generated dele
 
 | Log rows | Sweep | Mole |
 | ---: | ---: | ---: |
-| 100 | 0.728 ms | 26.532 ms |
-| 75,000 | 0.748 ms | 26.277 ms |
-| 310,000 | 0.737 ms | 25.851 ms |
+| 100 | 0.757 ms | 27.388 ms |
+| 75,000 | 0.819 ms | 27.464 ms |
+| 310,000 | 0.764 ms | 27.043 ms |
 
 [Raw history samples](benchmarks/history-linux-x86_64.csv) · [Benchmark script](benchmark.py)
 
@@ -62,7 +62,9 @@ To build from source, install [Blood](https://blood-lang.org/) 0.0.19 and a C co
 
 ## Development builds
 
-[Changes since RC 7](docs/compatibility.md#changes-after-rc-9) include installer selection, analyzer Trash moves, multi-volume status, additional cleanup and uninstall previews, and dashboard diagnostics. The [Linux development samples](benchmarks/rc10-linux-x86_64.csv) measure project discovery and analysis. The Apple silicon numbers above are from RC 7.
+[Changes since RC 7](docs/compatibility.md#changes-after-rc-10) include installer selection, analyzer Trash moves, multi-volume status, additional cleanup and uninstall previews, and dashboard diagnostics. The [Linux development samples](benchmarks/rc11-linux-x86_64.csv) measure project discovery and analysis. The Apple silicon numbers above are from RC 7. On Linux x86-64, RC 11 passed 117 selected unchanged Mole CLI tests, 12 Blood tests and 10 Python integration suites.
+
+In development builds, `mo clean -n` and `mole clean -n` save an absolute-path preview report under `~/.config/mole` and a summary in Mole’s operations log. Use `sweep clean -n` for terminal output alone or see [how to disable the reports](docs/compatibility.md#changes-after-rc-10).
 
 ## New in RC 7
 

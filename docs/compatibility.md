@@ -18,9 +18,15 @@ After building from source, run these commands from the checkout. The parenthese
 )
 ```
 
+## Changes after RC 10
+
+Text previews through `mo clean -n` or `mole clean -n` save a private report to `~/.config/mole/clean-list.txt` and append a path-free `clean-dry-run` count to Mole’s operations log. This also applies when `MOLE_DRY_RUN=1` enables preview mode. The report contains absolute filenames. Review-only paths are comments. The summary counts eligible directories and their logical bytes. Quarantine retains the space.
+
+Sweep replaces only its own private report. If an existing report belongs to Mole, cannot be written safely or is linked, Sweep leaves it alone and warns that the terminal preview is current. The report is limited to 1 MiB. A comment indicates an incomplete review scan or omitted review rows. Use `SWEEP_NO_PREVIEW_FILE=1` to skip the file and `MO_NO_OPLOG=1` to skip the count. Neither report is written for JSON output or for `sweep clean -n`. Debug logging is separate.
+
 ## Changes after RC 9
 
-- `clean -n` lists individual files in recognized third-party sandbox caches and group caches for review. It checks read access before opening containers and skips Apple owners, compiled model caches, database families, cookies and links. The scan stops at one second, 50,000 entries or 5,000 matches. Review-only files may be active and do not count toward eligible space.
+- `clean -n` lists individual files in recognized third-party sandbox caches and group caches for review. It checks read access before opening containers and skips Apple owners except for the App Store cache, compiled model caches, database families, cookies and links. The scan stops at one second, 50,000 entries or 5,000 matches. Review-only files may be active and do not count toward eligible space.
 - `uninstall -n --with-data` can show additional plug-ins, Services, Quick Look extensions, frameworks, updater caches and diagnostic reports. Product names and helper executable names are weaker evidence than bundle IDs. Sweep keeps these matches review-only.
 - The status dashboard shows the most urgent detected issue. It attributes high CPU or memory to a process only with a complete current sample.
 

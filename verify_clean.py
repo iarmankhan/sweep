@@ -231,6 +231,29 @@ def check_device_support(home):
     assert snapshot(home) == before
 
 
+def check_compat_report(home):
+    command = [BIN.parent / ".blood/compat/mo", "clean", "-n"]
+    env = dict(HOME=str(home), MO_NO_OPLOG="1")
+    report = home / ".config/mole/clean-list.txt"
+    cache = home / ".cache/pip"
+    put(cache / "sample", b"fixture")
+    put(home / "Library/Caches/unsafe\n/entry", b"private")
+    before = snapshot(home)
+    subprocess.check_output(command, env=dict(env, SWEEP_NO_PREVIEW_FILE="1"))
+    subprocess.check_output([*command, "--json"], env=env)
+    assert snapshot(home) == before
+    subprocess.check_output(command, env=env)
+    lines = report.read_text().splitlines()
+    assert [line.split("  #")[0] for line in lines if not line.startswith("#")] == [str(cache)]
+    assert report.stat().st_mode & 0o777 == 0o600
+    target = home / "other"
+    report.rename(target)
+    report.symlink_to(target)
+    before = snapshot(home)
+    blocked = subprocess.run(command, env=env, capture_output=True, check=True)
+    assert b"could not be written safely" in blocked.stderr and snapshot(home) == before
+
+
 def check_system_preview(home):
     root = home / ".sweep-system-fixture"
     expected = {
@@ -274,6 +297,8 @@ if __name__ == "__main__":
         check_replaced_cache(Path(tmp).resolve())
     with tempfile.TemporaryDirectory() as tmp:
         check_system_preview(Path(tmp).resolve())
+    with tempfile.TemporaryDirectory() as tmp:
+        check_compat_report(Path(tmp).resolve())
     # A real Xcode/Simulator process on macOS deliberately suppresses this inventory.
     if sys.platform == "linux":
         with tempfile.TemporaryDirectory() as tmp:
