@@ -9,6 +9,11 @@ int main(void) {
     assert(mkdtemp(home));
     int dir = open(home, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
     assert(dir >= 0);
+    // macOS may inherit the temporary parent’s group. Keep only the
+    // fixture directory in our primary group, as required by the writer.
+    struct stat parent;
+    assert(!fstat(dir, &parent));
+    if (parent.st_gid != getegid()) assert(!fchown(dir, (uid_t)-1, getegid()));
     const uint8_t policy[] = "auth include sudo_local\n";
     const uint8_t rule[] = "auth sufficient pam_tid.so\n";
     const uint8_t off[] = "#auth sufficient pam_tid.so\n";
