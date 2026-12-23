@@ -4,13 +4,18 @@ namespace sweep
 // Read-only subset of Mole's clean_deep_system at e1180cc. Inspect file
 // metadata on the current user's behalf, never ask for an administrator.
 @derive(Copy)
-priv enum SystemFiles { Caches, Logs, Reports, AdobeGC }
+priv enum SystemFiles { Caches, Logs, Reports, AdobeGC, Sandbox }
 
 priv fn system_match(group: SystemFiles, name: str) -> bool {
     match group {
         .Caches => name.ends_with(".cache") || name.ends_with(".tmp") || name.ends_with(".log"),
         .Logs => name.ends_with(".log") || name.ends_with(".gz") || name.ends_with(".asl"),
         .Reports => true,
+        .Sandbox => {
+            let lower = folded(name)
+            !lower.contains(".sqlite") && !lower.contains(".db") && !lower.contains("cookie") &&
+                !lower.ends_with("-wal") && !lower.ends_with("-shm") && !lower.ends_with("-journal")
+        },
         .AdobeGC => name == "adobegc.log",
     }
 }
@@ -20,13 +25,13 @@ priv fn system_protected(name: str) -> bool {
     let lower = folded(name)
     if lower.starts_with("adobe ") || lower.contains(" adobe") || lower.contains("keychain") { return true }
     match lower {
-        "sirientitycache" | "coursier" | "cua-driver" | "org.zellij-contributors.zellij" |
+        "coursier" | "cua-driver" | "org.zellij-contributors.zellij" |
         "docker-secrets-engine" | "app.cotypist.cotypist" | "com.displaylink.displaylinkuseragent" |
         "com.lasersoft-imaging.silverfast9" | "com.lasersoft-imaging.silverfast-9-installer" |
         "com.apple.containermanagerd" | "com.apple.homed" | "com.apple.ap.adprivacyd" | "familycircle" |
         "com.apple.homekit" | "com.apple.workflowkit.backgroundshortcutrunner.shortcutssandboxcache" |
         "com.apple.siriactionsd.shortcutssandboxcache" | "gippseudonymousid" | "cctclearcutlogger" |
-        "com.apple.e5rt.e5bundlecache" | "com.openai.codex" => true,
+        "com.openai.codex" => true,
         _ => false,
     }
 }
@@ -52,15 +57,17 @@ priv fn system_tree(dir: u64, path: str, device: u64, group: SystemFiles, depth:
         }
         if meta[0] == 2 {
             if depth <= 1 || system_protected(name) { continue }
-            let child = Directory.open(dir, name)
+            if group is .Sandbox && !system_match(group, name) { continue }
+            let child = if group is .Sandbox { Directory.open_readable(dir, name) } else { Directory.open(dir, name) }
             if child == 0 { continue }
             defer Directory.close(child)
             if Directory.device(child) != device { continue }
             if !system_tree(child, join(path, name), device, group, depth-1, keep, mut budget, mut report) { return false }
         } else {
-            // Next returns seven-day inactivity and link count. Avoid files
-            // shared by multiple names and entries unreadable by this user.
-            if meta[2] != 1 || meta[6] != 1 || meta[1] == 0 || !system_match(group, name) || system_protected(name) { continue }
+            // System logs require seven days of inactivity. Sandboxed cache
+            // files have no age threshold and are always informational.
+            if meta[2] != 1 && !(group is .Sandbox) { continue }
+            if meta[6] != 1 || meta[1] == 0 || !system_match(group, name) || system_protected(name) { continue }
             let target = join(path, name)
             if excluded(target, keep) || Directory.file(dir, name) != 1 { continue }
             clean_add(target, meta[1], false, mut report)
@@ -94,6 +101,51 @@ priv fn system_preview(home: str, keep: Vec<str>, mut report: Report) needs { Di
         if !system_tree(dir, path, device, policy.group, policy.depth, keep, mut budget, mut report) {
             std.sys.Stdio.eprintln("sweep: system preview incomplete. All system entries are review only.")
             return
+        }
+    }
+}
+
+// Limit sandbox discovery to cache roots. A shared container can have several
+// live owners, so these rows never qualify for quarantine or recovered bytes.
+priv fn sandbox_preview(home: str, keep: Vec<str>, mut report: Report) needs { Directory, std.sys.Stdio } {
+    let budget = SystemBudget { deadline: Directory.clock_ms() + 1000 }
+    for relative in ["Library/Containers", "Library/Group Containers"] {
+        let root = join(home, relative)
+        let dir = Directory.open_readable(0, root)
+        if dir == 0 { continue }
+        defer Directory.close(dir)
+        let device = Directory.device(dir)
+        if device == 0 || Directory.local(dir) != 1 { continue }
+        let buf = std.bytes.Bytes.zeroed(1024)
+        let meta: Vec<u64> = [0,0,0,0,0,0,0,0,0]
+        loop {
+            if budget.remaining == 0 || budget.matches == 0 || Directory.clock_ms() >= budget.deadline {
+                std.sys.Stdio.eprintln("sweep: sandbox cache preview incomplete")
+                return
+            }
+            budget.remaining -= 1
+            let n = Directory.next(dir, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, 9))
+            if n == 0 || n == -2 { break }
+            if n < 0 || meta[0] != 2 || meta[8] != device { continue }
+            let name = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+                std.Malformed { .. } => { continue },
+            }
+            let id = folded(name)
+            let group = relative == "Library/Group Containers"
+            let owner = if group && id.starts_with("group.") { id[6..].clone() } else { id.clone() }
+            if review_identifier(owner).is_empty() || system_protected(owner) { continue }
+            let leaves: Vec<str> = if group { ["Caches", "Library/Caches"] } else { ["Data/Library/Caches"] }
+            for leaf in leaves {
+                let subpath = join(name, leaf)
+                let cache = Directory.open_readable(dir, subpath)
+                if cache == 0 { continue }
+                defer Directory.close(cache)
+                if Directory.device(cache) != device { continue }
+                if !system_tree(cache, join(root, subpath), device, .Sandbox, 8, keep, mut budget, mut report) {
+                    std.sys.Stdio.eprintln("sweep: sandbox cache preview incomplete")
+                    return
+                }
+            }
         }
     }
 }

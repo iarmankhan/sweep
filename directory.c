@@ -67,7 +67,7 @@ int32_t sweep_inactive(uint64_t dir) {
 
 // Open each component relative to a pinned directory, even for the initial
 // user-supplied path. O_NOFOLLOW alone does not protect intermediate links.
-static uint64_t open_directory(uint64_t parent, const uint8_t *path, size_t len, int *placeholder) {
+static uint64_t open_directory(uint64_t parent, const uint8_t *path, size_t len, int *placeholder, int readable) {
 #ifndef __APPLE__
     (void)placeholder;
 #endif
@@ -114,6 +114,14 @@ static uint64_t open_directory(uint64_t parent, const uint8_t *path, size_t len,
             return 0;
         }
 #endif
+        // Preflight each optional container component before opening it.
+        // Never follow a symlink during either the access check or open.
+        if (readable && faccessat(fd, component, R_OK | X_OK, AT_SYMLINK_NOFOLLOW)) {
+            int error = errno;
+            if (owned) close(fd);
+            errno = error;
+            return 0;
+        }
         int next = openat(fd, component, flags);
         int error = errno;
         if (owned) close(fd);
@@ -132,7 +140,11 @@ static uint64_t open_directory(uint64_t parent, const uint8_t *path, size_t len,
 }
 
 uint64_t sweep_open(uint64_t parent, const uint8_t *path, size_t len) {
-    return open_directory(parent, path, len, NULL);
+    return open_directory(parent, path, len, NULL, 0);
+}
+
+uint64_t sweep_open_readable(uint64_t parent, const uint8_t *path, size_t len) {
+    return open_directory(parent, path, len, NULL, 1);
 }
 
 static int denied(void) { return errno == EACCES || errno == EPERM; }
@@ -144,7 +156,7 @@ int32_t sweep_installer_open(uint64_t parent, const uint8_t *path, size_t len,
     if (count != 1) return -1;
     int placeholder = 0;
     errno = 0;
-    out[0] = open_directory(parent, path, len, &placeholder);
+    out[0] = open_directory(parent, path, len, &placeholder, 0);
     if (out[0]) return 1;
     if (placeholder || denied() || (!parent && errno == ENOENT)) return 0;
     return -1;

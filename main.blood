@@ -70,6 +70,7 @@ pub extern service Directory {
     fn save(home: u64, key: i32, previous: [u8], data: [u8]) -> i32 = "sweep_settings_save"
     fn paths(dir: u64, key: i32, mut buf: [u8]) -> i64 = "sweep_paths"
     fn installer_open(parent: u64, path: [u8], mut result: [u64]) -> i32 = "sweep_installer_open"
+    fn open_readable(parent: u64, path: [u8]) -> u64 = "sweep_open_readable"
     fn open(parent: u64, path: [u8]) -> u64 = "sweep_open"
     fn space(dir: u64, mut sizes: [u64]) -> i32 = "sweep_space"
     fn close(dir: u64) = "sweep_close"

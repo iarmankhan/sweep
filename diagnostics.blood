@@ -55,11 +55,69 @@ priv fn sustained_cpu(first: Vec<u64>, second: Vec<u64>) -> str {
     result
 }
 
+priv fn disk_critical(used: f64, free: u64) -> bool {
+    used >= 90.0 && free < 30000000000
+}
+
+priv fn battery_service(condition: str) -> bool {
+    match folded(condition.trim()) {
+        "check battery" | "permanent battery failure" | "service recommended" |
+        "service battery" | "replace soon" | "replace now" => true,
+        _ => false,
+    }
+}
+
+// Process names are already restricted to short ASCII labels by status.c.
+// Do not blame an app when the process list is incomplete or from an older poll.
+priv fn contributor(m: Metrics, partial: bool, cpu: bool) -> str {
+    if partial || m.process_stale || m.process_collected_at.is_empty() { return "" }
+    let peak = 0.0
+    let name = ""
+    for row in m.top_processes {
+        let amount = if cpu { row.cpu } else { row.memory }
+        if amount > peak { peak = amount; name = row.name.clone() }
+    }
+    if cpu && peak < 50.0 { return "" }
+    if name.len() > 18 { return "${name[..17]}…" }
+    name
+}
+
+// Match Mole's statusDiagnosisLine priority. SMART covers every displayed
+// volume, while low-space warnings prefer the startup disk when present.
+priv fn status_diagnosis(m: Metrics, partial: bool) -> str {
+    if disk_failure(m.disks) { return "SMART failing, back up now" }
+    if m.cpu.usage > 85.0 {
+        let name = contributor(m, partial, true)
+        return if name.is_empty() { "CPU load high" } else { "${name} high CPU" }
+    }
+    if m.memory.pressure == "warn" || m.memory.pressure == "critical" || m.memory.used_percent > 88.0 {
+        let name = contributor(m, partial, false)
+        return if name.is_empty() { "Memory pressure high" } else { "${name} memory pressure" }
+    }
+    if !m.disks.is_empty() {
+        let root = for i in 0..m.disks.len() { if m.disks[i].mount == "/" { break i } } else { 0u64 }
+        let disk = m.disks[root]
+        let free = delta(disk.total, disk.used)
+        if disk_critical(disk.used_percent, free) { return "Disk low, ${display_size(free)} free" }
+    }
+    for battery in m.batteries {
+        if battery_service(battery.health) { return "Battery condition · ${battery.health.trim()}" }
+        if battery.capacity > 0 && battery.capacity < 80 { return "Battery health low" }
+        if battery.cycle_count > 1000 { return "Battery cycles high" }
+    }
+    if m.thermal.cpu_temp > 65.0 { return "CPU temperature high" }
+    if m.disk_io is .Some(io) {
+        if io.read_rate + io.write_rate > 150.0 { return "Disk I/O busy" }
+    }
+    if m.health_score_msg.contains(":") { return m.health_score_msg.clone() }
+    "All clear"
+}
+
 priv fn resource_warnings(level: u64, available: f64, used: f64, free: u64) -> str {
     let result = ""
     // macOS may keep swap allocated long after pressure subsides.
     if level == 2 || level == 4 || available < 15.0 { result.push("  Memory is tight\n") }
-    if used >= 90.0 && free < 30000000000 { result.push("  Disk almost full · ${display_size(free)} available\n") }
+    if disk_critical(used, free) { result.push("  Disk almost full · ${display_size(free)} available\n") }
     result
 }
 

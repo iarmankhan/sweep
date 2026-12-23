@@ -5,7 +5,10 @@ namespace sweep
 // review hint. Never add these paths to Report.items or reclaimable bytes.
 priv fn state_identifier(name: str) -> str {
     if !name.ends_with(".savedState") { return "" }
-    let id = folded(name[..name.len()-11])
+    review_identifier(folded(name[..name.len()-11]))
+}
+
+priv fn review_identifier(id: str) -> str {
     let info = AppInfo {}
     app_field(mut info, "CFBundleIdentifier", id)
     if info.id.is_empty() || id.starts_with("com.apple.") || clean_cache_protected(id) { return "" }
@@ -15,7 +18,7 @@ priv fn state_identifier(name: str) -> str {
                 "enpass", "ssh", "gpg", "gnupg", "wallet", "vault"] {
         if id.contains(key) { return "" }
     }
-    id
+    id.clone()
 }
 
 @derive(Copy)
@@ -133,4 +136,66 @@ priv fn show_orphan_review(paths: Vec<str>) needs { std.sys.Stdio } fails { std.
     if paths.is_empty() { return }
     std.sys.Stdio.write_out("Saved state inactive for 30 days with no matching app in standard folders.\nReview only. These folders may contain unsaved work and will be kept.\n")?
     for path in paths { std.sys.Stdio.write_out("  ${terminal_path(path)}\n")? }
+}
+
+// Mole's product-name templates are review hints, never evidence for a move.
+// Suppress shared runtimes and generic names, even with one local installation.
+priv fn shared_product(name: str) -> bool {
+    match folded(name) {
+        "music" | "notes" | "photos" | "finder" | "safari" | "preview" | "calendar" | "contacts" |
+        "messages" | "reminders" | "clock" | "weather" | "stocks" | "books" | "news" | "podcasts" |
+        "voice" | "files" | "store" | "system" | "helper" | "agent" | "daemon" | "service" |
+        "update" | "sync" | "backup" | "cloud" | "manager" | "monitor" | "server" | "client" |
+        "worker" | "runner" | "launcher" | "driver" | "plugin" | "extension" | "widget" |
+        "utility" | "electron" => true,
+        _ => false,
+    }
+}
+
+priv fn product_review(app: AppListing, owners: Map<str, str>, mut candidates: Vec<str>) {
+    let name = app.name
+    if name.len() < 3 || name.starts_with(".") || name.contains("\\") || shared_product(name) ||
+       (owners.lookup(folded(name)) ?? "") != app.path { return }
+    for template in ["Preferences/@", "Services/@.workflow", "QuickLook/@.qlgenerator", "Internet Plug-Ins/@.plugin",
+        "Audio/Plug-Ins/Components/@.component", "Audio/Plug-Ins/VST/@.vst", "Audio/Plug-Ins/VST3/@.vst3",
+        "Audio/Plug-Ins/Digidesign/@.dpm", "PreferencePanes/@.prefPane", "Input Methods/@.app",
+        "Screen Savers/@.saver", "Frameworks/@.framework", "Contextual Menu Items/@.plugin",
+        "Spotlight/@.mdimporter", "ColorPickers/@.colorPicker", "Workflows/@.workflow",
+        "Address Book Plug-Ins/@.bundle", "Accessibility/@.bundle", "Mail/Bundles/@.mailbundle",
+        "Caches/SentryCrash/@", "Caches/KSCrash/@"] {
+        candidates.push(template.replace("@", name))
+    }
+    for variant in [name.replace(" ", "-"), name.replace(" ", "")] {
+        let lower = folded(variant)
+        if lower.len() < 3 || shared_product(lower) || (owners.lookup(lower) ?? "") != app.path { continue }
+        for key in [variant.clone(), lower.clone()] {
+            let path = "Caches/${key}-updater"
+            if !candidates.contains(path) {
+                candidates.push(path.clone())
+                candidates.push("Application Support/${path}")
+            }
+        }
+    }
+}
+
+// Associate only diagnostic filenames, without opening crash reports. A
+// renamed app may have a different executable; Electron itself is shared.
+priv fn remember_diagnostics(mut prefixes: Map<str, str>, path: str, name: str, exe: str) {
+    let prefix = if exe.is_empty() || folded(exe) == "electron" { name.replace(" ", "") } else { exe.clone() }
+    if prefix.len() < 3 || prefix.starts_with(".") || shared_product(prefix) { return }
+    remember_link(mut prefixes, prefix, path)
+    if !prefix.ends_with(" Helper") { remember_link(mut prefixes, "${prefix} Helper", path) }
+}
+
+priv fn diagnostic_owner(name: str, prefixes: Map<str, str>) -> str {
+    if !name.ends_with(".ips") && !name.ends_with(".crash") && !name.ends_with(".spin") && !name.ends_with(".diag") { return "" }
+    let owner = ""
+    for i in 0..name.len() {
+        let ch = name.byte(i)
+        if ch != 46 && ch != 95 && ch != 45 { continue }
+        let .Some(match_path) = prefixes.lookup(name[..i]) else { continue }
+        if match_path.is_empty() || (!owner.is_empty() && owner != match_path) { return "" }
+        owner = match_path.clone()
+    }
+    owner
 }

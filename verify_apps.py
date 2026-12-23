@@ -27,6 +27,7 @@ def verify(home):
         (contents / "Info.plist").write_bytes(plistlib.dumps({
             "CFBundleIdentifier": ident,
             "CFBundleDisplayName": name,
+            "CFBundleExecutable": "Electron" if folder == app else "BetaRuntime",
             "CFBundleName": "Ignored",
             "Helper": {"CFBundleIdentifier": "org.invalid.nested"},
         }, fmt=fmt))
@@ -48,9 +49,18 @@ def verify(home):
         data / "Containers/org.demo.fixture.share",
         data / "Caches/org.demo.fixture.ShipIt",
         data / "Caches/com.crashlytics.data/org.demo.fixture",
+        data / "Services/Fixture & Co.workflow",
+        data / "QuickLook/Fixture & Co.qlgenerator",
+        data / "Audio/Plug-Ins/VST3/Fixture & Co.vst3",
+        data / "Frameworks/Fixture & Co.framework",
+        data / "Caches/SentryCrash/Fixture & Co",
+        data / "Caches/fixture-&-co-updater",
+        data / "Application Support/Caches/Fixture&Co-updater",
+        data / "Logs/DiagnosticReports/Fixture&Co-2026.ips",
+        data / "Logs/DiagnosticReports/Fixture&Co Helper_13.crash",
     ]
     for item in review:
-        if item.suffix in (".plist", ".binarycookies"):
+        if item.suffix in (".plist", ".binarycookies", ".ips", ".crash"):
             item.parent.mkdir(parents=True, exist_ok=True)
             item.touch()
         else:
@@ -62,6 +72,15 @@ def verify(home):
     (data / "Group Containers/group.org.demo.fixture.link").symlink_to(support)
     (data / "Preferences/ByHost/org.demo.fixturehelper.plist").touch()
     (data / "Application Support/org.demo.fixture.other").mkdir()
+    (data / "Services/Fixture & Co Plus.workflow").mkdir()
+    (data / "QuickLook/Fixture & Co Extra.qlgenerator").mkdir()
+    (data / "Spotlight").mkdir()
+    (data / "Spotlight/Fixture & Co.mdimporter").symlink_to(support)
+    reports = data / "Logs/DiagnosticReports"
+    for leaf in ("Fixture&CoSibling-1.crash", "Fixture&Co-2026.txt", "Electron-2026.ips",
+                 "BetaRuntime-2026.spin"):
+        (reports / leaf).touch()
+    (reports / "Fixture&Co-linked.ips").symlink_to(prefs)
     (data / "Containers/org.demo.fixture").symlink_to(support)
     (apps / "Alias.app").symlink_to(app)
 
@@ -118,6 +137,9 @@ def verify(home):
     [full] = invoke(app, "--with-data", "--dry-run", "--json")
     assert full["disposable"] == [str(cache)] and full["personal"] == [str(prefs)], full
     assert set(full["review_only"]) == set(map(str, review + [support, data / "Caches/fixture_&_co"])), full
+    [beta] = invoke(sibling, "--with-data", "--dry-run", "--json")
+    assert str(reports / "BetaRuntime-2026.spin") in beta["review_only"], beta
+    assert str(reports / "Electron-2026.ips") not in beta["review_only"], beta
     [preview] = invoke(app, "--permanent", "-n", "--json")
     assert not preview["disposable"] and not preview["personal"]
     assert subprocess.run([BIN, "uninstall", app, "--permanent", "--with-data", "-n", "--json"],

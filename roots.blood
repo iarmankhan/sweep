@@ -29,7 +29,24 @@ priv fn configured_paths(base: str, protected_list: bool) -> Option<Vec<str>> ne
     parse_paths(base, false, imported.text)
 }
 
+// An imported Mole template with no active paths requests only the default
+// roots. A missing file also enables first-run discovery. Keep the distinction
+// out of mutation paths, which still require a nonempty, strict configuration.
+priv struct PreviewRoots { configured: bool, paths: Vec<str> }
+
+priv fn preview_roots(base: str) -> Option<PreviewRoots> needs { Directory } {
+    let .Some(local) = setting(base, "sweep", 0) else { return .None }
+    let source: Option<Setting> = if local.text.is_empty() { setting(base, "mole", 0) } else { .Some(local) }
+    let .Some(config) = source else { return .None }
+    let .Some(paths) = read_paths(base, false, config.text, true) else { return .None }
+    .Some(PreviewRoots { configured: config.present, paths: move paths })
+}
+
 priv fn parse_paths(base: str, protected_list: bool, contents: str) -> Option<Vec<str>> {
+    read_paths(base, protected_list, contents, false)
+}
+
+priv fn read_paths(base: str, protected_list: bool, contents: str, preview: bool) -> Option<Vec<str>> {
     let roots: Vec<str> = []
     for line in contents.lines() {
         let path = line.trim()
@@ -54,6 +71,11 @@ priv fn parse_paths(base: str, protected_list: bool, contents: str) -> Option<Ve
             roots.push(expanded)
             continue
         }
+        if preview {
+            let end = expanded.len()
+            while end > 1 && expanded[..end].ends_with("/") { end -= 1 }
+            if end < expanded.len() { expanded = expanded[..end].clone() }
+        }
         if !physical(expanded) || !expanded.starts_with(join(base, "")) || roots.len() >= 256 { return .None }
         let relative = folded(expanded[base.len() + 1..])
         if relative == "library" || relative.starts_with("library/cloudstorage") ||
@@ -66,7 +88,7 @@ priv fn parse_paths(base: str, protected_list: bool, contents: str) -> Option<Ve
         if duplicate { continue }
         roots.push(expanded)
     }
-    if !protected_list && roots.is_empty() { return .None }
+    if !protected_list && !preview && roots.is_empty() { return .None }
     .Some(roots)
 }
 
@@ -105,8 +127,9 @@ priv fn project_container(parent: u64, name: str, device: u64, deadline: u64, ne
         }
         if leaf == ".git" { return .Some(true) }
         if meta[0] == 1 {
+            // Mole probes PROJECT_INDICATORS here. Monorepo-only markers
+            // determine project ownership later, never the discovery scope.
             match leaf {
-                "lerna.json" | "pnpm-workspace.yaml" | "nx.json" | "rush.json" |
                 "package.json" | "Cargo.toml" | "go.mod" | "pyproject.toml" | "requirements.txt" |
                 "pom.xml" | "build.gradle" | "terragrunt.hcl" | "Gemfile" | "composer.json" |
                 "pubspec.yaml" | "Package.swift" | "Makefile" | "build.zig" | "build.zig.zon" => { return .Some(true) },
@@ -169,16 +192,27 @@ priv fn discover_roots(base: str, defaults: Vec<str>) -> Option<Vec<str>> needs 
 }
 
 priv fn locations(mode: str, base: str, unattended: bool) -> Option<Vec<str>> needs { Directory } {
+    inventory_locations(mode, base, unattended, false)
+}
+
+priv fn inventory_locations(mode: str, base: str, unattended: bool, preview: bool) -> Option<Vec<str>> needs { Directory } {
     let paths: Vec<str> = []
     if mode == "purge" {
-        let .Some(custom) = configured_paths(base, false) else { return .None }
-        if !custom.is_empty() { return .Some(custom) }
+        let discover = !unattended
+        if preview {
+            let .Some(custom) = preview_roots(base) else { return .None }
+            if !custom.paths.is_empty() { return .Some(custom.paths.clone()) }
+            if custom.configured { discover = false }
+        } else {
+            let .Some(custom) = configured_paths(base, false) else { return .None }
+            if !custom.is_empty() { return .Some(custom) }
+        }
         for name in ["www", "dev", "Projects", "GitHub", "Code", "Workspace", "Repos", "Development",
                      "Developer", ".codex/worktrees", ".claude/worktrees", ".t3/worktrees"] {
             paths.push(join(base, name))
         }
         // Never expand unattended cleanup onto an automatically inferred root.
-        if !unattended { return discover_roots(base, paths) }
+        if discover { return discover_roots(base, paths) }
     } else if mode == "installer" {
         for name in ["Downloads", "Desktop", "Documents", "Public", "Library/Downloads", "Library/Caches/Homebrew",
                      "Library/Mobile Documents/com~apple~CloudDocs/Downloads",

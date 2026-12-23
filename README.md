@@ -48,6 +48,10 @@ To build from source, install [Blood](https://blood-lang.org/) 0.0.19 and a C co
 
 [Watch the 16-second demo](https://github.com/iarmankhan/sweep/releases/download/v0.2.0/sweep-recovery.mp4) or run `python3 scripts/demo.py` from this checkout. The script creates a temporary Git repository and a sparse sample file, previews and applies quarantine, then restores the directory and checks the file identity. It uses a temporary HOME. The video replays the output with simulated typing and abbreviates the receipt path as `$receipt`.
 
+## Development builds
+
+[Changes since RC 7](docs/compatibility.md#changes-after-rc-9) include installer selection, analyzer Trash moves, multi-volume status, additional cleanup and uninstall previews, and dashboard diagnostics. The [Linux development samples](benchmarks/rc10-linux-x86_64.csv) measure project discovery and analysis. The Apple silicon numbers above are from RC 7.
+
 ## New in RC 7
 
 RC 7 adds multi-select in the analyzer and uninstaller, process rankings, SMART readings, maintenance diagnostics and additional project cleanup rules. [See the migration guide](docs/compatibility.md#changes-since-rc-6) for the new controls, logging and JSON changes.
@@ -142,6 +146,12 @@ git clone https://github.com/tw93/Mole.git reference
 git -C reference checkout --detach e1180cc9e61de3461f4179e51d8da640848784bc
 scripts/verify-mole.sh reference  # requires bats-core
 python3 benchmark.py --mole reference > samples.csv
+# On macOS with the Go toolchain requested by reference/go.mod
+if [ "$(uname)" = Darwin ]; then
+  (cd reference && go build -mod=readonly -o ../.blood/analyze-go ./cmd/analyze)
+  python3 verify.py .blood/analyze-go
+  python3 benchmark.py --mole reference --analyzer .blood/analyze-go > comparison.csv
+fi
 ```
 
 The integration checks use temporary projects and compare file contents and metadata before and after scanning. The benchmark checks the exact candidate paths against the upstream shell function on each run. It independently checks all three Sweep modes against known byte counts. Omit `--mole reference` to benchmark Sweep alone.

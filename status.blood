@@ -92,9 +92,9 @@ priv fn smart_status(raw: str) -> str {
 priv fn dashboard(m: Metrics, screen: i32, partial: bool) -> str {
     let color = screen == 2 || screen == 4
     let title = if color { "\x1b[1;38;5;203m◆  SWEEP\x1b[0m" } else { "SWEEP" }
-    let warning = if disk_failure(m.disks) { "\nSMART Failing · Back up now" } else { "" }
+    let diagnosis = status_diagnosis(m, partial)
     if screen < 3 {
-        return "${title}  /  ${m.health_score}/100\nCPU     ${m.cpu.usage.to_u64()}%\nMemory  ${m.memory.used_percent.to_u64()}%\nDisk    ${m.disks[0].used_percent.to_u64()}%${warning}\nEnter to exit"
+        return "${title}  /  ${m.health_score}/100\n${diagnosis}\nCPU     ${m.cpu.usage.to_u64()}%\nMemory  ${m.memory.used_percent.to_u64()}%\nDisk    ${m.disks[0].used_percent.to_u64()}%\nEnter to exit"
     }
     let used = display_size(m.memory.used)
     let ram = display_size(m.memory.total)
@@ -126,7 +126,8 @@ priv fn dashboard(m: Metrics, screen: i32, partial: bool) -> str {
         let volume = m.disks[i]
         extra.push("\n${volume.device}  ${volume.used_percent.to_u64()}% used   ${display_size(volume.total-volume.used)} available")
     }
-    "${title}   ${name}   up ${m.uptime}\n\nCPU     ${cpu}   ${m.cpu.logical_cpu} logical CPUs${graphics}\nMemory  ${mem}   ${used} / ${ram}${pressure}\nDisk    ${disk}   ${free} available${extra}${warning}\n${throughput}${traffic}${power}${process_card(m.top_processes, partial)}\n\nHealth  ${m.health_score}/100    ${m.health_score_msg}\n\nEnter to exit"
+    let detail = if diagnosis == m.health_score_msg { "" } else { "    ${m.health_score_msg}" }
+    "${title}   ${name}   up ${m.uptime}\n${diagnosis}\nCPU     ${cpu}   ${m.cpu.logical_cpu} logical CPUs${graphics}\nMemory  ${mem}   ${used} / ${ram}${pressure}\nDisk    ${disk}   ${free} available${extra}\n${throughput}${traffic}${power}${process_card(m.top_processes, partial)}\n\nHealth  ${m.health_score}/100${detail}\n\nEnter to exit"
 }
 
 priv fn delta(now: u64, before: u64) -> u64 {
@@ -194,7 +195,7 @@ priv fn health(cpu: f64, ram: f64, pressure: str, disk: f64, free: u64, io: f64,
     if pressure == "warn" { score -= 5.0; issues.push("Memory Pressure") }
     if pressure == "critical" { score -= 15.0; issues.push("Critical Memory") }
     score -= load_penalty(disk, 80.0, 93.0, 20.0)
-    if disk >= 90.0 && free < 30000000000 { issues.push("Disk Almost Full") }
+    if disk_critical(disk, free) { issues.push("Disk Almost Full") }
     if smart == "failing" {
         if score > 44.0 { score = 44.0 }
         issues.push("Disk SMART Failing")
@@ -203,12 +204,7 @@ priv fn health(cpu: f64, ram: f64, pressure: str, disk: f64, free: u64, io: f64,
     else if io > 50.0 { score -= 10.0 * (io - 50.0) / 100.0 }
     let wear = 0u64
     for battery in batteries {
-        let service = match folded(battery.health.trim()) {
-            "check battery" | "permanent battery failure" | "service recommended" |
-            "service battery" | "replace soon" | "replace now" => true,
-            _ => false,
-        }
-        if service || (battery.capacity > 0 && battery.capacity < 60) { wear = 5; break }
+        if battery_service(battery.health) || (battery.capacity > 0 && battery.capacity < 60) { wear = 5; break }
         if battery.cycle_count > 1000 || (battery.capacity > 0 && battery.capacity < 80) { wear = 2 }
     }
     if wear == 5 { issues.push("Battery Service Soon") }
@@ -402,4 +398,37 @@ priv fn trash_sample(now: u64) -> TrashSample needs { Directory, std.sys.Env } {
     let _ = analysis_walk(dir, path, device, 0, false, mut scan, mut report)
     TrashSample { bytes: scan.measured, approx: report.errors != 0,
         refresh: now + (if report.errors != 0 { 30000u64 } else { 5000u64 }) }
+}
+
+// Adapted from Mole cmd/status/view_test.go, TestStatusDiagnosisLine*.
+test "dashboard prioritizes failing SMART and attributes load only from current complete samples" {
+    let m = Metrics {
+        path: "/", capacity: 100, available: 70, collected_at: "", host: "fixture", uptime: "", uptime_seconds: 0,
+        platform: "", procs: 2, cpu: CpuInfo { usage: 95.0, logical_cpu: 2, core_count: 2, p_core_count: 0,
+            e_core_count: 0, per_core: [], per_core_estimated: false, load1: 0.0, load5: 0.0, load15: 0.0 },
+        memory: MemoryInfo { used: 86, total: 100, available: 14, used_percent: 86.0,
+            swap_used: 0, swap_total: 0, cached: 0, pressure: "warn" },
+        disks: [DiskInfo { path: "/", mount: "/", device: "", fstype: "", external: false, total: 100,
+            used: 30, used_percent: 30.0, smart_status: "failing" }],
+        hardware: HardwareInfo { model: "", cpu_model: "", total_ram: "", disk_size: "", os_version: "" },
+        gpu: [], batteries: [], thermal: ThermalInfo { battery_temp: 0.0, system_power: 0.0, adapter_power: 0.0, battery_power: 0.0 },
+        network: [], network_history: TrafficHistory {}, health_score: 100, health_score_msg: "Excellent",
+        top_processes: [ProcessInfo { pid: 1, ppid: 0, name: "Chrome", cpu: 12.0, memory: 31.0, memory_bytes: 31 },
+                        ProcessInfo { pid: 2, ppid: 0, name: "Xcode", cpu: 82.0, memory: 2.0, memory_bytes: 2 }],
+        process_collected_at: "current", process_stale: false, zombie_count: .None, zombie_parents: [],
+        zombie_parents_complete: true, trash_size: 0, trash_approx: false,
+        proxy: ProxyStatus { enabled: false, type: "", host: "" }, disk_io: .None,
+    }
+    assert dashboard(m, 1, false).contains("SMART failing, back up now")
+    m.disks[0].smart_status = "verified"
+    assert dashboard(m, 3, false).contains("Xcode high CPU")
+    assert status_diagnosis(m, true) == "CPU load high"
+    m.process_stale = true
+    assert status_diagnosis(m, false) == "CPU load high"
+    m.cpu.usage = 20.0
+    assert status_diagnosis(m, false) == "Memory pressure high"
+    m.process_stale = false
+    assert status_diagnosis(m, false) == "Chrome memory pressure"
+    m.memory.pressure = "normal"
+    assert status_diagnosis(m, false) == "All clear"
 }

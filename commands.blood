@@ -132,7 +132,7 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, Direc
     if command == "version" {
         if count > 0 || opts.preview || opts.json { return usage_error("unexpected version argument") }
         let install = if brew_prefix().is_none() { "Manual" } else { "Homebrew" }
-        std.sys.Stdio.write_out("sweep 0.3.0-rc.9\nMole version target: 1.78.0 (partial compatibility)\nInstall: ${install}\n")?
+        std.sys.Stdio.write_out("sweep 0.3.0-rc.10\nMole version target: 1.78.0 (partial compatibility)\nInstall: ${install}\n")?
         return 0
     }
     if Directory.cwd_valid() == 0 { return refuse("Cannot access the current directory. Run cd ~ and retry") }

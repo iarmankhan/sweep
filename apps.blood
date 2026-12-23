@@ -4,7 +4,7 @@ namespace sweep
 @derive(std.Json)
 priv struct AppListing { name: str, path: str, uninstall_name: str, size: str, source: str, bundle_id: str }
 
-priv struct AppInfo { name: str = "", id: str = "", container_id: str = "" }
+priv struct AppInfo { name: str = "", id: str = "", container_id: str = "", executable: str = "" }
 
 priv fn app_field(mut info: AppInfo, key: str, value: str) {
     if value.is_empty() || value.len() > 255 || value.contains("/") || value == "." || value == ".." { return }
@@ -16,6 +16,8 @@ priv fn app_field(mut info: AppInfo, key: str, value: str) {
                 !(ch >= '0' && ch <= '9') && ch != '-' && ch != '.' && ch != '_' { return }
         }
         info.id = value.clone()
+    } else if key == "CFBundleExecutable" {
+        info.executable = value.clone()
     } else if key == "MCMMetadataIdentifier" {
         info.container_id = value.clone()
     } else if key == "CFBundleDisplayName" || (key == "CFBundleName" && info.name.is_empty()) {
@@ -118,7 +120,7 @@ priv fn binary_app(data: [u8]) -> AppInfo {
     for i in 0..dict.count {
         let slot = dict.start + i * table.refs
         let key = plist_string(data, table, slot)
-        if key == "CFBundleIdentifier" || key == "MCMMetadataIdentifier" || key == "CFBundleDisplayName" || key == "CFBundleName" {
+        if key == "CFBundleIdentifier" || key == "CFBundleExecutable" || key == "MCMMetadataIdentifier" || key == "CFBundleDisplayName" || key == "CFBundleName" {
             app_field(mut info, key, plist_string(data, table, slot + dict.count * table.refs))
         }
     }
@@ -185,7 +187,7 @@ priv fn app_filename(path: str) -> str {
     if suffix_matches(file, ".app") { file[..file.len() - 4].clone() } else { file }
 }
 
-priv fn app_inventory(report: Report) -> Vec<AppListing> needs { Directory, std.sys.Env } {
+priv fn app_inventory(report: Report, opts: Options, mut prefixes: Map<str, str>) -> Vec<AppListing> needs { Directory, std.sys.Env } {
     let links = Map.new<str, str>()
     let prefix = try { std.os.env("HOMEBREW_PREFIX")? } catch { std.NotFound { .. } => "/opt/homebrew", }
     if physical(prefix) {
@@ -193,11 +195,13 @@ priv fn app_inventory(report: Report) -> Vec<AppListing> needs { Directory, std.
         if room != 0 { cask_links(room, 0, "", mut links); Directory.close(room) }
     }
     let apps: Vec<AppListing> = []
+    let diagnostics = opts.preview && opts.with_data && !opts.list && !opts.permanent && report.items.len() <= 4096
     let buf = std.bytes.Bytes.zeroed(262144)
     for item in report.items {
         let info = app_info(item.path, mut buf)
         let file = app_filename(item.path)
         let name = if info.name.is_empty() || info.name == "<invalid>" { file.clone() } else { info.name.clone() }
+        if diagnostics { remember_diagnostics(mut prefixes, item.path, name, info.executable) }
         let cask = links.lookup(item.path) ?? ""
         apps.push(AppListing { name: name.clone(), path: item.path.clone(),
             uninstall_name: if cask.is_empty() { name.clone() } else { cask.clone() },
@@ -394,7 +398,7 @@ priv fn helper_ids(app: AppListing, owners: Map<str, str>) -> Vec<str> needs { D
 // These namespaces can be shared by multiple apps. Enumerate their immediate
 // children once per preview, without sizing files or following links.
 priv struct AppHint { folder: str, name: str, owner: str = "" }
-priv fn app_hints(base: str) -> Vec<AppHint> needs { Directory } {
+priv fn app_hints(base: str, prefixes: Map<str, str>) -> Vec<AppHint> needs { Directory } {
     let hints: Vec<AppHint> = []
     let plist = std.bytes.Bytes.zeroed(262144)
     let containers = 256u64
@@ -402,21 +406,26 @@ priv fn app_hints(base: str) -> Vec<AppHint> needs { Directory } {
     let meta: Vec<u64> = [0,0]
     let budget = 20000u64
     for folder in ["Preferences/ByHost", "Group Containers", "Application Scripts", "Containers",
-                   "Application Support/FileProvider"] {
+                   "Application Support/FileProvider", "Logs/DiagnosticReports"] {
         let dir = Directory.open(0, join(base, "Library/${folder}"))
         if dir == 0 { continue }
         defer Directory.close(dir)
+        let diagnostics = folder == "Logs/DiagnosticReports"
+        let files = diagnostics || folder == "Preferences/ByHost"
         loop {
             if budget == 0 { return hints }
             budget -= 1
             let n = Directory.next(dir, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, 2))
             if n == 0 || n == -2 { break }
-            if n < 0 || meta[0] != (if folder == "Preferences/ByHost" { 1 } else { 2 }) { continue }
+            if n < 0 || meta[0] != (if files { 1 } else { 2 }) { continue }
             let name = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
                 std.Malformed { .. } => { continue },
             }
             if name.starts_with(".") { continue }
-            if folder == "Containers" && uuid_leaf(name) {
+            if diagnostics {
+                let owner = diagnostic_owner(name, prefixes)
+                if !owner.is_empty() { hints.push(AppHint { folder: folder.clone(), name: name.clone(), owner: owner.clone() }) }
+            } else if folder == "Containers" && uuid_leaf(name) {
                 if containers == 0 { continue }
                 containers -= 1
                 let owner = container_id(dir, name, mut plist)
@@ -441,6 +450,7 @@ priv fn app_review(base: str, app: AppListing, owners: Map<str, str>, hints: Vec
         "Caches/com.crashlytics.data/${id}", "Caches/com.apple.nsurlsessiond/Downloads/${id}",
         "Application Support/com.bugsnag.Bugsnag/${id}",
     ]
+    product_review(app, owners, mut candidates)
     for suffix in ["sfl2", "sfl3", "sfl4"] {
         candidates.push("Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/${id}.${suffix}")
     }
@@ -463,10 +473,12 @@ priv fn app_review(base: str, app: AppListing, owners: Map<str, str>, hints: Vec
             other_ids.push(".${key}.")
         }
     }
+    let generated = candidates.len()
     for hint in hints {
         let name = hint.name
         if !hint.owner.is_empty() {
-            if hint.owner == id { candidates.push("${hint.folder}/${name}") }
+            let matched = if hint.folder == "Logs/DiagnosticReports" { hint.owner == app.path } else { hint.owner == id }
+            if matched { candidates.push("${hint.folder}/${name}") }
             continue
         }
         if hint.folder == "Preferences/ByHost" {
@@ -482,7 +494,8 @@ priv fn app_review(base: str, app: AppListing, owners: Map<str, str>, hints: Vec
     }
     let paths: Vec<str> = []
     let meta: Vec<u64> = [0,0,0]
-    for relative in candidates {
+    for index in 0..candidates.len() {
+        let relative = candidates[index]
         let name = basename(relative)
         if owners.lookup(folded(name)) is .Some(owner) { if owner != app.path { continue } }
         let path = join(base, "Library/${relative}")
@@ -490,7 +503,10 @@ priv fn app_review(base: str, app: AppListing, owners: Map<str, str>, hints: Vec
         if parent == 0 { continue }
         defer Directory.close(parent)
         if Directory.app_entry(parent, name, mut meta.items.slice_mut(0, 3)) == 0 { continue }
-        if seen.insert("${meta[0]}:${meta[1]}") { paths.push(path.clone()) }
+        if seen.insert("${meta[0]}:${meta[1]}") {
+            if index < generated { paths.push(join(path[..path.len()-name.len()-1], preview_spelling(parent, name, meta))) }
+            else { paths.push(path.clone()) }
+        }
     }
     paths.sort_by { (a: str, b: str) -> Ordering => a.cmp(b) }
     paths
@@ -615,26 +631,26 @@ priv fn app_table(rows: Vec<AppListing>) needs { std.sys.Stdio } fails { std.sys
     std.sys.Stdio.write_out("For a name several apps share, run mo uninstall without a name and choose one.\n\n")?
 }
 
-priv fn app_preview(report: Report, apps: Vec<AppListing>, chosen: Vec<u64>, list: bool, json: bool, with_data: bool, permanent: bool) -> u8 needs { Directory, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn app_preview(report: Report, apps: Vec<AppListing>, chosen: Vec<u64>, opts: Options, prefixes: Map<str, str>) -> u8 needs { Directory, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     let .Some(base) = home_path() else { return usage_error("invalid HOME") }
-    if list {
+    if opts.list {
         let rows: Vec<AppListing> = []
         for i in chosen { rows.push(apps[i].clone()) }
-        if json || Directory.terminal() == 0 { std.sys.Stdio.write_out("${std.json.encode(rows)}\n")? }
+        if opts.json || Directory.terminal() == 0 { std.sys.Stdio.write_out("${std.json.encode(rows)}\n")? }
         else { app_table(rows)? }
     } else {
         let owners = app_owners(apps)
-        let hints: Vec<AppHint> = if with_data && !permanent { app_hints(base) } else { [] }
+        let hints: Vec<AppHint> = if opts.with_data && !opts.permanent { app_hints(base, prefixes) } else { [] }
         let rows: Vec<AppPreview> = []
         for i in chosen {
-            if permanent {
+            if opts.permanent {
                 if apps[i].path != join(join(base, "Applications"), basename(apps[i].path)) {
                     return refuse("permanent removal is limited to ~/Applications")
                 }
                 rows.push(AppPreview { app: apps[i].clone(), disposable: [], personal: [] })
-            } else { rows.push(related_paths(base, apps[i], owners, with_data, false, hints)) }
+            } else { rows.push(related_paths(base, apps[i], owners, opts.with_data, false, hints)) }
         }
-        if json { std.sys.Stdio.write_out("${std.json.encode(rows)}\n")? }
+        if opts.json { std.sys.Stdio.write_out("${std.json.encode(rows)}\n")? }
         else {
             std.sys.Stdio.write_out("Preview only. No app or related data will be moved.\n")?
             for row in rows {

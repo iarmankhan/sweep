@@ -15,7 +15,11 @@ def check_clean(home):
     caches = home / "Library/Caches"
     logs = home / "Library/Logs"
     support = home / "Library/Application Support"
+    sandbox = home / "Library/Containers/com.example.generic/Data/Library/Caches"
+    group = home / "Library/Group Containers/group.com.example.shared/Library/Caches"
     expected = {
+        sandbox / "cache.bin": 32,
+        group / "nested/payload": 33,
         caches / "Example": 1,
         caches / "Homebrew/downloads": 2,
         logs / "DiagnosticReports/Today.ips": 3,
@@ -49,10 +53,15 @@ def check_clean(home):
         home / ".cache/bazel": 31,
     }
     for path, size in expected.items():
-        put(path if path.suffix == ".ips" else path / "sample", b"x" * size)
+        put(path if path.suffix == ".ips" or path in (sandbox / "cache.bin", group / "nested/payload") else path / "sample", b"x" * size)
     put(home / ".sonar/cache/nested/empty")
 
     for path in [
+        caches / "SiriEntityCache/entities.db", caches / "com.apple.mediaanalysisd/ocr.index",
+        sandbox / "com.apple.e5rt.e5bundlecache/model", group / "session.db-wal",
+        group / "Cookies/index", sandbox / "data.sqlite/store",
+        group / "keep", home / "Library/Containers/com.apple.Safari/Data/Library/Caches/private",
+        home / "Library/Group Containers/group.com.apple.Maps/Caches/state",
         caches / "Homebrew/api/formula_names.txt",
         caches / "com.apple.Spotlight.index/db",
         caches / "pypoetry/virtualenvs/env/bin/python",
@@ -89,6 +98,9 @@ def check_clean(home):
     put(whitelist, b"# mole_whitelist_format=2\nDS_STORE\nFINDER_METADATA\n"
                    b"~/Library/Caches/Keep/private\n$HOME/.npm/_cacache/*\n"
                    b"${HOME}/Library/Caches/KeepPrefix*\n~/.hex/cache/keep\n")
+    (sandbox / "alias").symlink_to(group)
+    with whitelist.open("ab") as rules:
+        rules.write(b"~/Library/Group Containers/group.com.example.shared/Library/Caches/keep\n")
     whitelist.chmod(0o600)
     env = dict(HOME=str(home), CARGO_HOME=str(caches / "MovedRust/tools"))
     before = snapshot(home)

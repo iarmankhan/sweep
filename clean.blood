@@ -5,14 +5,14 @@ namespace sweep
 // credentials or models. Review only the rebuildable leaves under those owners.
 priv fn clean_cache_protected(name: str) -> bool {
     let lower = folded(name)
-    for prefix in ["com.apple.fontregistry", "com.apple.spotlight", "com.apple.finder",
+    for prefix in ["com.apple.mediaanalysisd", "com.apple.fontregistry", "com.apple.spotlight", "com.apple.finder",
                    "cloudkit", "ms-playwright", "camoufox", "cypress", "jetbrains",
                    "com.jetbrains.toolbox", "com.nssurge.surge-mac", "com.dropbox",
                    "com.getdropbox", "com.google.googledrive", "com.microsoft.onedrive"] {
         if lower.starts_with(prefix) { return true }
     }
     match lower {
-        "google" | "microsoft edge" | "firefox" | "bravesoftware" | "chromium" | "com.apple.safari" |
+        "sirientitycache" | "com.apple.e5rt.e5bundlecache" | "google" | "microsoft edge" | "firefox" | "bravesoftware" | "chromium" | "com.apple.safari" |
         "com.ardia.browser" | "dew" | "com.dewbrowser.macos" | "mbx" | "mise" |
         "homebrew" | "typescript" | "deno" | "kitty" | "llama.cpp" | "buzz" |
         "pypoetry" | "org.r-project.r" | "pnpm" | "pdm" | "tealdeer" | "tlrc" |
@@ -175,6 +175,7 @@ priv fn clean_inventory(base: str, protected_paths: Vec<str>, debug: bool) -> Re
                    ["Cache", "Code Cache", "GPUCache", "DawnGraphiteCache", "DawnWebGPUCache"], .All, keep, mut report)
     browser_caches(base, keep, mut report)
     agent_browser_caches(base, keep, mut report)
+    sandbox_preview(base, keep, mut report)
     system_preview(base, keep, mut report)
     report.review_only = orphan_review(base, keep)
     rank(mut report)

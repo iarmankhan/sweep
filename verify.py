@@ -193,6 +193,8 @@ def purge_discovery(home):
     projects = ["dev/a/b/c/d/e", ".claude/worktrees/app", "Client Work/Music", "Solo"]
     ignored = ["dev/a/b/c/d/e/f", "Deep/a/b", "Library/app", "node_modules/pkg",
                ".hidden/app", "OneDrive - Work/app", "Nextcloud/app"]
+    put(home / "Monorepo/pnpm-workspace.yaml")
+    ignored.append("Monorepo/packages/web")
     for path in projects + ignored:
         put(home / path / "package.json", b"{}")
         put(home / path / ".next/data", b"x")
@@ -209,6 +211,24 @@ def purge_discovery(home):
     unattended = subprocess.check_output([BIN, "purge", "-n", "--yes"], env=env, text=True)
     assert "dev/a/b/c/d/e/.next" in unattended and "Client Work" not in unattended and "Solo" not in unattended
     assert snapshot(home) == before
+
+    # An existing Mole template requests only the defaults, even when empty.
+    config = home / ".config/mole/purge_paths"
+    for template in (b"", b"  # edit paths here\n\t\n"):
+        put(config, template)
+        config.chmod(0o600)
+        before = snapshot(home)
+        preview = json.loads(subprocess.check_output([BIN, "purge", "-n", "--json"], env=env))
+        assert {Path(row["path"]) for row in preview["items"]} == {
+            home / "dev/a/b/c/d/e/.next", home / ".claude/worktrees/app/.next"}
+        assert snapshot(home) == before
+
+    config.write_text("~/Client Work//\n~/Client Work\n")
+    paths = subprocess.check_output([BIN, "purge", "--paths", "--json"], env=env)
+    assert json.loads(paths) == [str(home / "Client Work")]
+    config.write_text("~/dev/../Solo/\n")
+    bad = subprocess.run([BIN, "purge", "-n", "--json"], env=env, capture_output=True)
+    assert bad.returncode != 0 and not bad.stdout
 
 
 def purge_build_outputs(home):

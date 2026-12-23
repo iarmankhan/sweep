@@ -18,6 +18,14 @@ After building from source, run these commands from the checkout. The parenthese
 )
 ```
 
+## Changes after RC 9
+
+- `clean -n` lists individual files in recognized third-party sandbox caches and group caches for review. It checks read access before opening containers and skips Apple owners, compiled model caches, database families, cookies and links. The scan stops at one second, 50,000 entries or 5,000 matches. Review-only files may be active and do not count toward eligible space.
+- `uninstall -n --with-data` can show additional plug-ins, Services, Quick Look extensions, frameworks, updater caches and diagnostic reports. Product names and helper executable names are weaker evidence than bundle IDs. Sweep keeps these matches review-only.
+- The status dashboard shows the most urgent detected issue. It attributes high CPU or memory to a process only with a complete current sample.
+
+On Linux x86-64, 12 Blood tests and 112 selected upstream CLI tests passed alongside the integration checks. [132 timing samples](../benchmarks/rc10-linux-x86_64.csv) cover three generated project layouts. These results do not establish macOS performance or full command compatibility.
+
 ## Changes after RC 8
 
 - In the macOS analyzer, mark up to 20 files directly inside Downloads and press Delete to review a Trash move. Only eligible regular non-executable installers, archives and media qualify. Sweep checks for activity, links, protections and identity changes. The move requires typed confirmation. Preview mode disables browser actions.
@@ -91,7 +99,7 @@ The permanent path records the tree before confirmation and moves only that bund
 
 For a default clean scan, `--debug` or `MO_DEBUG=1` appends an inventory summary to `~/Library/Logs/mole/mole_debug_session.log`, including during a dry run. The file is capped at 1 MiB. The summary records user ID, architecture, time and counts without listing scanned filenames. Existing links and shared or group-readable files are refused.
 
-A private regular `~/.config/mole/purge_paths` may contain local paths under HOME, one per line. Absolute paths and `~/` are accepted. Use non-overlapping roots. Avoid cloud-backed or mounted folders. A missing file selects defaults. Empty or malformed files, symlinks, unsupported roots and unsafe permissions stop the scan. Sweep never executes configuration as shell code.
+A private regular `~/.config/mole/purge_paths` may contain local paths under HOME, one per line. Absolute paths and `~/` are accepted. Use non-overlapping roots. Avoid cloud-backed or mounted folders. A missing file selects defaults. For read-only previews an empty or comment-only imported file selects defaults without discovering new roots. Repeated paths and trailing slashes are normalized in previews. Changes require strict configuration. Malformed files, symlinks, unsupported roots and unsafe permissions stop the scan. Sweep never executes configuration as shell code.
 
 Cleanup and quarantine read protection paths from `~/.config/mole/whitelist`. Terminal wildcards and home shortcuts are supported. Other patterns block cleanup. Local protection rules supplement imported rules. Local purge roots override imported roots until cleared. The inventory may show protected items. Set `MOLE_DRY_RUN=1` or use `-n` to preview. A preview never overrides a safety refusal.
 
