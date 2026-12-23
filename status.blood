@@ -38,7 +38,7 @@ priv struct ThermalInfo {
 @derive(Copy, std.Json)
 priv struct Transfer { read_rate: f64, write_rate: f64 }
 @derive(std.Json)
-priv struct Traffic { name: str, rx_rate_mbs: f64, tx_rate_mbs: f64 }
+priv struct Traffic { name: str, ip: str, rx_rate_mbs: f64, tx_rate_mbs: f64 }
 @derive(std.Json)
 priv struct TrafficHistory { rx_history: Vec<f64> = [], tx_history: Vec<f64> = [] }
 @derive(std.Json)
@@ -102,8 +102,8 @@ priv fn dashboard(m: Metrics, screen: i32) -> str {
     }
     let pressure = if m.memory.pressure.is_empty() { "" } else { "   ${m.memory.pressure}" }
     let traffic = if m.network.is_empty() { "" } else {
-        let rx = display_size((m.network[0].rx_rate_mbs * 1048576.0).to_u64())
-        let tx = display_size((m.network[0].tx_rate_mbs * 1048576.0).to_u64())
+        let rx = display_size((m.network_history.rx_history[m.network_history.rx_history.len()-1] * 1048576.0).to_u64())
+        let tx = display_size((m.network_history.tx_history[m.network_history.tx_history.len()-1] * 1048576.0).to_u64())
         "\nNetwork ${rx}/s down   ${tx}/s up"
     }
     let cpu = gauge(m.cpu.usage.to_u64(), color)
@@ -245,6 +245,7 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
         std.sys.Stdio.eprintln("sweep: unable to sample system metrics")
         return 1
     }
+    let previous_links = links()
     let last = Directory.clock_ms()
     let delay: u64 = 30
     loop {
@@ -264,14 +265,10 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
         let disk_used = delta(sizes[0], sizes[1])
         let disk = percent(disk_used, sizes[0])
         let pressure = match v[22] { 1 => "normal", 2 => "warn", 4 => "critical", _ => "", }
-        let network: Vec<Traffic> = []
-        if v[8] == 1 && before[8] == 1 {
-            let rx = rate(v[6], before[6], elapsed)
-            let tx = rate(v[7], before[7], elapsed)
-            append_rate(mut history.rx_history, rx)
-            append_rate(mut history.tx_history, tx)
-            network.push(Traffic { name: "all", rx_rate_mbs: rx, tx_rate_mbs: tx })
-        }
+        let current_links = links()
+        let network = traffic_rows(current_links, previous_links, elapsed, mut history)
+        remember_links(mut current_links, previous_links, elapsed)
+        previous_links = move current_links
         let io: Option<Transfer> = if v[11] != 0 && before[11] == v[11] && v[9] >= before[9] && v[10] >= before[10] {
             .Some(Transfer { read_rate: rate(v[9], before[9], elapsed), write_rate: rate(v[10], before[10], elapsed) })
         } else { .None }

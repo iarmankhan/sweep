@@ -10,11 +10,12 @@
 #include <sys/mount.h>
 #include <mach/mach.h>
 #include <net/if_dl.h>
+#include <net/route.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
 #else
 #define _DEFAULT_SOURCE 1
-#include <linux/if_link.h>
+#include <inttypes.h>
 #include <sys/sysmacros.h>
 #include <sys/utsname.h>
 #include <sys/sysinfo.h>
@@ -24,6 +25,7 @@
 #include <sys/stat.h>
 #include <errno.h>
 #include <ifaddrs.h>
+#include <arpa/inet.h>
 #include <sys/socket.h>
 #include <net/if.h>
 #include <poll.h>
@@ -42,25 +44,123 @@ enum { PHYSICAL = COUNTERS, PERFORMANCE, EFFICIENCY, LOAD_ONE, LOAD_FIVE, LOAD_F
        BAT_DISCHARGE_MW, BAT_CHARGE_MW, SAMPLED_CORES, TICK_HZ, GPU_SEEN, GPU_BUSY, GPU_CORES, GPU_BYTES,
        CORE_BASE = 40, MAX_CORES = 512, EXTENDED = CORE_BASE + 2 * MAX_CORES };
 
-static void network(uint64_t *v) {
-    struct ifaddrs *list = NULL;
-    if (getifaddrs(&list)) return;
-    for (struct ifaddrs *p = list; p; p = p->ifa_next) {
-        if (!p->ifa_addr || !p->ifa_data || (p->ifa_flags & IFF_LOOPBACK)) continue;
+// Look up the IPv4 default locally, without probing a remote host.
 #ifdef __APPLE__
-        if (p->ifa_addr->sa_family != AF_LINK) continue;
-        const struct if_data *stats = p->ifa_data;
-        v[RX] += stats->ifi_ibytes;
-        v[TX] += stats->ifi_obytes;
-#else
-        if (p->ifa_addr->sa_family != AF_PACKET) continue;
-        const struct rtnl_link_stats *stats = p->ifa_data;
-        v[RX] += stats->rx_bytes;
-        v[TX] += stats->tx_bytes;
-#endif
-        v[NET_OK] = 1;
+// Routing messages pack variable-length addresses on four-byte boundaries.
+static int default_mask(const struct rt_msghdr *h, const unsigned char *msg) {
+    if (!(h->rtm_addrs & RTA_NETMASK)) return 1;
+    size_t off = sizeof *h;
+    for (int bit = RTA_DST; bit <= RTA_NETMASK; bit <<= 1) {
+        if (!(h->rtm_addrs & bit)) continue;
+        if (off >= h->rtm_msglen) return 0;
+        size_t len = msg[off];
+        if (len > h->rtm_msglen - off) return 0;
+        if (bit == RTA_NETMASK) {
+            for (size_t i = 4; i < len && i < 8; i++) if (msg[off+i]) return 0;
+            return 1;
+        }
+        off += len ? (len+3) & ~(size_t)3 : 4;
     }
+    return 0;
+}
+#endif
+
+static unsigned default_index(void) {
+#ifdef __APPLE__
+    int mib[] = {CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_DUMP, 0};
+    size_t size = 0;
+    if (sysctl(mib, 6, NULL, &size, NULL, 0) || !size || size > 8388608) return 0;
+    unsigned char *buf = malloc(size);
+    if (!buf) return 0;
+    unsigned index = 0;
+    if (!sysctl(mib, 6, buf, &size, NULL, 0)) {
+        for (size_t pos = 0; size - pos >= sizeof(struct rt_msghdr);) {
+            struct rt_msghdr h;
+            memcpy(&h, buf + pos, sizeof h);
+            if (h.rtm_msglen < sizeof h || h.rtm_msglen > size - pos) break;
+            if ((h.rtm_addrs & RTA_DST) && (h.rtm_flags & RTF_UP) &&
+                !(h.rtm_flags & (RTF_HOST | RTF_IFSCOPE)) &&
+                h.rtm_msglen >= sizeof h + sizeof(struct sockaddr_in)) {
+                struct sockaddr_in dst;
+                memcpy(&dst, buf + pos + sizeof h, sizeof dst);
+                if (dst.sin_family == AF_INET && !dst.sin_addr.s_addr && default_mask(&h, buf + pos)) {
+                    index = h.rtm_index;
+                    break;
+                }
+            }
+            pos += h.rtm_msglen;
+        }
+    }
+    free(buf);
+    return index;
+#else
+    FILE *f = fopen("/proc/net/route", "r");
+    if (!f) return 0;
+    char line[512], name[16];
+    unsigned index = 0, dst, flags, metric, mask, best = UINT32_MAX;
+    while (fgets(line, sizeof line, f)) {
+        if (sscanf(line, "%15s %x %*s %x %*s %*s %u %x", name, &dst, &flags, &metric, &mask) == 5 &&
+            !dst && !mask && (flags & 1) && metric < best) {
+            best = metric;
+            index = if_nametoindex(name);
+        }
+    }
+    fclose(f);
+    return index;
+#endif
+}
+
+// Each row contains an interface name, IPv4 address and three counters.
+int32_t sweep_interfaces(uint64_t *v, size_t count, uint8_t *text, size_t cap) {
+    struct ifaddrs *list = NULL;
+    if (getifaddrs(&list)) return 0;
+    unsigned route = default_index();
+    size_t n = 0;
+    // getifaddrs supplies addresses, but its 32-bit byte counters wrap quickly.
+#ifdef __APPLE__
+    int mib[] = {CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0};
+    size_t len = 0;
+    if (sysctl(mib, 6, NULL, &len, NULL, 0) || !len || len > 8388608) { freeifaddrs(list); return 0; }
+    unsigned char *data = malloc(len);
+    if (!data || sysctl(mib, 6, data, &len, NULL, 0)) { free(data); freeifaddrs(list); return 0; }
+    for (size_t pos = 0; len-pos >= 4 && n < count/3 && n < cap/32;) {
+        uint16_t size;
+        memcpy(&size, data + pos, sizeof size);
+        if (size < 4 || size > len-pos) break;
+        pos += size;
+        if (size < sizeof(struct if_msghdr2) || data[pos-size+3] != RTM_IFINFO2) continue;
+        struct if_msghdr2 h;
+        memcpy(&h, data + pos-size, sizeof h);
+        char name[IF_NAMESIZE];
+        if ((h.ifm_flags & IFF_LOOPBACK) || !if_indextoname(h.ifm_index, name)) continue;
+        v[n*3] = h.ifm_data.ifi_ibytes;
+        v[n*3+1] = h.ifm_data.ifi_obytes;
+#else
+    FILE *dev = fopen("/proc/net/dev", "r");
+    if (!dev) { freeifaddrs(list); return 0; }
+    char line[1024], name[16];
+    while (n < count/3 && n < cap/32 && fgets(line, sizeof line, dev)) {
+        if (sscanf(line, " %15[^:]: %" SCNu64 " %*s %*s %*s %*s %*s %*s %*s %" SCNu64,
+                   name, &v[n*3], &v[n*3+1]) != 3 || !strcmp(name, "lo")) continue;
+#endif
+        v[n*3+2] = route && route == if_nametoindex(name);
+        char *row = (char *)text + 32*n++;
+        snprintf(row, 16, "%s", name);
+        row[16] = 0;
+        for (struct ifaddrs *a = list; a; a = a->ifa_next) {
+            if (!a->ifa_addr || a->ifa_addr->sa_family != AF_INET || strcmp(a->ifa_name, name)) continue;
+            const struct sockaddr_in *addr = (const struct sockaddr_in *)a->ifa_addr;
+            if ((ntohl(addr->sin_addr.s_addr) >> 24) == 127) continue;
+            if (inet_ntop(AF_INET, &addr->sin_addr, row + 16, 16)) break;
+        }
+    }
+#ifdef __APPLE__
+    free(data);
+#else
+    fclose(dev);
+#endif
     freeifaddrs(list);
+    return (int32_t)n;
 }
 
 #ifdef __APPLE__
@@ -446,7 +546,6 @@ int32_t sweep_metrics(uint64_t *v, size_t count, uint8_t *text, size_t cap) {
     long cores = sysconf(_SC_NPROCESSORS_ONLN);
     if (cores <= 0 || counters(v, count) || !v[TOTAL] || v[AVAIL] > v[TOTAL]) return -1;
     v[CPUS] = (uint64_t)cores;
-    network(v);
     struct timespec now;
     struct tm utc;
     if (clock_gettime(CLOCK_REALTIME, &now) || !gmtime_r(&now.tv_sec, &utc)) return -1;

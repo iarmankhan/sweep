@@ -142,6 +142,25 @@ def check(root):
         ]
 
 
+def purge_discovery(home):
+    # The first-run project probe is shallow and never opts extra roots into --yes.
+    projects = ["dev/a/b/c/d/e", ".claude/worktrees/app", "Client Work/Music", "Solo"]
+    ignored = ["dev/a/b/c/d/e/f", "Deep/a/b", "Library/app", "node_modules/pkg",
+               ".hidden/app", "OneDrive - Work/app", "Nextcloud/app"]
+    for path in projects + ignored:
+        put(home / path / "package.json", b"{}")
+        put(home / path / ".next/data", b"x")
+    (home / "linked").symlink_to(home / "Solo")
+    env = dict(os.environ, HOME=str(home))
+    before = snapshot(home)
+    data = subprocess.check_output([BIN, "purge", "-n", "--json"], env=env)
+    actual = {Path(item["path"]).relative_to(home).as_posix() for item in json.loads(data)["items"]}
+    assert actual == {path + "/.next" for path in projects}, actual
+    unattended = subprocess.check_output([BIN, "purge", "-n", "--yes"], env=env, text=True)
+    assert "dev/a/b/c/d/e/.next" in unattended and "Client Work" not in unattended and "Solo" not in unattended
+    assert snapshot(home) == before
+
+
 def inventory(root):
     # Recognize only exact cache roots, leaving nearby user data alone.
     home = root / "profile"
@@ -262,6 +281,7 @@ if __name__ == "__main__":
             assert subprocess.run([BIN, "scan", alias / "link", "--json"], capture_output=True).returncode
             (physical / "link").unlink()
         check(physical)
+        purge_discovery(physical / "discovery")
         if sys.platform.startswith("linux"):
             overview(physical / "overview")
         inventory(Path(tmp).resolve())

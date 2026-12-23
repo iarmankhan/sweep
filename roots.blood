@@ -70,7 +70,104 @@ priv fn parse_paths(base: str, protected_list: bool, contents: str) -> Option<Ve
     .Some(roots)
 }
 
-priv fn locations(mode: str, base: str) -> Option<Vec<str>> needs { Directory } {
+// Adapted from Mole e1180cc's is_project_container and purge_shared.sh.
+// Only probe one level inside a candidate. Never start discovery inside
+// dependencies, sync-provider trees or a redirected home entry.
+priv fn probe_allowed(name: str, top: bool) -> bool {
+    if name.starts_with(".") || name.contains("\n") || name.contains("\r") { return false }
+    let lower = folded(name)
+    if lower.starts_with("dropbox") || lower.starts_with("onedrive") || lower.starts_with("google drive") {
+        return false
+    }
+    match lower {
+        "library" | "applications" | "movies" | "music" | "pictures" | "public" => !top,
+        "my drive" | "box" | "box sync" | "mega" | "megasync" | "nutstore" |
+        "nutstore files" | "nextcloud" | "pclouddrive" | "坚果云" | "我的坚果云" |
+        "pods" | "deriveddata" => false,
+        _ => kind(lower) is .Other,
+    }
+}
+
+priv fn project_container(parent: u64, name: str, device: u64, deadline: u64, nested: bool) -> Option<bool> needs { Directory } {
+    let dir = Directory.open(parent, name)
+    if dir == 0 { return .Some(false) }
+    defer Directory.close(dir)
+    if Directory.device(dir) != device { return .Some(false) }
+    let buf = std.bytes.Bytes.zeroed(1024)
+    let meta: Vec<u64> = [0, 0]
+    while Directory.clock_ms() < deadline {
+        let n = Directory.next(dir, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, 2))
+        if n == 0 { return .Some(false) }
+        if n < 0 { return .None }
+        if meta[0] == 0 { continue }
+        let leaf = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+            std.Malformed { .. } => { continue },
+        }
+        if leaf == ".git" { return .Some(true) }
+        if meta[0] == 1 {
+            match leaf {
+                "package.json" | "Cargo.toml" | "go.mod" | "pyproject.toml" | "requirements.txt" |
+                "pom.xml" | "build.gradle" | "terragrunt.hcl" | "Gemfile" | "composer.json" |
+                "pubspec.yaml" | "Package.swift" | "Makefile" | "build.zig" | "build.zig.zon" => { return .Some(true) },
+                _ => {},
+            }
+        } else if !nested && probe_allowed(leaf, false) {
+            let .Some(project) = project_container(dir, leaf, device, deadline, true) else { return .None }
+            if project { return .Some(true) }
+        }
+    }
+    .None
+}
+
+priv fn discover_roots(base: str, defaults: Vec<str>) -> Option<Vec<str>> needs { Directory } {
+    let home = Directory.open(0, base)
+    if home == 0 { return .None }
+    defer Directory.close(home)
+    let device = Directory.device(home)
+    if device == 0 || Directory.local(home) != 1 { return .None }
+    let found: Vec<str> = []
+    for path in defaults {
+        if Directory.probe(path) != 0 { found.push(path.clone()) }
+    }
+    let configured = found.len()
+    let deadline = Directory.clock_ms() + 15000
+    let buf = std.bytes.Bytes.zeroed(1024)
+    let meta: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    loop {
+        if Directory.clock_ms() >= deadline { return .None }
+        let n = Directory.next(home, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, 9))
+        if n == 0 { break }
+        if n < 0 { return .None }
+        if meta[0] != 2 { continue }
+        let name = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+            std.Malformed { .. } => { continue },
+        }
+        if !probe_allowed(name, true) { continue }
+        let path = join(base, name)
+        let known = for i in 0..configured {
+            if path == found[i] { break true }
+            // Prefer on-disk casing on APFS. Distinct directories on a
+            // case-sensitive volume must not mask each other.
+            if std.os.macos() && folded(name) == folded(found[i][base.len()+1..]) {
+                let identity: Vec<u64> = [0, 0, 0]
+                if Directory.app_entry(home, found[i][base.len()+1..], mut identity.items.slice_mut(0, 3)) == 2 &&
+                   identity[0] == meta[8] && identity[1] == meta[7] {
+                    found[i] = path.clone()
+                    break true
+                }
+            }
+        } else { false }
+        if !known {
+            let .Some(project) = project_container(home, name, device, deadline, false) else { return .None }
+            if project { found.push(path) }
+        }
+    }
+    if found.is_empty() { return .Some(defaults.clone()) }
+    found.sort_by { (a: str, b: str) -> Ordering => a.cmp(b) }
+    .Some(found)
+}
+
+priv fn locations(mode: str, base: str, unattended: bool) -> Option<Vec<str>> needs { Directory } {
     let paths: Vec<str> = []
     if mode == "purge" {
         let .Some(custom) = configured_paths(base, false) else { return .None }
@@ -79,6 +176,8 @@ priv fn locations(mode: str, base: str) -> Option<Vec<str>> needs { Directory } 
                      "Developer", ".codex/worktrees", ".claude/worktrees", ".t3/worktrees"] {
             paths.push(join(base, name))
         }
+        // Never expand unattended cleanup onto an automatically inferred root.
+        if !unattended { return discover_roots(base, paths) }
     } else if mode == "installer" {
         for name in ["Downloads", "Desktop", "Documents", "Public", "Library/Downloads", "Library/Caches/Homebrew",
                      "Library/Containers/com.apple.mail/Data/Library/Mail Downloads",

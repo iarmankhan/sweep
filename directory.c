@@ -83,6 +83,17 @@ uint64_t sweep_open(uint64_t parent, const uint8_t *path, size_t len) {
         char component[NAME_MAX + 1];
         memcpy(component, path + start, n);
         component[n] = 0;
+#ifdef __APPLE__
+        // Opening an evicted folder can cause File Provider to download it.
+        struct stat st;
+        int rc = fstatat(fd, component, &st, AT_SYMLINK_NOFOLLOW);
+        if (rc || (st.st_flags & SF_DATALESS)) {
+            int error = rc ? errno : EAGAIN;
+            if (owned) close(fd);
+            errno = error;
+            return 0;
+        }
+#endif
         int next = openat(fd, component, flags);
         if (owned) close(fd);
         if (next < 0) return 0;

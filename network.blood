@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+priv struct LinkStats { name: str, ip: str, rx: u64, tx: u64, routed: bool, missing_ms: u64 = 0 }
+
+priv fn links() -> Vec<LinkStats> needs { Directory } {
+    let stats: Vec<LinkStats> = []
+    let counters: Vec<u64> = []
+    for _ in 0..384 { counters.push(0) }
+    let text = std.bytes.Bytes.zeroed(4096)
+    let count = Directory.interfaces(mut counters.items.slice_mut(0, 384), mut text.slice_mut(0, 4096))
+    for i in 0..count.to_u64() {
+        let name = sample_text(text, 32*i, 16)
+        let ip = sample_text(text, 32*i + 16, 16)
+        stats.push(LinkStats { name: move name, ip: move ip, rx: counters[3*i], tx: counters[3*i+1], routed: counters[3*i+2] == 1 })
+    }
+    stats
+}
+
+priv fn tunnel(name: str) -> bool {
+    name.starts_with("utun") || name.starts_with("tun") || name.starts_with("ipsec") || name.starts_with("ppp")
+}
+
+// Keep a missing interface's baseline briefly. Never include a stale row in the display.
+priv fn remember_links(mut current: Vec<LinkStats>, prior: Vec<LinkStats>, elapsed: u64) {
+    for old in prior {
+        if current.len() >= 256 || elapsed + old.missing_ms >= 60000 { continue }
+        let present = for link in current { if link.name == old.name { break true } } else { false }
+        if !present {
+            let stale = old.clone()
+            stale.missing_ms += elapsed
+            current.push(move stale)
+        }
+    }
+}
+
+priv fn traffic_rows(current: Vec<LinkStats>, prior: Vec<LinkStats>, elapsed: u64, mut history: TrafficHistory) -> Vec<Traffic> {
+    let rows: Vec<Traffic> = []
+
+    let route = ""
+    for link in current {
+        if link.routed { route = link.name.clone() } else {
+            let noise = for prefix in ["lo", "awdl", "llw", "bridge", "gif", "stf", "xhc", "anpi", "ap"] {
+                if link.name.starts_with(prefix) { break true }
+            } else { false }
+            if noise || tunnel(link.name) { continue }
+        }
+        for old in prior {
+            if old.name != link.name { continue }
+            let span = elapsed + old.missing_ms
+            if old.missing_ms != 0 && span > 60000 { break }
+            let period = if span < 100 { 100u64 } else { span }
+            rows.push(Traffic { name: link.name.clone(), ip: link.ip.clone(),
+                rx_rate_mbs: rate(link.rx, old.rx, period), tx_rate_mbs: rate(link.tx, old.tx, period) })
+            break
+        }
+    }
+    rows.sort_by { (a: Traffic, b: Traffic) -> Ordering =>
+        if tunnel(a.name) != tunnel(b.name) { if tunnel(a.name) { .Less } else { .Greater } }
+        else if a.rx_rate_mbs + a.tx_rate_mbs > b.rx_rate_mbs + b.tx_rate_mbs { .Less }
+        else if a.rx_rate_mbs + a.tx_rate_mbs < b.rx_rate_mbs + b.tx_rate_mbs { .Greater }
+        else { .Equal }
+    }
+    let visible: Vec<Traffic> = []
+    for row in move rows {
+        if visible.len() < 3 { visible.push(move row) }
+        else if row.name == route { visible[2] = move row; break }
+    }
+    let rx = 0.0
+    let tx = 0.0
+    for row in visible {
+        rx += row.rx_rate_mbs
+        tx += row.tx_rate_mbs
+        // A routed tunnel already includes traffic seen on its carrier.
+        if tunnel(row.name) { break }
+    }
+    append_rate(mut history.rx_history, rx)
+    append_rate(mut history.tx_history, tx)
+    visible
+}
+
+test "routed tunnel counts once and disconnected interfaces do not spike history" {
+    let zero = LinkStats { name: "en0", ip: "", rx: 0, tx: 0, routed: false }
+    let vpn = LinkStats { name: "utun3", ip: "", rx: 0, tx: 0, routed: true }
+    let wifi = LinkStats { name: "en0", ip: "", rx: 2097152, tx: 0, routed: false }
+    let active = LinkStats { name: "utun3", ip: "", rx: 1048576, tx: 0, routed: true }
+    let history = TrafficHistory {}
+    let rows = traffic_rows([wifi.clone(), active], [zero.clone(), vpn], 1000, mut history)
+    assert rows.len() == 2 && rows[0].name == "utun3"
+    assert history.rx_history[0] == 1.0
+    let missing: Vec<LinkStats> = []
+    remember_links(mut missing, [zero], 1000)
+    let back = traffic_rows([wifi.clone()], missing, 1000, mut history)
+    assert back[0].rx_rate_mbs == 1.0
+    let fresh = traffic_rows([wifi], missing, 60000, mut history)
+    assert fresh.is_empty() && history.rx_history[2] == 0.0
+}

@@ -1,5 +1,6 @@
 """Check native status and watch behavior without logging host-specific data."""
 import json
+import math
 from pathlib import Path
 import select
 import subprocess
@@ -30,11 +31,14 @@ def verify(home):
             if sys.platform == "darwin":
                 assert sample["platform"].startswith("darwin")
                 assert volume["mount"].startswith("/") and volume["fstype"]
-            if sample["network"]:
-                trace = sample["network_history"]
-                for key in ("rx", "tx"):
-                    values = trace[key + "_history"]
-                    assert len(values) == n and values[-1] == sample["network"][0][key + "_rate_mbs"]
+            rows = sample["network"]
+            assert len({row["name"] for row in rows}) == len(rows) <= 3
+            assert all(row["name"] != "all" and "ip" in row for row in rows)
+            routed = rows and rows[0]["name"].startswith(("utun", "tun", "ipsec", "ppp"))
+            for key in ("rx", "tx"):
+                values = sample["network_history"][key + "_history"]
+                total = sum(row[key + "_rate_mbs"] for row in (rows[:1] if routed else rows))
+                assert len(values) == n and math.isclose(values[-1], total)
             for battery in sample["batteries"]:
                 assert 0 <= battery["percent"] <= 100 and 0 <= battery["capacity"] <= 100
                 assert battery["cycle_count"] >= 0

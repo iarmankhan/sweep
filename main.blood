@@ -30,6 +30,7 @@ pub extern service Directory {
     fn menu_state(state: i32) = "sweep_menu_state"
     fn menu_key() -> i32 = "sweep_menu_key"
     fn menu_screen() -> i32 = "sweep_menu_screen"
+    fn interfaces(mut counters: [u64], mut text: [u8]) -> i32 = "sweep_interfaces"
     fn metrics(mut counters: [u64], mut text: [u8]) -> i32 = "sweep_metrics"
     fn pause_ms(ms: u64) -> i32 = "sweep_pause_ms"
     fn slim_stage(app: [u8], base: [u8], id: [u8], mut out: [u8]) -> i64 = "sweep_slim_stage"
@@ -227,6 +228,14 @@ priv fn join(path: str, name: str) -> str {
 priv fn walk(dir: u64, path: str, task: Task, depth: u64, mut report: Report) -> Option<u64> needs { Directory, std.sys.Stdio } {
     let buf = std.bytes.Bytes.zeroed(1024)
     let meta: Vec<u64> = [0, 0, 0]
+    // Mole searches six levels for targets. Once selected, inspect the
+    // complete subtree so nested protected files still disqualify a move.
+    if report.mode == "purge" && task is .Discover && depth >= 6 { return .Some(0) }
+    let device = if report.mode == "purge" { Directory.device(dir) } else { 0u64 }
+    if report.mode == "purge" && (device == 0 || (depth == 0 && Directory.local(dir) != 1)) {
+        problem(path, mut report)
+        return .None
+    }
     let fields = if report.mode == "inactive" { 3u64 } else { 2u64 }
     let total: u64 = 0
     loop {
@@ -268,6 +277,10 @@ priv fn walk(dir: u64, path: str, task: Task, depth: u64, mut report: Report) ->
                 continue
             }
             defer Directory.close(child)
+            if device != 0 && Directory.device(child) != device {
+                problem(child_path, mut report)
+                continue
+            }
             let next: Task = match task {
                 .Discover => {
                     let candidate = try { discover(dir, child, name)? } catch {
