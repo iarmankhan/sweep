@@ -4,6 +4,20 @@ Sweep is a standalone implementation. It does not execute Mole, its shell librar
 
 The current comparison target is [Mole at e1180cc](https://github.com/tw93/Mole/tree/e1180cc9e61de3461f4179e51d8da640848784bc). Run scripts in preview mode before switching. The two tools differ in cleanup policy and output. **Starting in RC 18, `mo purge --yes` and `mole purge --yes` permanently delete eligible project outputs.** Use `sweep purge --yes` for reversible quarantine. Permanent app removal still requires `--permanent`. Since RC 19, interactive `mo clean` and `mole clean` can permanently remove reviewed home Trash entries after two typed prompts. All service changes require confirmation.
 
+## Where scripts still differ
+
+The aliases accept Mole command names. Before switching an existing job, check which side effects it expects. The following differences remain in the development build.
+
+| Workflow | What to check before switching |
+| --- | --- |
+| Developer cleanup | Sweep previews old agent versions but leaves them in place. It does not run Homebrew autoremove, Docker builder or image pruning, or device cleanup through Xcode. |
+| App removal | Sweep keeps recognized Homebrew casks in place and shows the package manager command. It does not automatically unload background jobs or remove login items. Permanent removal cannot include associated data. |
+| Analyze and status | The overview excludes mounted volumes. Large recursive scans can delay input. Trash actions cover selected file types and locations. APFS purgeable space is not reported separately. |
+| System maintenance | Sweep requires separate confirmations. Gatekeeper history is read-only. Touch ID changes support standard local sudo policies only. Legacy rules in the main policy need manual review. |
+| Installation and updates | Standalone nightly updates and automatic repair of damaged installations are unavailable. Existing Mole completion hooks, Sweep configuration and rollback copies can survive removal. |
+
+The [command map](#command-map) covers accepted arguments and defaults. The [test coverage table](#evidence) separates upstream cases from local integration checks.
+
 ## RC 26 development changes
 
 - Open completed, nonempty analyzer insights from the overview. These shortcuts are read-only and do not add to the total. Old Downloads estimates content older than 90 days and opens the full Downloads folder.
@@ -189,7 +203,7 @@ On Linux x86-64, 12 Blood tests and 112 selected upstream CLI tests passed along
 
 ## Permanent project removal
 
-In the development build, `purge --yes` still asks you to select and confirm each eligible output when standard input is a terminal. Standard output must use the same terminal. With non-interactive input, `--yes` authorizes unattended cleanup. Both modes use the same restricted roots and inactivity checks.
+Starting in RC 25, `purge --yes` asks you to select and confirm each eligible output when standard input is a terminal. Standard output must use the same terminal. With non-interactive input, `--yes` authorizes unattended cleanup. Both modes use the same restricted roots and inactivity checks.
 
 **In RC 18 and later, `mo purge --yes` and `mole purge --yes` are irreversible.** The equivalent command under the Sweep name is `sweep purge --yes --permanent`. Without the last option, `sweep purge --yes` retains a recoverable copy. Permanent purge works only with default or configured roots under HOME. It rejects explicit paths and JSON. Start with `mo purge -n` to inspect candidates. Previewing a path does not guarantee that it will pass the final checks.
 
@@ -212,6 +226,8 @@ Cleanup and quarantine read protection paths from `~/.config/mole/whitelist`. Te
 Use `sweep history --receipts` and then `sweep restore RECEIPT --apply` to restore quarantined items. For an external move, keep the printed receipt path. If the mount name changes, use the new path, for example `sweep restore "/Volumes/New Name/.sweep-quarantine/TICKET" --apply`. Sweep checks the volume UUID and file identities before restoring. App and installer moves go straight to Finder Trash, where they can be recovered manually.
 
 ## Evidence
+
+[RC 26 development revision ed23dee](https://github.com/iarmankhan/sweep/commit/ed23dee1389aac15c282775932d44e06423719dc) passed 29 Blood tests on both Apple silicon and Linux. macOS 27.2.1 passed five native harnesses, eight isolated Python suites, 128 unchanged upstream cases and the Go analyzer comparison. All 308 Mac timing samples validated. The fixtures covered nested XML and binary code seals, purge ages and analyzer navigation. Live PAM, hardware, status collection, signed app replacement and privileged operations were excluded. The SQLite safeguard skipped compaction. Local Linux passed 136 upstream cases, ten integration suites and 242 timing samples. [Both Linux jobs](https://github.com/iarmankhan/sweep/actions/runs/51414815578) passed.
 
 [Released RC 25](https://github.com/iarmankhan/sweep/commit/f2823511bd6672fe1f03ddd8c3fe7fa105451281) passed 29 Blood tests, 128 unchanged upstream cases, eight isolated Python suites, five native harnesses and the Go analyzer comparison on Apple silicon. The same revision passed 136 upstream cases locally on Linux and 133 on each hosted Linux architecture. The published archives and 792 timing samples came from those Mac and hosted Linux builds. Live Mac status, PAM, real app changes and physical media were excluded. The SQLite safeguard skipped compaction.
 
