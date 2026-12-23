@@ -75,6 +75,23 @@ def check(root):
         assert subprocess.run([BIN, *args], capture_output=True).returncode != 0, args
     assert snapshot(root) == before
 
+    # A lossy argv conversion would silently scan the wrong directory.
+    replacement = root / "\ufffd"
+    replacement.mkdir()
+    invalid = os.fsencode(root) + b"/\xff"
+    result = subprocess.run([BIN, "scan", invalid, "--json"], capture_output=True)
+    assert result.returncode == 2 and not result.stdout, result
+
+    marker = dev / "web/package.json"
+    marker.chmod(0)
+    if not os.access(marker, os.R_OK):
+        result = subprocess.run([BIN, "scan", dev, "--json"], capture_output=True)
+        assert result.returncode == 1, result
+        partial = json.loads(result.stdout)
+        assert partial["errors"] and str(dev / "web/node_modules") not in [
+            item["path"] for item in partial["items"]
+        ]
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:

@@ -81,6 +81,9 @@ int32_t sweep_file(uint64_t dir, const uint8_t *s, size_t n) {
     name[n] = 0;
     struct stat st;
     int fd = dirfd((DIR *)(uintptr_t)dir);
-    return !fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) && S_ISREG(st.st_mode)
-        && !faccessat(fd, name, R_OK, AT_SYMLINK_NOFOLLOW);
+    if (fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW))
+        return errno == ENOENT ? 0 : -errno;
+    if (!S_ISREG(st.st_mode)) return 0;
+    if (faccessat(fd, name, R_OK, AT_SYMLINK_NOFOLLOW)) return -errno;
+    return 1;
 }

@@ -21,31 +21,49 @@ priv struct Report {
 
 priv const USAGE: str = "Usage: sweep scan|purge|analyze ROOT [--json]\n  scan, purge   inventory developer artifacts (read-only)\n  analyze       list immediate children by recursive size\nSizes are logical bytes. No files are removed.\n"
 
-priv fn file(dir: u64, name: str) -> bool needs { Directory } {
-    Directory.file(dir, name) != 0
+priv fn file(dir: u64, name: str) -> bool needs { Directory } fails { std.os.Errno } {
+    let result = Directory.file(dir, name)
+    if result < 0 { fail std.os.Errno { code: 0 - result } }
+    result == 1
 }
 
 // Adapted from Mole's purge_shared.sh and project.sh (Tw93 and contributors,
 // e1180cc). Restrict matching to artifacts with corroborating file markers.
-priv fn discover(parent: u64, dir: u64, name: str) -> Option<Task> needs { Directory } {
+priv fn discover(parent: u64, dir: u64, name: str) -> Option<Task> needs { Directory } fails { std.os.Errno } {
     let matches = match name {
-        "node_modules" => file(parent, "package.json") && (
-            ((file(parent, "package-lock.json") || file(parent, "npm-shrinkwrap.json")) && file(dir, ".package-lock.json")) ||
-            (file(parent, "pnpm-lock.yaml") && file(dir, ".modules.yaml")) ||
-            (file(parent, "yarn.lock") && (file(dir, ".yarn-integrity") || file(dir, ".yarn-state.yml")))
+        "node_modules" => file(parent, "package.json")? && (
+            ((file(parent, "package-lock.json")? || file(parent, "npm-shrinkwrap.json")?) && file(dir, ".package-lock.json")?) ||
+            (file(parent, "pnpm-lock.yaml")? && file(dir, ".modules.yaml")?) ||
+            (file(parent, "yarn.lock")? && (file(dir, ".yarn-integrity")? || file(dir, ".yarn-state.yml")?))
         ),
-        "target" => file(parent, "Cargo.toml") || file(parent, "pom.xml"),
-        "venv" | ".venv" => file(dir, "pyvenv.cfg"),
-        ".next" | ".nuxt" | ".turbo" | ".parcel-cache" => file(parent, "package.json"),
-        ".pytest_cache" | ".mypy_cache" | ".ruff_cache" => file(parent, "pyproject.toml") || file(parent, "requirements.txt"),
+        "target" => file(parent, "Cargo.toml")? || file(parent, "pom.xml")?,
+        "venv" | ".venv" => file(dir, "pyvenv.cfg")?,
+        ".next" | ".nuxt" | ".turbo" | ".parcel-cache" => file(parent, "package.json")?,
+        ".pytest_cache" | ".mypy_cache" | ".ruff_cache" => file(parent, "pyproject.toml")? || file(parent, "requirements.txt")?,
         _ => { return .Some(Task.Discover) },
     }
     // Do not mistake packages inside an unverified artifact for projects.
     if matches { .Some(Task.Candidate) } else { .None }
 }
 
+// Do not miss case variants of protected names on case-insensitive volumes.
+priv fn suffix_matches(name: str, suffix: str) -> bool {
+    if name.len() < suffix.len() { return false }
+    let start = name.len() - suffix.len()
+    for i in 0..suffix.len() {
+        let c = name.byte(start + i)
+        if c >= 65 && c <= 90 { c += 32 }
+        if c != suffix.byte(i) { return false }
+    }
+    true
+}
+
+priv fn git_entry(name: str) -> bool {
+    name.len() == 4 && suffix_matches(name, ".git")
+}
+
 priv fn protected(name: str, top: bool) -> bool {
-    if name == ".git" || name.ends_with("-keypair.json") { return true }
+    if git_entry(name) || suffix_matches(name, "-keypair.json") { return true }
     if !top { return false }
     match name {
         "package.json" | "Cargo.toml" | "go.mod" | "pom.xml" | "build.gradle" |
@@ -57,33 +75,11 @@ priv fn protected(name: str, top: bool) -> bool {
 @derive(Copy)
 priv enum Task { Discover, Analyze, Size, Candidate, Nested }
 
-// JSON quotes ASCII controls. Escape the remaining terminal controls,
-// directional overrides and line separators before presenting filenames.
+// Keep terminal controls and directional overrides out of human output.
 priv fn terminal_path(path: str) -> str {
-    let quoted = std.json.encode(path)
-    let out = ""
-    let start: u64 = 0
-    let pos: u64 = 0
-    let hex = "0123456789abcdef"
-    for c in quoted.chars() {
-        let n = c.to_u64()
-        let next = pos + if n < 128 { 1u64 } else if n < 2048 { 2u64 } else if n < 65536 { 3u64 } else { 4u64 }
-        if (n >= 127 && n <= 159) || n == 0x061c || (n >= 0x200e && n <= 0x200f) ||
-            (n >= 0x2028 && n <= 0x202e) || (n >= 0x2066 && n <= 0x2069) {
-            out.push(quoted[start..pos])
-            out.push("\\u")
-            let scale: u64 = 4096
-            while scale > 0 {
-                let digit = n / scale % 16
-                out.push(hex[digit..digit + 1])
-                scale = scale / 16
-            }
-            start = next
-        }
-        pos = next
-    }
-    out.push(quoted[start..])
-    out
+    let out = std.bytes.Bytes.new()
+    std.json.push_str_with(mut out, path, std.json.PutStrOptions { escape_del: true, escape_non_ascii: true })
+    try { out.to_str()? } catch { std.Malformed { .. } => "<invalid path>", }
 }
 
 priv fn problem(path: str, mut report: Report) needs { std.sys.Stdio } {
@@ -119,7 +115,7 @@ priv fn walk(dir: u64, path: str, task: Task, depth: u64, mut report: Report) ->
         if meta[0] == 0 { continue }
         let size = meta[1]
         if meta[0] == 2 {
-            if task is .Discover && name == ".git" { continue }
+            if task is .Discover && git_entry(name) { continue }
             let child_path = join(path, name)
             if depth >= 128 {
                 problem(child_path, mut report)
@@ -133,7 +129,13 @@ priv fn walk(dir: u64, path: str, task: Task, depth: u64, mut report: Report) ->
             defer Directory.close(child)
             let next: Task = match task {
                 .Discover => {
-                    let .Some(choice) = discover(dir, child, name) else { continue }
+                    let candidate = try { discover(dir, child, name)? } catch {
+                        std.os.Errno { .. } => {
+                            problem(child_path, mut report)
+                            continue
+                        },
+                    }
+                    let .Some(choice) = candidate else { continue }
                     choice
                 },
                 .Analyze | .Size => .Size,
@@ -192,7 +194,16 @@ priv fn output(report: Report, json: bool) needs { std.sys.Stdio } fails { std.s
 }
 
 priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, Directory } fails { std.sys.IoError } {
-    let args = std.os.args()
+    let args: Vec<str> = []
+    for arg in std.os.args_bytes() {
+        let value = try { arg.to_str()? } catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("sweep: arguments must be valid UTF-8")
+                return 2
+            },
+        }
+        args.push(value)
+    }
     if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
         std.sys.Stdio.write_out(USAGE)?
         return 0
@@ -231,6 +242,8 @@ pub fn main() -> u8 {
 
 test "protect nested repositories and keys without excluding installed packages" {
     assert protected(".git", false)
+    assert protected(".Git", false)
+    assert protected("APP-KEYPAIR.JSON", false)
     assert protected("token-keypair.json", false)
     assert protected("package.json", true)
     assert !protected("package.json", false)
