@@ -12,7 +12,7 @@ priv fn menu() -> str needs { Directory, std.sys.Stdio } fails { std.sys.IoError
         Choice { title: "Analyze   ", hint: "Explore this directory", command: "analyze" },
         Choice { title: "Status    ", hint: "Check system health", command: "status" },
         Choice { title: "Purge     ", hint: "Find build artifacts", command: "purge-preview" },
-        Choice { title: "Installer ", hint: "Locate downloaded packages", command: "installer" },
+        Choice { title: "Installer ", hint: "Locate downloaded packages", command: "installer-preview" },
         Choice { title: "History   ", hint: "Review recovery receipts", command: "history" },
     ]
     let selected: u64 = 0

@@ -66,6 +66,7 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, Direc
         else if command == "clean" && arg == "--whitelist" { opts.whitelist = true }
         else if command == "purge" && arg == "--paths" { opts.paths = true }
         else if command == "purge" && arg == "--include-empty" { opts.include_empty = true }
+        else if command == "uninstall" && arg == "--keep-data" { continue }
         else if command == "uninstall" && arg == "--list" { opts.list = true }
         else if arg.starts_with("-") { return diagnostic("Unknown ${command} option", arg) }
         else { opts.words.push(arg.clone()) }
@@ -85,7 +86,7 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, Direc
     let count = opts.words.len()
     if command == "quarantine" || command == "restore" || command == "trash" {
         if count != 1 || opts.json || (opts.preview && opts.apply) { return usage_error("expected PATH and either --dry-run or --apply") }
-        return quarantine(command, opts.words[0], opts.apply, false)?
+        return quarantine(command, opts.words[0], opts.apply, false, [])?
     }
     if opts.apply { return usage_error("--apply requires quarantine, restore or trash") }
     if command == "version" {

@@ -37,6 +37,7 @@ def compare(base, projects, files, source, writer):
     env = dict(os.environ, HOME=str(home), XDG_CACHE_HOME=str(cache), MO_USE_FIND="1")
     out = base / "paths"
     commands = {"scan": [BIN, "scan", root, "--json"],
+                "purge": [BIN, "purge", "-n", "--json"],
                 "analyze": [BIN, "analyze", root, "--json"]}
     if source:
         commands["mole-find"] = [

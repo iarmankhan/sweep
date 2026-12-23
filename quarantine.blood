@@ -2,6 +2,7 @@
 namespace sweep
 
 pub extern service Quarantine {
+    fn candidate(parent: u64, name: [u8], path: [u8], directory: i32, mut out: [u64]) -> i32 = "sweep_q_candidate"
     fn stamp(dir: u64, private_mode: i32, mut out: [u64]) -> i32 = "sweep_q_stamp"
     fn store(home: u64, create: i32) -> i32 = "sweep_q_store"
     fn new_ticket(store: u64, mut name: [u8]) -> i32 = "sweep_q_new"
@@ -90,7 +91,7 @@ priv struct Origin {
     folder: Vec<u64>,
 }
 
-priv fn place(home: u64, base: str, path: str, apply: bool, unattended: bool) -> u8 needs { Directory, Quarantine, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn place(home: u64, base: str, path: str, apply: bool, unattended: bool, selected: Vec<u64>) -> u8 needs { Directory, Quarantine, std.sys.Stdio } fails { std.sys.IoError } {
     let .Some(a) = artifact(base, path) else { return refuse("expected an absolute path to a supported artifact") }
     if base == path || base.starts_with("${path}/") { return refuse("artifact contains the home directory") }
     let parent = Directory.open(0, a.parent)
@@ -101,6 +102,11 @@ priv fn place(home: u64, base: str, path: str, apply: bool, unattended: bool) ->
     defer Directory.close(child)
     let .Some(project) = snapshot(parent, 0) else { return refuse("unsafe project owner or permissions") }
     let .Some(data) = snapshot(child, 0) else { return refuse("unsafe artifact owner or permissions") }
+    if !selected.is_empty() {
+        for i in 0..6 {
+            if selected[i] != data[i] { return refuse("selected item changed") }
+        }
+    }
     let .Some(root) = snapshot(home, 0) else { return refuse("unsafe home directory") }
     if root[0] != data[0] || data[0] != project[0] { return refuse("quarantine requires a single filesystem") }
     if unattended && Directory.inactive(child) != 1 { return refuse("recent or unknown activity. Skipping artifact") }
@@ -203,13 +209,13 @@ priv fn home_path() -> Option<str> needs { std.sys.Env } {
     .Some(base)
 }
 
-priv fn quarantine(command: str, path: str, apply: bool, unattended: bool) -> u8 needs { Directory, Quarantine, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+priv fn quarantine(command: str, path: str, apply: bool, unattended: bool, selected: Vec<u64>) -> u8 needs { Directory, Quarantine, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     let .Some(base) = home_path() else { return refuse("invalid HOME") }
     let home = Directory.open(0, base)
     if home == 0 { return refuse("cannot open HOME safely") }
     defer Directory.close(home)
     if snapshot(home, 0).is_none() { return refuse("unsafe HOME permissions") }
-    if command == "quarantine" { return place(home, base, path, apply, unattended)? }
+    if command == "quarantine" { return place(home, base, path, apply, unattended, selected)? }
     if command == "restore" || command == "trash" { return release_payload(home, base, path, apply, command == "trash")? }
     refuse("unknown operation")
 }

@@ -2,12 +2,36 @@
 import json
 import os
 from pathlib import Path
+import pty
+import select
 import subprocess
 import sys
 import tempfile
 import time
 
 BINARY = Path(sys.argv[1] if len(sys.argv) > 1 else Path(__file__).with_name("sweep")).resolve()
+
+
+def select_in_trash(home, env, *args, confirm=True):
+    # Isolated terminal and fixture HOME. Never send input to a user's TTY.
+    master, slave = pty.openpty()
+    try:
+        proc = subprocess.Popen([BINARY, *args], env=env, cwd=home, stdin=slave, stdout=slave, stderr=slave)
+        try:
+            for marker, response in [(b"by number", b"1\n"), (b"Type yes", b"yes\n" if confirm else b"no\n")]:
+                output = b""
+                while marker not in output:
+                    assert select.select([master], [], [], 20)[0], output
+                    output += os.read(master, 8192)
+                os.write(master, response)
+            assert proc.wait(timeout=30) == 0
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+    finally:
+        os.close(slave)
+        os.close(master)
 
 
 def verify(home):
@@ -179,6 +203,18 @@ def verify(home):
         dest.rmdir()
         cli("trash", receipt, "--apply")
         assert (dest / "index").read_text() == "cached" and history() == []
+        installer = home / "Downloads/Fixture.dmg"
+        installer.parent.mkdir()
+        installer.write_text("demo")
+        select_in_trash(home, env, "installer", confirm=False)
+        assert installer.read_text() == "demo"
+        select_in_trash(home, env, "installer")
+        assert not installer.exists() and (trash / installer.name).read_text() == "demo"
+        app = home / "Applications/Fixture.app"
+        (app / "Contents").mkdir(parents=True)
+        (app / "Contents/Info.plist").write_text("<plist><dict/></plist>")
+        select_in_trash(home, env, "uninstall", app)
+        assert not app.exists() and (trash / app.name / "Contents/Info.plist").is_file()
     else:
         cli("trash", receipt, "--apply", ok=False)
         assert not list(trash.iterdir()) and history() == [entry]

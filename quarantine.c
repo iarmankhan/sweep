@@ -223,7 +223,8 @@ int32_t sweep_q_move(uint64_t from, const uint8_t *src, size_t ns,
     struct stat st;
     uint64_t current[6];
     if (count != 6 || !leaf(a, src, ns) || !leaf(b, dst, nd) ||
-        fstatat(fdof(from), a, &st, AT_SYMLINK_NOFOLLOW) || !S_ISDIR(st.st_mode) || !owner(&st))
+        fstatat(fdof(from), a, &st, AT_SYMLINK_NOFOLLOW) || !owner(&st) ||
+        !(S_ISDIR(st.st_mode) || (S_ISREG(st.st_mode) && st.st_nlink == 1)))
         return 0;
     stamp(&st, current);
     if (memcmp(expected, current, sizeof current)) return 0;
@@ -240,4 +241,36 @@ int32_t sweep_q_present(uint64_t dir, const uint8_t *name, size_t n) {
     if (!leaf(s, name, n)) return -1;
     if (!fstatat(fdof(dir), s, &st, AT_SYMLINK_NOFOLLOW)) return 1;
     return errno == ENOENT ? 0 : -1;
+}
+
+// Inspect a direct child only. Keep the candidate open across the lsof
+// probe so that "no result" is never interpreted as "unused".
+int32_t sweep_q_candidate(uint64_t parent, const uint8_t *name, size_t n,
+                          const uint8_t *path, size_t len, int32_t directory,
+                          uint64_t *out, size_t count) {
+    char child[NAME_MAX + 1], absolute[PATH_MAX];
+    if (count != 6 || !leaf(child, name, n) || !len || len >= PATH_MAX ||
+        path[0] != '/' || memchr(path, 0, len)) return 0;
+    memcpy(absolute, path, len);
+    absolute[len] = 0;
+    struct stat st;
+    if (fstatat(fdof(parent), child, &st, AT_SYMLINK_NOFOLLOW) || !owner(&st) ||
+        (directory ? !S_ISDIR(st.st_mode) : (!S_ISREG(st.st_mode) || st.st_nlink != 1))) return 0;
+    int fd = openat(fdof(parent), child, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return 0;
+    struct stat pinned;
+    int ok = !fstat(fd, &pinned) && pinned.st_ino == st.st_ino && pinned.st_dev == st.st_dev;
+    if (ok && directory) ok = sweep_q_idle(path, len);
+    else if (ok) {
+        char self[32];
+        snprintf(self, sizeof self, "%ld\n", (long)getpid());
+        char *argv[] = {"/usr/sbin/lsof", "-nP", "-t", "--", absolute, NULL};
+        ok = probe(argv, self);
+    }
+    close(fd);
+    struct stat visible;
+    if (ok && (lstat(absolute, &visible) || visible.st_dev != pinned.st_dev ||
+               visible.st_ino != pinned.st_ino)) return 0;
+    if (ok) stamp(&st, out);
+    return ok;
 }

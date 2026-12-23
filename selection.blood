@@ -48,7 +48,7 @@ priv fn select_cleanup(report: Report, base: str, yes: bool, protected_paths: Ve
         }
         // Re-run the exact same ownership, Git, open-file and identity checks
         // as a single-item quarantine. Never turn a list of paths into rm.
-        if quarantine("quarantine", item.path, true, yes)? != 0 { code = 1 }
+        if quarantine("quarantine", item.path, true, yes, identity)? != 0 { code = 1 }
     }
     code
 }
@@ -66,4 +66,61 @@ priv fn list_apps(report: Report) -> u8 needs { std.sys.Stdio } fails { std.sys.
     }
     std.sys.Stdio.write_out("${std.json.encode(apps)}\n")?
     if report.errors == 0 { 0 } else { 1 }
+}
+
+// Only present an action for a direct, user-owned application or installer.
+// No arbitrary input paths, permanent deletion, data directories or elevation.
+priv fn trash_selection(report: Report, base: str) -> u8 needs { Directory, Quarantine, std.sys.Stdio } fails { std.sys.IoError } {
+    if report.errors > 0 { return refuse("incomplete inventory. Nothing moved") }
+    if report.items.is_empty() { return 0 }
+    let raw = answer("Move one item to Trash by number, or Enter to cancel > ")?
+    if raw.is_empty() || raw == "q" { return 0 }
+    let number = positive(raw)
+    if number == 0 || number > report.items.len() { return usage_error("invalid selection") }
+    let item = report.items[number - 1]
+    if !physical(item.path) || !std.os.macos() { return refuse("expected a local macOS path") }
+    let name = basename(item.path)
+    let parent = item.path[..item.path.len() - name.len() - 1]
+    if report.mode == "uninstall" {
+        if !item.is_dir || !suffix_matches(name, ".app") ||
+           (parent != join(base, "Applications") && parent != "/Applications") {
+            return refuse("only direct application bundles are eligible")
+        }
+    } else if report.mode != "installer" || item.is_dir || !installer(name) || parent != join(base, "Downloads") {
+        return refuse("only installers directly in Downloads are eligible")
+    }
+    let source = Directory.open(0, parent)
+    if source == 0 { return refuse("cannot pin parent directory") }
+    defer Directory.close(source)
+    let trash = Directory.open(0, join(base, ".Trash"))
+    if trash == 0 { return refuse("private Trash unavailable") }
+    defer Directory.close(trash)
+    let .Some(target) = snapshot(trash, 1) else { return refuse("unsafe Trash") }
+    let expected: Vec<u64> = [0,0,0,0,0,0]
+    let kind: i32 = if item.is_dir { 1 } else { 0 }
+    if Quarantine.candidate(source, name, item.path, kind, mut expected.items.slice_mut(0, 6)) != 1 ||
+        target[0] != expected[0] { return refuse("item in use, unsafe, or on another volume") }
+    if answer("Move ${terminal_path(item.path)} to Trash? App data stays in place. Type yes > ")? != "yes" { return 0 }
+    let .Some(rules) = configured_paths(base, true) else { return refuse("cannot verify protection rules") }
+    if item.is_dir {
+        let bundle = Directory.open(source, name)
+        if bundle == 0 { return refuse("cannot verify app bundle") }
+        defer Directory.close(bundle)
+        let contents = Directory.open(bundle, "Contents")
+        if contents == 0 { return refuse("missing app contents") }
+        defer Directory.close(contents)
+        if Directory.file(contents, "Info.plist") != 1 || !approved_cache(bundle, item.path, false) {
+            return refuse("missing app metadata or protected app contents")
+        }
+    }
+    let current: Vec<u64> = [0,0,0,0,0,0]
+    if excluded(item.path, rules) || Quarantine.untracked(parent, name) != 1 ||
+        Quarantine.candidate(source, name, item.path, kind, mut current.items.slice_mut(0, 6)) != 1 ||
+        current[0] != expected[0] || current[1] != expected[1] ||
+        !pinned(join(base, ".Trash"), target, 1) ||
+        Quarantine.relocate(source, name, trash, name, expected) != 1 {
+        return refuse("item protected, active, changed or already present in Trash")
+    }
+    std.sys.Stdio.write_out("Moved ${terminal_path(name)} to Trash. Restore with Finder.\n")?
+    0
 }

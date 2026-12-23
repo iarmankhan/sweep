@@ -131,7 +131,9 @@ priv fn inventory(command: str, opts: Options) -> u8 needs { std.sys.Env, std.sy
     if defaults {
         let .Some(base) = home_path() else { return usage_error("invalid HOME") }
         let .Some(locations) = locations(command, base) else { return usage_error("unsafe or malformed ~/.config/mole/purge_paths") }
-        roots = move locations
+        if command == "uninstall" && filter.starts_with(join(base, "Applications/")) {
+            roots.push(join(base, "Applications"))
+        } else { roots = move locations }
     } else { roots = words.clone() }
     let cleanup = defaults && (command == "clean" || command == "purge")
     let protected_paths: Vec<str> = []
@@ -154,8 +156,14 @@ priv fn inventory(command: str, opts: Options) -> u8 needs { std.sys.Env, std.sy
             return refuse("cannot verify LaunchAgent references. Use --dry-run and review individual items")
         }
     }
+    let trash = defaults && (command == "uninstall" || command == "installer") && std.os.macos() &&
+        !opts.list && !opts.preview && !json && Directory.terminal() == 1
     let select = cleanup && !opts.preview && !json && (opts.yes || Directory.terminal() == 1)
-    output(report, json, select && !opts.yes)?
+    output(report, json, trash || (select && !opts.yes))?
+    if trash {
+        let .Some(base) = home_path() else { return usage_error("invalid HOME") }
+        return trash_selection(report, base)?
+    }
     if !select && cleanup && !json { std.sys.Stdio.write_out("Preview only. Nothing moved.\n")? }
     if select {
         let .Some(base) = home_path() else { return usage_error("invalid HOME") }

@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import tempfile
 
@@ -134,8 +135,27 @@ def inventory(root):
         assert report(project) == {project / name: 4}
 
 
+def slim(root):
+    # A universal Mach-O with a 1 KiB Intel slice next to a 4 KiB arm64 slice.
+    data = bytearray(9216)
+    struct.pack_into(">II", data, 0, 0xcafebabe, 2)
+    for i, (cpu, subtype, offset, size) in enumerate([(0x100000c, 0, 4096, 4096),
+                                                      (0x1000007, 3, 8192, 1024)]):
+        struct.pack_into(">IIIII", data, 8 + 20*i, cpu, subtype, offset, size, 12)
+        struct.pack_into("<IIIIIIII", data, offset, 0xfeedfacf, cpu, subtype, 2, 1, 16, 0, 0)
+    folder = root / "Universal.app/Contents/MacOS"
+    put(folder / "app", data)
+    put(folder / "truncated", data[:-500])
+    (folder / "alias").symlink_to(folder / "app")
+    before = snapshot(folder)
+    result = json.loads(subprocess.check_output([BIN, "slim", "-n", root, "--json"]))
+    assert result["bytes"] == 1024 and [Path(row["path"]) for row in result["items"]] == [folder / "app"]
+    assert snapshot(folder) == before
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(tmp).resolve())
         inventory(Path(tmp).resolve())
+        slim(Path(tmp).resolve())
     print("Artifact selection, sizes, symlink boundaries and unchanged files passed")
