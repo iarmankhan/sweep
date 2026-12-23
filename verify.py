@@ -1,0 +1,82 @@
+"""Integration checks with real directories. Only create data in a temporary tree."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+BIN = Path(__file__).resolve().with_name("sweep")
+
+
+def report(root, command="scan"):
+    data = json.loads(subprocess.check_output([BIN, command, root, "--json"]))
+    assert data["errors"] == 0, data
+    items = {Path(item["path"]): item["bytes"] for item in data["items"]}
+    assert len(items) == len(data["items"]) and sum(items.values()) == data["bytes"]
+    return items
+
+
+def put(path, data=b""):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+
+
+def snapshot(root):
+    return {p: (p.lstat().st_mode, p.lstat().st_mtime_ns,
+                os.readlink(p) if p.is_symlink() else p.read_bytes() if p.is_file() else None)
+            for p in root.rglob("*")}
+
+
+def check(root):
+    dev = root / "dev"
+    expected = {}
+    for project, marker, folder in [
+        ('app "one"', "package.json", ".next"),
+        ("Rust project", "Cargo.toml", "target"),
+        ("tools", "pyproject.toml", ".pytest_cache"),
+        ("maven", "pom.xml", "target"),
+    ]:
+        put(dev / project / marker)
+        artifact = dev / project / folder
+        put(artifact / "nested" / "data", b"1234567")
+        expected[artifact] = 7
+
+    put(dev / "web/package.json")
+    put(dev / "web/package-lock.json")
+    put(dev / "web/node_modules/.package-lock.json", b"{}")
+    put(dev / "web/node_modules/lib/index.js", b"123")
+    expected[dev / "web/node_modules"] = 5
+    put(dev / "unknown/target/custom", b"important")
+    put(dev / "manual/package.json")
+    put(dev / "manual/node_modules/tool/script.js", b"keep")
+    for project, protected in [("nested", "src/.git/config"), ("wallet", "deploy/app-keypair.json"),
+                               ("source", "Cargo.toml")]:
+        put(dev / project / "Cargo.toml")
+        put(dev / project / "target" / protected, b"preserve")
+    put(root / "outside/file", b"external data")
+    (dev / "link").symlink_to(root / "outside")
+    (dev / "loop").symlink_to(dev)
+    (dev / "Rust project/target/link").symlink_to(root / "outside/file")
+    put(dev / "note", b"hello")
+    os.link(dev / "note", dev / "copy")
+
+    before = snapshot(root)
+    assert report(dev) == expected
+    assert report(dev, "purge") == expected
+    sizes = {}
+    for p in dev.rglob("*"):
+        if p.is_symlink():
+            continue
+        top = dev / p.relative_to(dev).parts[0]
+        sizes[top] = sizes.get(top, 0) + (p.stat().st_size if p.is_file() else 0)
+    assert report(dev, "analyze") == sizes
+    for args in (["clean", dev], ["scan", dev, "--delete"], ["scan", dev / "link"],
+                 ["analyze", dev / "loop/web"], ["scan", dev / "missing"]):
+        assert subprocess.run([BIN, *args], capture_output=True).returncode != 0, args
+    assert snapshot(root) == before
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        check(Path(tmp).resolve())
+    print("Artifact selection, sizes, symlink boundaries and unchanged files passed")

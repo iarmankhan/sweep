@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+priv extern service Directory {
+    fn open(parent: u64, path: [u8]) -> u64 = "sweep_open"
+    fn close(dir: u64) = "sweep_close"
+    fn next(dir: u64, mut name: [u8], mut meta: [u64]) -> i64 = "sweep_next"
+    fn file(dir: u64, name: [u8]) -> i32 = "sweep_file"
+}
+
+@derive(std.Json)
+priv struct Item { path: str, bytes: u64 }
+
+@derive(std.Json)
+priv struct Report {
+    mode: str,
+    bytes: u64 = 0,
+    items: Vec<Item> = [],
+    errors: u64 = 0,
+}
+
+priv const USAGE: str = "Usage: sweep scan|purge|analyze ROOT [--json]\n  scan, purge   inventory developer artifacts (read-only)\n  analyze       list immediate children by recursive size\nSizes are logical bytes. No files are removed.\n"
+
+priv fn file(dir: u64, name: str) -> bool needs { Directory } {
+    Directory.file(dir, name) != 0
+}
+
+// Adapted from Mole's purge_shared.sh and project.sh (Tw93 and contributors,
+// e1180cc). Restrict matching to artifacts with corroborating file markers.
+priv fn discover(parent: u64, dir: u64, name: str) -> Option<Task> needs { Directory } {
+    let matches = match name {
+        "node_modules" => file(parent, "package.json") && (
+            ((file(parent, "package-lock.json") || file(parent, "npm-shrinkwrap.json")) && file(dir, ".package-lock.json")) ||
+            (file(parent, "pnpm-lock.yaml") && file(dir, ".modules.yaml")) ||
+            (file(parent, "yarn.lock") && (file(dir, ".yarn-integrity") || file(dir, ".yarn-state.yml")))
+        ),
+        "target" => file(parent, "Cargo.toml") || file(parent, "pom.xml"),
+        "venv" | ".venv" => file(dir, "pyvenv.cfg"),
+        ".next" | ".nuxt" | ".turbo" | ".parcel-cache" => file(parent, "package.json"),
+        ".pytest_cache" | ".mypy_cache" | ".ruff_cache" => file(parent, "pyproject.toml") || file(parent, "requirements.txt"),
+        _ => { return .Some(Task.Discover) },
+    }
+    // Do not mistake packages inside an unverified artifact for projects.
+    if matches { .Some(Task.Candidate) } else { .None }
+}
+
+priv fn protected(name: str, top: bool) -> bool {
+    if name == ".git" || name.ends_with("-keypair.json") { return true }
+    if !top { return false }
+    match name {
+        "package.json" | "Cargo.toml" | "go.mod" | "pom.xml" | "build.gradle" |
+        "build.gradle.kts" | "Package.swift" | "pyproject.toml" => true,
+        _ => false,
+    }
+}
+
+@derive(Copy)
+priv enum Task { Discover, Analyze, Size, Candidate, Nested }
+
+// JSON quotes ASCII controls. Escape the remaining terminal controls,
+// directional overrides and line separators before presenting filenames.
+priv fn terminal_path(path: str) -> str {
+    let quoted = std.json.encode(path)
+    let out = ""
+    let start: u64 = 0
+    let pos: u64 = 0
+    let hex = "0123456789abcdef"
+    for c in quoted.chars() {
+        let n = c.to_u64()
+        let next = pos + if n < 128 { 1u64 } else if n < 2048 { 2u64 } else if n < 65536 { 3u64 } else { 4u64 }
+        if (n >= 127 && n <= 159) || n == 0x061c || (n >= 0x200e && n <= 0x200f) ||
+            (n >= 0x2028 && n <= 0x202e) || (n >= 0x2066 && n <= 0x2069) {
+            out.push(quoted[start..pos])
+            out.push("\\u")
+            let scale: u64 = 4096
+            while scale > 0 {
+                let digit = n / scale % 16
+                out.push(hex[digit..digit + 1])
+                scale = scale / 16
+            }
+            start = next
+        }
+        pos = next
+    }
+    out.push(quoted[start..])
+    out
+}
+
+priv fn problem(path: str, mut report: Report) needs { std.sys.Stdio } {
+    report.errors += 1
+    std.sys.Stdio.eprintln("sweep: incomplete scan at ${terminal_path(path)}")
+}
+
+priv fn join(path: str, name: str) -> str {
+    if path.ends_with("/") { "${path}${name}" } else { "${path}/${name}" }
+}
+
+// Discovery records only outermost artifacts. Analyze records immediate
+// children. Size and candidate walks never add rows, so totals cannot overlap.
+priv fn walk(dir: u64, path: str, task: Task, depth: u64, mut report: Report) -> Option<u64> needs { Directory, std.sys.Stdio } {
+    let buf = std.bytes.Bytes.zeroed(1024)
+    let meta: Vec<u64> = [0, 0]
+    let total: u64 = 0
+    loop {
+        let n = Directory.next(dir, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, 2))
+        if n == 0 { break }
+        if n < 0 {
+            problem(path, mut report)
+            if n == -2 { break }
+            continue
+        }
+        let name = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+            std.Malformed { .. } => {
+                problem(path, mut report)
+                continue
+            },
+        }
+        if task is .Candidate | .Nested && protected(name, task is .Candidate) { return .None }
+        if meta[0] == 0 { continue }
+        let size = meta[1]
+        if meta[0] == 2 {
+            if task is .Discover && name == ".git" { continue }
+            let child_path = join(path, name)
+            if depth >= 128 {
+                problem(child_path, mut report)
+                continue
+            }
+            let child = Directory.open(dir, name)
+            if child == 0 {
+                problem(child_path, mut report)
+                continue
+            }
+            defer Directory.close(child)
+            let next: Task = match task {
+                .Discover => {
+                    let .Some(choice) = discover(dir, child, name) else { continue }
+                    choice
+                },
+                .Analyze | .Size => .Size,
+                .Candidate | .Nested => .Nested,
+            }
+            let errors = report.errors
+            let .Some(count) = walk(child, child_path, next, depth + 1, mut report) else {
+                if task is .Discover { continue }
+                return .None
+            }
+            if next is .Candidate && errors != report.errors { continue }
+            size = count
+            if next is .Candidate || task is .Analyze {
+                report.items.push(Item { path: child_path, bytes: size })
+            }
+        } else if task is .Discover {
+            continue
+        } else if task is .Analyze {
+            report.items.push(Item { path: join(path, name), bytes: size })
+        }
+        if size > 18446744073709551615u64 - total {
+            problem(path, mut report)
+            return .None
+        }
+        total += size
+    }
+    .Some(total)
+}
+
+priv fn display_size(n: u64) -> str {
+    if n < 1024 { return "${n} B" }
+    let units: Vec<str> = ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"]
+    let scale: u64 = 1024
+    let i: u64 = 0
+    while n / scale >= 1024 && i + 1 < units.len() {
+        scale = scale * 1024
+        i += 1
+    }
+    let decimal = (n % scale) * 10 / scale
+    "${n / scale}.${decimal} ${units[i]}"
+}
+
+priv fn output(report: Report, json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json {
+        std.sys.Stdio.write_out(std.json.encode(report))?
+        std.sys.Stdio.write_out("\n")?
+        return
+    }
+    for item in report.items {
+        let size = display_size(item.bytes)
+        let pad = "           "[size.len()..]
+        let label = "${pad}${size}  ${terminal_path(item.path)}\n"
+        std.sys.Stdio.write_out(label)?
+    }
+    std.sys.Stdio.write_out("Total  ${display_size(report.bytes)}  (${report.bytes} bytes)  |  Items  ${report.items.len()}  |  Errors  ${report.errors}\n")?
+}
+
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, Directory } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        std.sys.Stdio.write_out(USAGE)?
+        return 0
+    }
+    if args.len() < 2 || args.len() > 3 || (args.len() == 3 && args[2] != "--json") ||
+        (args[0] != "scan" && args[0] != "purge" && args[0] != "analyze") {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    let task = if args[0] == "analyze" { Task.Analyze } else { Task.Discover }
+    let report = Report { mode: if task is .Analyze { "analyze" } else { "scan" } }
+    let dir = Directory.open(0, args[1])
+    if dir == 0 {
+        problem(args[1], mut report)
+    } else {
+        defer Directory.close(dir)
+        report.bytes = walk(dir, args[1], task, 0, mut report) ?? 0
+    }
+    report.items.sort_by { (a: Item, b: Item) -> Ordering =>
+        if a.bytes == b.bytes { a.path.cmp(b.path) } else { b.bytes.cmp(a.bytes) }
+    }
+    output(report, args.len() == 3)?
+    if report.errors == 0 { 0 } else { 1 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Directory } {
+        try { run()? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("sweep: output error")
+                1
+            },
+        }
+    }
+}
+
+test "protect nested repositories and keys without excluding installed packages" {
+    assert protected(".git", false)
+    assert protected("token-keypair.json", false)
+    assert protected("package.json", true)
+    assert !protected("package.json", false)
+}

@@ -1,0 +1,9 @@
+Package {
+    name: "sweep"
+    version: "0.1.0"
+    entry: "sweep.main"
+    ffi: Ffi {
+        symbols: ["sweep_open", "sweep_close", "sweep_next", "sweep_file"]
+        common: Link { c_sources: ["directory.c"] }
+    }
+}
