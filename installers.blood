@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+// Read only the ZIP index through one non-following descriptor. Never extract
+// a member or pass a user-supplied filename through a shell or glob parser.
+priv fn installer_zip(parent: u64, name: str, length: u64) -> bool needs { Directory } {
+    if length < 22 || length > 4294967295 { return false }
+    let fd = Directory.slim_open(parent, name)
+    if fd < 0 { return false }
+    defer Directory.slim_close(fd)
+    if Directory.slim_size(fd) != length.to_i64() { return false }
+    let n = if length < 65557 { length } else { 65557u64 }
+    let tail = std.bytes.Bytes.zeroed(n)
+    if Directory.slim_read(fd, length-n, mut tail.slice_mut(0, n)) != n.to_i64() { return false }
+    let p = n-22
+    loop {
+        if std.bytes.load_u32_le(tail, p) == 0x06054b50 &&
+            p + 22 + std.bytes.load_u16_le(tail, p+20).to_u64() == n { break }
+        if p == 0 { return false }
+        p -= 1
+    }
+    let entries = std.bytes.load_u16_le(tail, p+10).to_u64()
+    let bytes = std.bytes.load_u32_le(tail, p+12).to_u64()
+    let start = std.bytes.load_u32_le(tail, p+16).to_u64()
+    // Refuse multi-volume, ZIP64 and malformed indexes.
+    if std.bytes.load_u32_le(tail, p+4) != 0 || entries == 65535 ||
+        entries != std.bytes.load_u16_le(tail, p+8).to_u64() ||
+        start + bytes != length-n+p || bytes < entries * 46 { return false }
+    let header = std.bytes.Bytes.zeroed(46)
+    let filename = std.bytes.Bytes.zeroed(65535)
+    let pos = start
+    for i in 0..entries {
+        if i >= 50 { break }
+        if pos + 46 > start + bytes || Directory.slim_read(fd, pos, mut header.slice_mut(0, 46)) != 46 ||
+            std.bytes.load_u32_le(header, 0) != 0x02014b50 { return false }
+        let size = std.bytes.load_u16_le(header, 28).to_u64()
+        let next = pos + 46 + size + std.bytes.load_u16_le(header, 30).to_u64() + std.bytes.load_u16_le(header, 32).to_u64()
+        if size == 0 || next > start + bytes ||
+            Directory.slim_read(fd, pos+46, mut filename.slice_mut(0, size)) != size.to_i64() { return false }
+        pos = next
+        let member = try { std.text.from_utf8_slice(filename.view_range(0, size))? } catch {
+            std.Malformed { .. } => { continue },
+        }
+        for part in member.split("/") {
+            if part.ends_with(".app") || part.ends_with(".pkg") || part.ends_with(".dmg") || part.ends_with(".xip") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn installer_file(parent: u64, name: str, size: u64) -> bool needs { Directory } {
+    installer(name) || suffix_matches(name, ".iso") ||
+        (suffix_matches(name, ".zip") && installer_zip(parent, name, size))
+}

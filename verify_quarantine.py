@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 
 BINARY = Path(sys.argv[1] if len(sys.argv) > 1 else Path(__file__).with_name("sweep")).resolve()
 
@@ -37,6 +38,29 @@ def interact(home, env, args, prompts, expected=0):
     finally:
         os.close(slave)
         os.close(master)
+
+
+def verify_installer_index(home):
+    downloads = home / "Downloads"
+    nested = downloads / "nested"
+    nested.mkdir(parents=True)
+    env = dict(os.environ, HOME=str(home), MOLE_INSTALLER_SCAN_MAX_DEPTH="2")
+    for name, count in (("app [1].zip", 49), ("late.zip", 50)):
+        with zipfile.ZipFile(downloads / name, "w") as archive:
+            for i in range(count):
+                archive.writestr(str(i), b"")
+            archive.writestr("Bundle.app/Contents/Info.plist", b"fixture")
+    (nested / "disk.ISO").write_bytes(b"fixture")
+    (downloads / "bad.zip").write_bytes(b"bad")
+    (downloads / "alias.zip").symlink_to(downloads / "app [1].zip")
+
+    def candidates():
+        out = subprocess.check_output([BINARY, "installer", "-n", "--json"], env=env)
+        return {Path(row["path"]).name for row in json.loads(out)["items"]}
+
+    assert candidates() == {"app [1].zip", "disk.ISO"}
+    env["MOLE_INSTALLER_SCAN_MAX_DEPTH"] = "1"
+    assert candidates() == {"app [1].zip"}
 
 
 def verify_installers(home, env, trash):
@@ -285,6 +309,8 @@ def verify(home):
 
 if __name__ == "__main__":
     os.umask(0o077)
+    with tempfile.TemporaryDirectory() as tmp:
+        verify_installer_index(Path(tmp).resolve())
     with tempfile.TemporaryDirectory() as tmp:
         verify(Path(tmp).resolve())
     print("Preview, safeguards, private quarantine, history, atomic restore and cache round-trip passed")

@@ -70,13 +70,13 @@ priv fn installer_move(item: Item, base: str, rules: Vec<str>, trash: u64, devic
     let allowed = for folder in ["Downloads", "Library/Downloads", "Public", "Library/Caches/Homebrew/downloads"] {
         if parent == join(base, folder) { break true }
     } else { false }
-    if !allowed || !installer(name) || Quarantine.present(trash, name) != 0 { return .None }
+    if !allowed || Quarantine.present(trash, name) != 0 { return .None }
     let source = Directory.open(0, parent)
     if source == 0 { return .None }
     defer Directory.close(source)
     let meta: Vec<u64> = [0,0,0]
     let stamp: Vec<u64> = [0,0,0,0,0,0]
-    if Directory.app_entry(source, name, mut meta.items.slice_mut(0, 3)) != 1 ||
+    if !installer_file(source, name, item.bytes) || Directory.app_entry(source, name, mut meta.items.slice_mut(0, 3)) != 1 ||
         meta[0] != device || meta[2] != item.bytes || Quarantine.untracked(parent, name) != 1 ||
         Quarantine.candidate(source, name, item.path, 0, mut stamp.items.slice_mut(0, 6)) != 1 ||
         stamp[0] != device || stamp[1] != meta[1] { return .None }

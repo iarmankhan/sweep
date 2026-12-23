@@ -80,7 +80,9 @@ priv fn locations(mode: str, base: str) -> Option<Vec<str>> needs { Directory } 
             paths.push(join(base, name))
         }
     } else if mode == "installer" {
-        for name in ["Downloads", "Public", "Library/Downloads", "Library/Caches/Homebrew"] {
+        for name in ["Downloads", "Desktop", "Documents", "Public", "Library/Downloads", "Library/Caches/Homebrew",
+                     "Library/Containers/com.apple.mail/Data/Library/Mail Downloads",
+                     "Library/Application Support/Telegram Desktop", "Downloads/Telegram Desktop"] {
             paths.push(join(base, name))
         }
     } else if mode == "apps" || mode == "uninstall" {
@@ -96,7 +98,7 @@ priv fn rank(mut report: Report) {
     }
 }
 
-priv fn combined(roots: Vec<str>, mode: str, optional: bool, debug: bool, include_empty: bool) -> Report needs { Directory, std.sys.Stdio } {
+priv fn combined(roots: Vec<str>, mode: str, optional: bool, debug: bool, include_empty: bool, installer_depth: u64) -> Report needs { Directory, std.sys.Stdio } {
     let report = Report { mode: mode.clone() }
     let seen = Set.new<str>()
     for root in roots {
@@ -104,7 +106,7 @@ priv fn combined(roots: Vec<str>, mode: str, optional: bool, debug: bool, includ
         if optional && Directory.probe(root) == 0 { continue }
         let task: Task = match mode {
             "purge" => .Discover,
-            "installer" => .Installer,
+            "installer" => .Installer(installer_depth),
             "apps" | "uninstall" => .Apps,
             "clean" => .Caches(root.len() + if root.ends_with("/") { 0u64 } else { 1u64 }),
             _ => { problem(root, mut report); return report },

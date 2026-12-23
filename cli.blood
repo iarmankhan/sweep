@@ -162,9 +162,15 @@ priv fn inventory(command: str, opts: Options) -> u8 needs { std.sys.Env, std.sy
         }
         return 0
     }
+    let installer_depth = 128u64
+    if command == "installer" && defaults {
+        let setting = std.sys.Env.var("MOLE_INSTALLER_SCAN_MAX_DEPTH") ?? ""
+        installer_depth = if setting.is_empty() { 2u64 } else { positive(setting) }
+        if installer_depth == 0 || installer_depth > 128 { return usage_error("installer scan depth must be 1 to 128") }
+    }
     let report = if command == "clean" && defaults {
         clean_inventory(roots[0], protected_paths, debug)
-    } else { combined(roots, command, defaults, debug, include_empty) }
+    } else { combined(roots, command, defaults, debug, include_empty, installer_depth) }
     if command == "uninstall" {
         let apps = app_inventory(report)
         let chosen = app_selection(apps, words)
@@ -190,6 +196,16 @@ priv fn inventory(command: str, opts: Options) -> u8 needs { std.sys.Env, std.sy
                     std.sys.Stdio.eprintln("Debug session log saved to ~/Library/Logs/mole/mole_debug_session.log")
                 } else { std.sys.Stdio.eprintln("sweep: private debug log unavailable or full") }
             }
+        }
+    }
+    if command == "installer" && !json {
+        if opts.preview { std.sys.Stdio.write_out("DRY RUN MODE  No installers will be moved.\n")? }
+        if report.items.is_empty() && report.errors == 0 {
+            std.sys.Stdio.write_out("No installer files to clean\n")?
+            return 0
+        }
+        if defaults && !opts.preview && Directory.terminal() == 0 {
+            std.sys.Stdio.write_out("Run mo installer in a terminal to choose files.\n")?
         }
     }
     let trash = defaults && command == "installer" && std.os.macos() &&

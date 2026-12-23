@@ -198,7 +198,7 @@ priv fn protected(name: str, top: bool) -> bool {
 }
 
 @derive(Copy)
-priv enum Task { Discover, Size, Candidate, Nested, Apps, Installer, Large(u64), Caches(u64) }
+priv enum Task { Discover, Size, Candidate, Nested, Apps, Installer(u64), Large(u64), Caches(u64) }
 
 // Keep terminal controls and directional overrides out of human output.
 pub fn terminal_path(path: str) -> str {
@@ -242,7 +242,8 @@ priv fn walk(dir: u64, path: str, task: Task, depth: u64, mut report: Report) ->
         if meta[0] == 0 { continue }
         let size = meta[1]
         if meta[0] == 2 {
-            if task is .Discover | .Apps | .Installer | .Large(_) && (git_entry(name) || name == ".sweep-quarantine") { continue }
+            if task is .Discover | .Apps | .Installer(_) | .Large(_) && (git_entry(name) || name == ".sweep-quarantine") { continue }
+            if task is .Installer(limit) { if depth + 1 >= limit { continue } }
             let child_path = join(path, name)
             if task is .Discover && name == "DerivedData" &&
                 (child_path == "Library/Developer/Xcode/DerivedData" ||
@@ -275,7 +276,7 @@ priv fn walk(dir: u64, path: str, task: Task, depth: u64, mut report: Report) ->
                 .Size => .Size,
                 .Caches(_) => planned,
                 .Apps => if suffix_matches(name, ".app") { .Size } else { .Apps },
-                .Installer => if suffix_matches(name, ".pkg") || suffix_matches(name, ".mpkg") { .Size } else { .Installer },
+                .Installer(_) => if suffix_matches(name, ".pkg") || suffix_matches(name, ".mpkg") { .Size } else { task },
                 .Large(_) => task,
                 .Candidate | .Nested => .Nested,
             }
@@ -292,9 +293,9 @@ priv fn walk(dir: u64, path: str, task: Task, depth: u64, mut report: Report) ->
         } else {
             match task {
                 .Discover | .Apps | .Caches(_) => continue,
-                .Installer if !installer(name) => continue,
                 .Large(minimum) if size < minimum => continue,
-                .Installer | .Large(_) => {
+                .Installer(_) | .Large(_) => {
+                    if task is .Installer(_) && !installer_file(dir, name, size) { continue }
                     report.items.push(Item { path: join(path, name), bytes: size })
                 },
                 .Size | .Candidate | .Nested => {},
