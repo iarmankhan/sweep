@@ -29,6 +29,8 @@ def public_member(member):
     member.uid = member.gid = member.mtime = 0
     member.uname = member.gname = ""
     member.pax_headers = {}
+    if member.isdir() or member.isfile():
+        member.mode &= ~0o022
     return member
 
 name = sys.argv[1]

@@ -112,6 +112,12 @@ priv fn probe_allowed(name: str, top: bool) -> bool {
     }
 }
 
+priv fn project_markers() -> Vec<str> {
+    ["package.json", "Cargo.toml", "go.mod", "pyproject.toml", "requirements.txt",
+     "pom.xml", "build.gradle", "terragrunt.hcl", "Gemfile", "composer.json",
+     "pubspec.yaml", "Package.swift", "Makefile", "build.zig", "build.zig.zon"]
+}
+
 priv fn project_container(parent: u64, name: str, device: u64, deadline: u64, nested: bool) -> Option<bool> needs { Directory } {
     let dir = Directory.open(parent, name)
     if dir == 0 { return .Some(false) }
@@ -119,6 +125,7 @@ priv fn project_container(parent: u64, name: str, device: u64, deadline: u64, ne
     if Directory.device(dir) != device { return .Some(false) }
     let buf = std.bytes.Bytes.zeroed(1024)
     let meta: Vec<u64> = [0, 0]
+    let markers = project_markers()
     while Directory.clock_ms() < deadline {
         let n = Directory.next(dir, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, 2))
         if n == 0 { return .Some(false) }
@@ -131,12 +138,7 @@ priv fn project_container(parent: u64, name: str, device: u64, deadline: u64, ne
         if meta[0] == 1 {
             // Mole probes PROJECT_INDICATORS here. Monorepo-only markers
             // determine project ownership later, never the discovery scope.
-            match leaf {
-                "package.json" | "Cargo.toml" | "go.mod" | "pyproject.toml" | "requirements.txt" |
-                "pom.xml" | "build.gradle" | "terragrunt.hcl" | "Gemfile" | "composer.json" |
-                "pubspec.yaml" | "Package.swift" | "Makefile" | "build.zig" | "build.zig.zon" => { return .Some(true) },
-                _ => {},
-            }
+            if markers.contains(leaf) { return .Some(true) }
         } else if !nested && probe_allowed(leaf, false) {
             let .Some(project) = project_container(dir, leaf, device, deadline, true) else { return .None }
             if project { return .Some(true) }

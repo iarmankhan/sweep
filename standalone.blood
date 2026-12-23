@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+// Only packages with Sweep's exact archive or versioned install layout
+// participate. A checkout, an arbitrary PATH hit and a copied binary do not.
+priv fn standalone_folder() -> Option<str> needs { std.sys.Process, std.sys.Env, Directory } {
+    let path = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => { return .None }, }
+    if !physical(path) || !path.ends_with("/sweep") { return .None }
+    let folder = picker_parent(path)
+    if !physical(folder) { return .None }
+    let leaf = basename(folder)
+    for target in ["macos-arm64", "linux-arm64", "linux-x86_64"] {
+        if leaf == "sweep-${SWEEP_VERSION}-${target}" { return .Some(folder) }
+    }
+    let .Some(base) = home_path() else { return .None }
+    if folder == join(base, ".local/opt/sweep/${SWEEP_VERSION}") { return .Some(folder) }
+    .None
+}
+
+priv fn standalone_remove(preview: bool) -> u8 needs { std.sys.Process, std.sys.Env, Directory, Quarantine, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(path) = standalone_folder() else {
+        if preview {
+            std.sys.Stdio.write_out("No supported Sweep installation detected. No files will be removed.\n")?
+            return 0
+        }
+        return refuse("expected a verified Sweep Homebrew installation or an intact standalone package")
+    }
+    let root = Directory.open(0, path)
+    if root == 0 { return refuse("cannot verify the standalone directory") }
+    defer Directory.close(root)
+    let compat = Directory.open(root, "compat")
+    if compat == 0 { return refuse("cannot verify the standalone aliases") }
+    defer Directory.close(compat)
+    let .Some(id) = snapshot(root, 0) else { return refuse("unsafe standalone directory") }
+    let .Some(aliases) = snapshot(compat, 0) else { return refuse("unsafe standalone aliases") }
+    let files: Vec<u64> = [0,0,0,0,0,0, 0,0,0,0,0,0, 0,0,0,0,0,0]
+    if Directory.local(root) != 1 || Quarantine.launchers(root, compat, mut files.items.slice_mut(0, 18)) != 1 {
+        return refuse("cannot verify the standalone executable and both aliases. No files removed")
+    }
+    std.sys.Stdio.write_out("Standalone Sweep. Keep documentation, shell settings, history and quarantine receipts.\n")?
+    for name in ["compat/mo", "compat/mole", "sweep"] {
+        std.sys.Stdio.write_out("  Would remove: ${terminal_path(join(path, name))}\n")?
+    }
+    if preview { return 0 }
+    if Directory.terminal() == 0 { return refuse("interactive confirmation required. Use --dry-run to preview") }
+    if (std.os.current_euid() ?? 0u32) == 0 { return refuse("remove requires a non-root account") }
+    if answer("Permanently remove these three launchers? Type yes to continue > ")? != "yes" { return 0 }
+    if !pinned(path, id, 0) || !pinned(join(path, "compat"), aliases, 0) {
+        return refuse("standalone directory changed. No files removed")
+    }
+    let token = std.bytes.Bytes.zeroed(32)
+    let result = Quarantine.retire(root, compat, files, mut token.slice_mut(0, 32))
+    if result == 0 { return refuse("standalone launchers changed or cannot be staged. No files removed") }
+    if result != 1 {
+        let ticket = try { token.to_str()? } catch { std.Malformed { .. } => { return refuse("inspect standalone staging directory") }, }
+        return refuse("standalone removal incomplete. Inspect ${terminal_path(join(path, ticket))}")
+    }
+    std.sys.Stdio.write_out("Removed the standalone Sweep executable and both aliases.\n")?
+    0
+}

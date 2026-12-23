@@ -4,13 +4,15 @@ namespace sweep
 // Read-only subset of Mole's clean_deep_system at e1180cc. Inspect file
 // metadata on the current user's behalf, never ask for an administrator.
 @derive(Copy)
-priv enum SystemFiles { Caches, Logs, Reports, AdobeGC, Sandbox }
+priv enum SystemFiles { Caches, Logs, Reports, AdobeGC, Sandbox, Power, Memory, DarwinOwners, DarwinOwner, Temp, Wallpaper }
 
 priv fn system_match(group: SystemFiles, name: str) -> bool {
     match group {
         .Caches => name.ends_with(".cache") || name.ends_with(".tmp") || name.ends_with(".log"),
         .Logs => name.ends_with(".log") || name.ends_with(".gz") || name.ends_with(".asl"),
-        .Reports => true,
+        .Reports | .Memory | .Power => true,
+        .DarwinOwners | .DarwinOwner | .Temp => false,
+        .Wallpaper => name.starts_with("CFNetworkDownload_") && name.ends_with(".tmp"),
         .Sandbox => {
             let lower = folded(name)
             !lower.contains(".sqlite") && !lower.contains(".db") && !lower.contains("cookie") &&
@@ -41,14 +43,35 @@ priv struct SystemRoot { relative: str, group: SystemFiles, depth: u64 }
 @derive(Copy)
 priv struct SystemBudget { deadline: u64, remaining: u64 = 50000, matches: u64 = 5000 }
 
+// Darwin wallpaper downloads can be directly under T or one level
+// below it. Never scan login users, other sibling trees or generic tmp.
+priv fn system_child(group: SystemFiles, name: str, depth: u64) -> Option<SystemFiles> {
+    match group {
+        .DarwinOwners => .Some(.DarwinOwner),
+        .DarwinOwner => if name == "T" { .Some(.Temp) } else { .None },
+        .Temp => if name == "com.apple.idleassetsd" { .Some(.Wallpaper) }
+            else if depth > 1 { .Some(.Temp) } else { .None },
+        _ => if depth > 1 { .Some(group) } else { .None },
+    }
+}
+
+priv fn system_stale(group: SystemFiles, age: u64) -> bool {
+    match group {
+        .Sandbox => true,
+        .Wallpaper => age > 3600,
+        .Memory => age > 2592000,
+        _ => age > 604800,
+    }
+}
+
 priv fn system_tree(dir: u64, path: str, device: u64, group: SystemFiles, depth: u64,
                     keep: Vec<str>, mut budget: SystemBudget, mut report: Report) -> bool needs { Directory, std.sys.Stdio } {
     let buf = std.bytes.Bytes.zeroed(1024)
-    let meta: Vec<u64> = [0,0,0,0,0,0,0,0,0]
+    let meta: Vec<u64> = [0,0,0,0,0,0,0,0,0,0,0,0,0]
     loop {
         if budget.remaining == 0 || budget.matches == 0 || Directory.clock_ms() >= budget.deadline { return false }
         budget.remaining -= 1
-        let n = Directory.next(dir, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, 9))
+        let n = Directory.next(dir, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, 13))
         if n == 0 { return true }
         if n == -2 { return false }
         if n < 0 || meta[0] == 0 || meta[8] != device { continue }
@@ -56,20 +79,30 @@ priv fn system_tree(dir: u64, path: str, device: u64, group: SystemFiles, depth:
             std.Malformed { .. } => { continue },
         }
         if meta[0] == 2 {
-            if depth <= 1 || system_protected(name) { continue }
+            let .Some(next) = system_child(group, name, depth) else { continue }
+            if system_protected(name) { continue }
             if group is .Sandbox && !system_match(group, name) { continue }
             let child = if group is .Sandbox { Directory.open_readable(dir, name) } else { Directory.open(dir, name) }
             if child == 0 { continue }
             defer Directory.close(child)
             if Directory.device(child) != device { continue }
-            if !system_tree(child, join(path, name), device, group, depth-1, keep, mut budget, mut report) { return false }
+            let limit = if group is .Temp && next is .Wallpaper { 5u64 } else { depth-1 }
+            if !system_tree(child, join(path, name), device, next, limit, keep, mut budget, mut report) { return false }
         } else {
-            // System logs require seven days of inactivity. Sandboxed cache
-            // files have no age threshold and are always informational.
-            if meta[2] != 1 && !(group is .Sandbox) { continue }
             if meta[6] != 1 || meta[1] == 0 || !system_match(group, name) || system_protected(name) { continue }
             let target = join(path, name)
             if excluded(target, keep) || Directory.file(dir, name) != 1 { continue }
+            // PerfPowerTelemetry/<store>/Current* includes live database
+            // journals. Never count them, even if an old timestamp suggests
+            // inactivity. Report only the runaway background database.
+            if group is .Power && folded(name).starts_with("current") &&
+               folded(picker_parent(path)).ends_with("/library/perfpowertelemetry") {
+                if meta[1] >= 10737418240 && folded(target).ends_with("/backgroundprocessing/currentbackgroundprocessingdb.bgsql") {
+                    std.sys.Stdio.eprintln("Power telemetry database · ${display_size(meta[1])} · active, kept · ${terminal_path(target)}")
+                }
+                continue
+            }
+            if !system_stale(group, meta[9]) { continue }
             clean_add(target, meta[1], false, mut report)
             budget.matches -= 1
         }
@@ -91,6 +124,11 @@ priv fn system_preview(home: str, keep: Vec<str>, mut report: Report) needs { Di
         SystemRoot { relative: "Library/Logs/Adobe", group: .Reports, depth: 5 },
         SystemRoot { relative: "Library/Logs/CreativeCloud", group: .Reports, depth: 5 },
         SystemRoot { relative: "Library/Logs", group: .AdobeGC, depth: 1 },
+        SystemRoot { relative: "private/var/db/diagnostics", group: .Reports, depth: 5 },
+        SystemRoot { relative: "private/var/db/DiagnosticPipeline", group: .Reports, depth: 5 },
+        SystemRoot { relative: "private/var/db/powerlog", group: .Power, depth: 5 },
+        SystemRoot { relative: "private/var/db/reportmemoryexception/MemoryLimitViolations", group: .Memory, depth: 5 },
+        SystemRoot { relative: "private/var/folders/zz", group: .DarwinOwners, depth: 4 },
     ] {
         let path = join(root, policy.relative)
         let dir = Directory.open(0, path)

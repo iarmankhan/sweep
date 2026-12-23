@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+@derive(Copy)
+priv struct DashboardPrefs { cores: u64 = 2, hidden: bool = false }
+
+priv fn read_dashboard(text: str, mut prefs: DashboardPrefs) {
+    for line in text.lines() {
+        let pair = line.split("=")
+        if pair.len() != 2 { continue }
+        let value = pair[1].trim()
+        match pair[0].trim() {
+            "cat_hidden" => { prefs.hidden = value == "true" },
+            "cpu_cores" => { prefs.cores = decimal_field(value) ?? 2 },
+            _ => {},
+        }
+    }
+}
+
+priv fn dashboard_prefs() -> DashboardPrefs needs { std.sys.Env, Directory } {
+    let prefs = DashboardPrefs {}
+    if home_path() is .Some(base) {
+        for app in ["mole", "sweep"] {
+            if setting(base, app, 4) is .Some(data) { read_dashboard(data.text, mut prefs) }
+        }
+    }
+    prefs
+}
+
+// Keep the upstream file read-only. Merge just one key into the current
+// Sweep overlay and compare the prior contents under the settings lock.
+priv fn save_dashboard(key: str, value: str) needs { std.sys.Env, Directory } {
+    let .Some(base) = home_path() else { return }
+    let dir = Directory.open(0, base)
+    if dir == 0 { return }
+    defer Directory.close(dir)
+    for _ in 0..2 {
+        let .Some(previous) = setting(base, "sweep", 4) else { return }
+        let next = ""
+        for line in previous.text.lines() {
+            if line.split("=")[0].trim() != key { next.push("${line}\n") }
+        }
+        next.push("${key}=${value}\n")
+        if Directory.save(dir, 4, previous.text, next) == 1 { return }
+    }
+}
+
+priv fn dashboard_key(key: i32, mut prefs: DashboardPrefs) -> bool needs { std.sys.Env, Directory } {
+    if key == 'c' {
+        prefs.cores = match prefs.cores { 2 => 4, 4 => 8, 8 => 0, _ => 2, }
+        save_dashboard("cpu_cores", "${prefs.cores}")
+    } else if key == 'k' {
+        prefs.hidden = !prefs.hidden
+        save_dashboard("cat_hidden", if prefs.hidden { "true" } else { "false" })
+    }
+    key < 0 || key == 3 || key == 10 || key == 13 || key == 27 || key == 'q' || key == 4
+}
+
+priv fn busiest_cores(loads: Vec<f64>, requested: u64, room: u64, color: bool) -> str {
+    let ranked: Vec<u64> = []
+    for i in 0..loads.len() { ranked.push(i) }
+    ranked.sort_by { (a: u64, b: u64) -> Ordering =>
+        if loads[a] > loads[b] { .Less } else if loads[a] < loads[b] { .Greater } else { a.cmp(b) }
+    }
+    let lines = ""
+    for i in 0..ranked.len() {
+        if i >= room || (requested != 0 && i >= requested) { break }
+        let n = ranked[i]
+        let label = "Core${n+1}"
+        let pad = "        "[label.len()..]
+        lines.push("\n${label}${pad}${gauge(loads[n].to_u64(), color)}")
+    }
+    lines
+}
+
+test "dashboard shows busiest cores with original numbers and respects window height" {
+    let values: Vec<f64> = [5.0, 40.0, 60.0, 95.0]
+    let two = busiest_cores(values, 2, 8, false)
+    assert two.starts_with("\nCore4") && two.contains("\nCore3") && !two.contains("\nCore2")
+    assert busiest_cores(values, 0, 2, false) == two
+    assert busiest_cores(values, 0, 8, false).contains("\nCore1")
+}

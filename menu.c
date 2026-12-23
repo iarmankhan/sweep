@@ -86,7 +86,7 @@ static int read_byte(int timeout) {
 
 // Only the blocking key read uses noncanonical input. Defer termination and
 // suspension until the original settings are back, even on a partial escape.
-static int32_t read_key(int browser) {
+static int32_t read_key(int browser, int ticks) {
     struct termios saved;
     if (tcgetattr(STDIN_FILENO, &saved)) return -1;
     struct termios input = saved;
@@ -104,7 +104,7 @@ static int32_t read_key(int browser) {
             if (sigpending(&pending)) { key = -1; break; }
             for (size_t i = 0; i < sizeof stop / sizeof *stop; i++)
                 if (sigismember(&pending, stop[i])) key = -1;
-            if (key < 0) break;
+            if (key < 0 || (ticks > 0 && --ticks == 0)) break;
         }
         if (key == 27) {
             int prefix = read_byte(70);
@@ -129,8 +129,11 @@ static int32_t read_key(int browser) {
     return key;
 }
 
-int32_t sweep_menu_key(void) { return read_key(0); }
-int32_t sweep_menu_browse_key(void) { return read_key(1); }
+int32_t sweep_menu_key(void) { return read_key(0, 0); }
+int32_t sweep_menu_browse_key(void) { return read_key(1, 0); }
+
+// Read for up to one status frame. Restore the terminal even on signals.
+int32_t sweep_menu_status_key(void) { return read_key(1, 10); }
 
 // Pack rows and columns in a positive signed result.
 int32_t sweep_menu_browse_size(void) {

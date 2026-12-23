@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+// As in Mole's lib/clean/hints.sh, candidate names are guidance only.
+// They never enter the clean report or authorize a purge.
+@derive(Copy)
+priv struct ProjectHints {
+    deadline: u64, per_root: u64, projects: u64 = 0, count: u64 = 0,
+    samples: u64 = 0, bytes: u64 = 0, partial: bool = false,
+    truncated: bool = false, skipped: bool = false,
+}
+
+priv fn hint_tree(dir: u64, path: str, device: u64, depth: u64, inspect: bool, keep: Vec<str>,
+                  mut hints: ProjectHints) needs { Directory } {
+    let buf = std.bytes.Bytes.zeroed(1024)
+    let meta: Vec<u64> = [0,0,0,0,0,0,0,0,0]
+    let children = 0u64
+    while Directory.clock_ms() < hints.deadline {
+        let n = Directory.next(dir, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, 9))
+        if n == 0 { return }
+        if n < 0 { hints.skipped = true; return }
+        if meta[0] != 2 || meta[8] != device { continue }
+        let name = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+            std.Malformed { .. } => { continue },
+        }
+        let target = join(path, name)
+        if !(kind(name) is .Other) && excluded(target, keep) { continue }
+        if kind(name) is .Other {
+            if depth >= 2 || !probe_allowed(name, false) { continue }
+            if depth == 0 {
+                if children >= hints.per_root || hints.projects >= 200 { hints.truncated = true; return }
+                hints.projects += 1
+            } else if children >= 120 { hints.truncated = true; return }
+            children += 1
+            let child = Directory.open(dir, name)
+            if child == 0 { continue }
+            defer Directory.close(child)
+            if Directory.device(child) == device {
+                hint_tree(child, target, device, depth+1, true, keep, mut hints)
+            }
+        } else if inspect && name != "bin" && name != "vendor" {
+            let child = Directory.open(dir, name)
+            if child == 0 { continue }
+            defer Directory.close(child)
+            if Directory.device(child) != device { continue }
+            hints.count += 1
+            if hints.count > 3 { hints.partial = true; continue }
+            let limit = Directory.clock_ms() + 800
+            let scan = AnalysisScan { home: "", measured: meta[5], deadline: if limit < hints.deadline { limit } else { hints.deadline }, details: true }
+            let report = Report { mode: "project_hint" }
+            let _ = analysis_walk(child, target, device, 1, false, mut scan, mut report)
+            if report.errors > 0 || scan.measured > 18446744073709551615u64 - hints.bytes {
+                hints.partial = true
+                continue
+            }
+            hints.samples += 1
+            hints.bytes += scan.measured
+        }
+    }
+    hints.skipped = true
+}
+
+priv fn project_hint(base: str, keep: Vec<str>) needs { Directory, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let seconds = decimal_field(std.sys.Env.var("MOLE_TIMEOUT_HINT_SCAN_SEC") ?? "") ?? 15u64
+    let deadline = Directory.clock_ms() + (if seconds > 3600 { 3600u64 } else { seconds }) * 1000
+    let .Some(config) = preview_roots(base) else { return }
+    let roots = if config.paths.is_empty() { default_project_roots(base) } else { config.paths.clone() }
+    let share = (200 + roots.len() - 1) / roots.len()
+    let hints = ProjectHints { deadline, per_root: if share < 25 { 25u64 } else { share } }
+    for path in roots {
+        if Directory.clock_ms() >= deadline { hints.skipped = true; break }
+        if path.contains("/Library/CloudStorage/") || path.contains("/Library/Mobile Documents/") { continue }
+        let dir = Directory.open(0, path)
+        if dir == 0 { continue }
+        defer Directory.close(dir)
+        let device = Directory.device(dir)
+        if device == 0 || Directory.local(dir) != 1 { continue }
+        let inspect = project_container(dir, ".", device, deadline, true) ?? false
+        hint_tree(dir, path, device, 0, inspect, keep, mut hints)
+    }
+    if hints.count == 0 {
+        if hints.skipped { std.sys.Stdio.write_out("Build artifacts · scan skipped · mo purge\n")? }
+        return
+    }
+    let partial = hints.partial || hints.truncated || hints.skipped
+    if !partial && hints.bytes > 0 && hints.bytes < 209715200 { return }
+    let extra = if hints.truncated || hints.skipped || hints.count > 12 { "+" } else { "" }
+    let command = if hints.samples > 0 && hints.bytes == 0 { "mo purge --include-empty" } else { "mo purge" }
+    let suffix = if partial { "+" } else { "" }
+    let size = if hints.samples == 0 { "" } else { ", ${display_size(hints.bytes)}${suffix}" }
+    std.sys.Stdio.write_out("Build artifacts · ${hints.count}${extra} dirs${size} · ${command}\n")?
+}

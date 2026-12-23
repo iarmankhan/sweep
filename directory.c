@@ -17,6 +17,7 @@
 
 #ifdef __APPLE__
 #include <sys/attr.h>
+#include <CoreFoundation/CoreFoundation.h>
 #include <pwd.h>
 
 // Extended attributes are returned in forkattr order, with 4-byte alignment.
@@ -257,6 +258,12 @@ int64_t sweep_next(uint64_t dir, uint8_t *name, size_t cap, uint64_t *meta, size
             return count == 14 && denied() ? -4 : -1;
         memcpy(name, s, n);
         entry_metadata(fd, s, &st, meta, count);
+        // System cache inventory needs per-family retention in seconds.
+        // Unknown and future timestamps cannot establish inactivity.
+        if (count == 13) {
+            time_t now = time(NULL);
+            meta[9] = st.st_mtime > 0 && st.st_mtime < now ? (uint64_t)(now - st.st_mtime) : 0;
+        }
         if (count == 10) meta[9] = st.st_uid == geteuid() && !(st.st_mode & 07022) &&
             (S_ISDIR(st.st_mode) || (S_ISREG(st.st_mode) && st.st_nlink == 1));
         // Bind installer selections to the scanned file, including edits that
@@ -319,6 +326,20 @@ int32_t sweep_login_target(const uint8_t *parent, size_t len, const uint8_t *s, 
         result = 2;
     sweep_close(dir);
     return result;
+}
+
+// Missing (-2) and unverified (-1) are distinct schedule inputs.
+int64_t sweep_audit_log_age(uint64_t dir, const uint8_t *s, size_t n) {
+    if (!n || n > NAME_MAX || memchr(s, '/', n) || memchr(s, 0, n)) return -1;
+    char name[NAME_MAX + 1];
+    memcpy(name, s, n);
+    name[n] = 0;
+    struct stat st;
+    if (fstatat(dirfd((DIR *)(uintptr_t)dir), name, &st, AT_SYMLINK_NOFOLLOW))
+        return errno == ENOENT ? -2 : -1;
+    time_t now = time(NULL);
+    if (!S_ISREG(st.st_mode) || st.st_mtime <= 0 || now < st.st_mtime) return -1;
+    return now - st.st_mtime;
 }
 
 int32_t sweep_file(uint64_t dir, const uint8_t *s, size_t n) {
@@ -423,5 +444,23 @@ int32_t sweep_flush_allowed(void) {
     return allowed;
 #else
     return 0;
+#endif
+}
+
+// A downloaded iCloud file no longer has SF_DATALESS. A Trash move
+// can still propagate to other devices, including from Desktop/Documents.
+int32_t sweep_installer_local(const uint8_t *path, size_t length) {
+    if (!length || length >= PATH_MAX || path[0] != '/' || memchr(path, 0, length)) return 0;
+#ifdef __APPLE__
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, path, (CFIndex)length, false);
+    if (!url) return 0;
+    CFBooleanRef synced = NULL;
+    int local = CFURLCopyResourcePropertyForKey(url, kCFURLIsUbiquitousItemKey, &synced, NULL)
+                && synced == kCFBooleanFalse;
+    if (synced) CFRelease(synced);
+    CFRelease(url);
+    return local;
+#else
+    return 1;
 #endif
 }

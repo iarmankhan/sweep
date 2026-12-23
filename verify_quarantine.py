@@ -154,6 +154,17 @@ def verify_installer_index(home):
     invalid[invalid.rindex(b"PK\x06\x07") + 8] ^= 1
     large.write_bytes(invalid)
     assert candidates() == {"app [1].zip", "disk.ISO"}
+    # Nested downloads may be selected, but a package or project must
+    # never become a source of installer moves just because it has a disk image.
+    for folder in ("Tool.app", "Project"):
+        (downloads / folder).mkdir()
+        (downloads / folder / "embedded.dmg").touch()
+    (downloads / "Project/pom.xml").touch()
+    preview = json.loads(subprocess.check_output([BINARY, "installer", "-n", "--json"], env=env))
+    assert {row["path"] for row in preview["items"] if not row["review_only"]} == {
+        str(nested / "disk.ISO"), str(downloads / "app [1].zip")}
+    for folder in ("Tool.app", "Project"):
+        (downloads / folder / "embedded.dmg").unlink()
     if os.geteuid() != 0:
         # A privacy-protected default location cannot suppress accessible
         # siblings. Explicit paths still report unreadable descendants.
@@ -249,6 +260,14 @@ def verify_installers(home, env, trash):
     interact(home, env, ("installer",), [(b"by number", b"1,2,1\n"), yes, yes])
     assert not installer.exists() and (trash / installer.name).read_text() == "swap"
     assert not second.exists() and (trash / second.name).read_text() == "pkg"
+
+    for source in ("Desktop", "Documents", "Downloads/Telegram Desktop", "Library/Application Support/Telegram Desktop"):
+        local = home / source / "Local.pkg"
+        local.parent.mkdir(parents=True, exist_ok=True)
+        local.write_bytes(b"fixture")
+        select_in_trash(home, env, "installer")
+        assert not local.exists() and (trash / local.name).read_bytes() == b"fixture"
+        (trash / local.name).unlink()
 
 
 def verify(home):

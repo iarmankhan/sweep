@@ -24,6 +24,7 @@ static const char *filename(int32_t key) {
         case 1: return "whitelist";
         case 2: return "whitelist_optimize";
         case 3: return "whitelist_checks";
+        case 4: return "status_prefs";
         default: return NULL;
     }
 }
@@ -93,7 +94,7 @@ int sweep_create_paths_template(uint64_t home) {
 int32_t sweep_settings_save(uint64_t home, int32_t key, const uint8_t *old, size_t len,
                              const uint8_t *data, size_t size) {
     uint8_t previous[65536];
-    if (key < 0 || key > 2 || size >= sizeof previous) return 0;
+    if (key < 0 || (key > 2 && key != 4) || size >= sizeof previous) return 0;
     int config = owned_child(dirfd((DIR *)(uintptr_t)home), ".config");
     if (config < 0) return 0;
     int folder = owned_child(config, "sweep");

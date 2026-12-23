@@ -122,7 +122,7 @@ priv fn file_move(item: Item, base: str, rules: Vec<str>, trash: u64, device: u6
     let name = basename(item.path)
     let parent = item.path[..item.path.len()-name.len()-1].clone()
     if analyzer && (parent != join(base, "Downloads") || !download_candidate(name)) { return .None }
-    if !installer_folder(base, parent) || Quarantine.present(trash, name) != 0 { return .None }
+    if !installer_folder(base, parent) || Directory.installer_local(item.path) != 1 || Quarantine.present(trash, name) != 0 { return .None }
     let source = Directory.open(0, parent)
     if source == 0 { return .None }
     defer Directory.close(source)
@@ -192,7 +192,8 @@ priv fn trash_selection(report: Report, base: str, choices: Set<u64>) -> u8 need
         defer Directory.close(source)
         if analyzer && !agents_clear(base, plan.parent) { return refuse("cannot exclude LaunchAgent references. ${moved} already moved to Trash") }
         let .Some(latest) = file_move_rules(base, analyzer) else { return refuse("cannot verify protection rules. ${moved} already moved to Trash") }
-        if excluded(item.path, latest) || check.stamp != plan.stamp || !same(source, plan.folder, 0) ||
+        if !installer_folder(base, plan.parent) || Directory.installer_local(item.path) != 1 ||
+            excluded(item.path, latest) || check.stamp != plan.stamp || !same(source, plan.folder, 0) ||
             !pinned(plan.parent, plan.folder, 0) || !pinned(trash_path, target, 1) ||
             Quarantine.relocate(source, plan.name, trash, plan.name, plan.stamp) != 1 {
             std.sys.Stdio.eprintln("sweep: file or destination changed ${terminal_path(item.path)}")

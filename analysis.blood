@@ -204,6 +204,7 @@ priv fn analysis_walk(dir: u64, path: str, device: u64, depth: u64, track_large:
             }
             let target = join(path, name)
             if !trash && scan.details && depth == 0 { cleanable = cleanable_entry(child, target, name) }
+            if report.mode == "project_hint" { add_aged_bytes(meta[5], mut scan.measured, mut report) }
             if aged { scan.old_tree = true }
             if scan.old_tree { add_aged_bytes(meta[5], mut scan.aged_folders, mut report) }
             size = analysis_walk(child, target, device, depth+1, track_large && !folded_directory(path, name), mut scan, mut report)
@@ -220,7 +221,7 @@ priv fn analysis_walk(dir: u64, path: str, device: u64, depth: u64, track_large:
             if scan.details && (link || meta[6] <= 1 || scan.seen.insert("${meta[8]}:${meta[7]}")) &&
                 (meta[10] == 0 || scan.seen.insert("clone:${meta[8]}:${meta[10]}")) {
                 let charge = if fields == 11 && !link { meta[9] } else { size }
-                let actual = if meta[5] < charge { meta[5] } else { charge }
+                let actual = if report.mode == "project_hint" || meta[5] < charge { meta[5] } else { charge }
                 if scan.measured > 18446744073709551615u64 - actual { report.errors += 1; break }
                 scan.measured += actual
                 if link {

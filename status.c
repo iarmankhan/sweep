@@ -32,7 +32,6 @@
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <net/if.h>
-#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -581,15 +580,7 @@ int32_t sweep_metrics(uint64_t *v, size_t count, uint8_t *text, size_t cap) {
     return 0;
 }
 
-// A zero delay polls for Enter without changing terminal settings.
 int32_t sweep_pause_ms(uint64_t ms) {
-    if (!ms) {
-        struct pollfd input = { .fd = STDIN_FILENO, .events = POLLIN };
-        if (poll(&input, 1, 0) <= 0) return 0;
-        char line[256];
-        if (input.revents & POLLIN) (void)read(STDIN_FILENO, line, sizeof line);
-        return 1;
-    }
     struct timespec delay = { .tv_sec = ms / 1000, .tv_nsec = (ms % 1000) * 1000000 };
     while (nanosleep(&delay, &delay)) if (errno != EINTR) return -1;
     return 0;

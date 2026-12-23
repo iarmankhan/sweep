@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 
 from verify import BIN, put
 import verify_quarantine
@@ -172,6 +173,59 @@ def verify_repairs(home):
     assert plistlib.loads(broken.read_bytes()) == {"fixed": True}
 
 
+def verify_standalone(home):
+    home.mkdir(mode=0o700)
+    env = dict(HOME=str(home), PATH="/usr/bin:/bin", TERM="dumb")
+    version = subprocess.check_output([BIN, "--version"], env=env).splitlines()[0].split()[1].decode()
+    root = home / ".local/opt/sweep" / version
+    compat = root / "compat"
+    compat.mkdir(parents=True)
+    binary = root / "sweep"
+    shutil.copy2(BIN, binary)
+    binary.chmod(0o755)
+    mo, mole = compat / "mo", compat / "mole"
+    for alias in (mo, mole):
+        alias.symlink_to("../sweep")
+    notes = compat / "personal"
+    notes.write_bytes(b"keep")
+    other = home / ".local/bin/mo"
+    put(other, b"unrelated")
+
+    preview = subprocess.check_output([mo, "remove", "-n"], env=env)
+    assert all(str(p).encode() in preview for p in (mo, mole, binary)) and b"brew uninstall" not in preview
+    assert subprocess.run([binary, "remove"], env=env, input=b"yes\n", capture_output=True).returncode
+    assert binary.exists() and mo.is_symlink() and mole.is_symlink()
+    if os.geteuid() == 0:
+        return
+    def confirm(reply, expected=0):
+        verify_quarantine.interact(home, env, ["remove"], [(b"Type yes", reply)], expected, mo)
+
+    confirm(b"no\n")
+    def replace_alias():
+        mole.unlink()
+        mole.symlink_to(other)
+        return b"yes\n"
+
+    confirm(replace_alias, 1)
+    assert binary.exists() and mo.is_symlink() and mole.resolve() == other
+    assert subprocess.run([binary, "remove", "-n"], env=env, capture_output=True).returncode
+    mole.unlink()
+    mole.symlink_to("../sweep")
+
+    def replace_binary():
+        binary.rename(home / "original")
+        binary.write_bytes(b"replacement")
+        return b"yes\n"
+
+    confirm(replace_binary, 1)
+    assert binary.read_bytes() == b"replacement" and mo.is_symlink() and mole.is_symlink()
+    (home / "original").replace(binary)
+    confirm(b"yes\n")
+    assert not binary.exists() and not mo.is_symlink() and not mole.is_symlink()
+    assert notes.read_bytes() == b"keep" and other.read_bytes() == b"unrelated"
+    assert list(root.iterdir()) == [compat]
+
+
 def verify(home):
     prefix = home / "brew"
     env = dict(HOME=str(home), HOMEBREW_PREFIX=str(prefix), PATH="/usr/bin:/bin")
@@ -189,6 +243,24 @@ def verify(home):
         (b"q to cancel", b"legacy_overrides_audit\n"), (b"q to cancel", b"s\n")])
     names = json.loads(subprocess.check_output([BIN, "optimize", "--whitelist", "--json"], env=env))
     assert set(names) == {"cache_refresh", "legacy_overrides_audit"} and rules.read_bytes() == b"cache_refresh\n"
+    # Test scheduling without a live periodic utility or admin access.
+    daily = home / "daily.out"
+    isolated = dict(env, MOLE_TEST_MODE="1", MOLE_PERIODIC_LOG=str(daily))
+
+    def schedule():
+        output = subprocess.check_output([BIN, "optimize", "-n"], env=isolated)
+        return next(line for line in output.splitlines() if b"daily, weekly" in line)
+
+    assert b"[due, test mode]" in schedule()
+    daily.touch()
+    assert b"[unchanged]" in schedule()
+    old = time.time() - 9 * 86400
+    os.utime(daily, (old, old))
+    assert b"[due, test mode]" in schedule()
+    daily.unlink()
+    daily.symlink_to(home / "missing")
+    assert b"[unavailable" in schedule()
+
     rules.unlink()
     rules.symlink_to(protections)
     assert subprocess.run([BIN, "optimize", "-n"], env=env, capture_output=True).returncode
@@ -321,6 +393,7 @@ if __name__ == "__main__":
     os.umask(0o077)
     with tempfile.TemporaryDirectory() as tmp:
         verify(Path(tmp).resolve())
+        verify_standalone(Path(tmp).resolve() / "standalone")
         verify_repairs(Path(tmp).resolve() / "repairs")
         verify_databases(Path(tmp).resolve() / "databases")
     print("Maintenance protections, dry runs and confirmed Homebrew commands passed")

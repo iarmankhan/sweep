@@ -37,10 +37,11 @@ priv fn brew_install() -> Option<BrewInstall> needs { Directory, std.sys.Process
 
 // The running executable must belong to this formula's keg. Never search
 // PATH for brew or use a package name taken from the command line.
-priv fn manage_package(command: str, preview: bool) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Stdio, Directory } fails { std.sys.IoError } {
+priv fn manage_package(command: str, preview: bool) -> u8 needs { Quarantine, std.sys.Process, std.sys.Env, std.sys.Stdio, Directory } fails { std.sys.IoError } {
     let action = if command == "update" { "upgrade" } else { "uninstall" }
     let formula = "iarmankhan/tap/sweep"
     let detected = brew_install()
+    if command == "remove" && detected.is_none() { return standalone_remove(preview)? }
     let fetch = if detected is .Some(keg) { command == "update" && keg.keg.starts_with("HEAD-") } else { false }
     let display = if fetch { "upgrade --fetch-HEAD" } else { action.clone() }
     std.sys.Stdio.write_out("Homebrew: brew ${display} ${formula}. Quarantine receipts are separate.\n")?
@@ -107,7 +108,7 @@ priv fn maintenance_plan(disk: bool) -> Vec<Action> {
         plan.push(Action { key: "legacy_overrides_audit", title: "Remove legacy override ${key}",
             command: ["/usr/bin/defaults", "delete", domain, key.clone()] })
     }
-    plan.push(Action { key: "periodic_maintenance", title: "Run daily, weekly and monthly maintenance because daily.out is stale or absent (requires cached administrator access)",
+    plan.push(Action { key: "periodic_maintenance", title: "Run daily, weekly and monthly maintenance when the daily log is stale or absent (requires cached administrator access)",
         command: ["/usr/bin/sudo", "-n", "--", "/usr/sbin/periodic", "daily", "weekly", "monthly"] })
     if disk {
         plan.push(Action { key: "disk_verify", title: "Verify startup volume (can take several minutes)",
@@ -138,9 +139,10 @@ priv fn action_state(action: Action, rules: Vec<str>, protected_paths: Vec<str>,
         }
     }
     if action.key == "network_optimization" { return dns_target(base, rules, protected_paths).state }
-    let isolated = Directory.login_home(base) != 1 || (std.sys.Env.var("MOLE_TEST_NO_AUTH") ?? "") == "1"
+    let testing = (std.sys.Env.var("MOLE_TEST_MODE") ?? "") == "1"
+    let isolated = testing || Directory.login_home(base) != 1 || (std.sys.Env.var("MOLE_TEST_NO_AUTH") ?? "") == "1"
+    if action.key == "periodic_maintenance" { return periodic_state(base, protected_paths, isolated, testing) }
     if isolated && action.command[0] != "/usr/bin/defaults" { return "skipped" }
-    if action.key == "periodic_maintenance" && !periodic_due() { return "skipped" }
     if action.command[0] == "/usr/bin/defaults" {
         let domain = action.command[2]
         let file = if domain == "-g" { ".GlobalPreferences" } else { domain.clone() }
@@ -193,28 +195,32 @@ priv fn inspect_agents(base: str, protections: Vec<str>) needs { Directory, std.
     if unknown > 0 { std.sys.Stdio.write_out("  [incomplete] Some Launch Agents could not be inspected.\n")? }
 }
 
-// Offer periodic only when installed and last run at
-// least a week ago. Refuse non-regular log entries and incomplete scans.
-priv fn periodic_due() -> bool needs { Directory } {
-    if !std.os.macos() { return false }
-    let bin = Directory.open(0, "/usr/sbin")
-    if bin == 0 { return false }
-    defer Directory.close(bin)
-    if Directory.file(bin, "periodic") != 1 { return false }
-    let dir = Directory.open(0, "/private/var/log")
-    if dir == 0 { return false }
-    defer Directory.close(dir)
-    let buf = std.bytes.Bytes.zeroed(1024)
-    let meta: Vec<u64> = [0,0,0]
-    loop {
-        let n = Directory.next(dir, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, 3))
-        if n == 0 { return true }
-        if n < 0 { return false }
-        let name = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
-            std.Malformed { .. } => { return false },
-        }
-        if name == "daily.out" { return meta[0] == 1 && meta[2] == 1 }
+// A test log may demonstrate the schedule but must never authorize the
+// host service. A live run still requires the fixed macOS utility and the
+// same checks after confirmation. Never execute an override from PATH.
+priv fn periodic_state(base: str, protections: Vec<str>, isolated: bool, testing: bool) -> str needs { Directory, std.sys.Env } {
+    let custom = std.sys.Env.var("MOLE_PERIODIC_LOG") ?? ""
+    let path = if custom.is_empty() { "/private/var/log/daily.out" } else { custom.clone() }
+    if !physical(path) { return "unavailable, invalid daily log" }
+    if isolated {
+        if !testing || !path.starts_with("${base}/") { return "skipped" }
+    } else {
+        if !std.os.macos() { return "macOS only" }
+        let bin = Directory.open(0, "/usr/sbin")
+        if bin == 0 { return "unavailable" }
+        defer Directory.close(bin)
+        if Directory.file(bin, "periodic") != 1 { return "unavailable, periodic not installed" }
     }
+    if excluded(path, protections) || excluded("/var/log/daily.out", protections) ||
+       excluded("/private/var/log/daily.out", protections) { return "protected" }
+    let dir = Directory.open(0, picker_parent(path))
+    if dir == 0 { return "unavailable, cannot verify daily log" }
+    defer Directory.close(dir)
+    if Directory.local(dir) != 1 { return "unavailable, nonlocal daily log" }
+    let age = Directory.log_age(dir, basename(path))
+    if age == -1 { return "unavailable, cannot verify daily log" }
+    if age >= 0 && age < 604800 { return "unchanged" }
+    if isolated { "due, test mode" } else { "ready" }
 }
 
 priv struct Repair { path: str, key: str, kind: i32 }

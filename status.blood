@@ -90,13 +90,16 @@ priv fn smart_status(raw: str) -> str {
     }
 }
 
-priv fn dashboard(m: Metrics, screen: i32, partial: bool) -> str {
+priv fn dashboard(m: Metrics, screen: i32, partial: bool, prefs: DashboardPrefs, rows: u64, blink: bool) -> str {
     let color = screen == 2 || screen == 4
     let title = if color { "\x1b[1;38;5;203m◆  SWEEP\x1b[0m" } else { "SWEEP" }
+    let face = if prefs.hidden { "" } else if blink { "  (= -.- =)" } else { "  (= ^.^ =)" }
+    let count = if prefs.cores == 0 { "all" } else { "${prefs.cores}" }
+    let controls = if screen < 3 { "c cores (${count})  k cat  q quit" } else { "c cores (${count})   k mascot   q quit" }
     let diagnosis = status_diagnosis(m, partial)
     let alert = cpu_alert_bar(m.process_alerts, m.process_stale)
     if screen < 3 {
-        return "${title}  /  ${m.health_score}/100\n${diagnosis}${alert}\nCPU     ${m.cpu.usage.to_u64()}%\nMemory  ${m.memory.used_percent.to_u64()}%\nDisk    ${m.disks[0].used_percent.to_u64()}%\nEnter to exit"
+        return "${title}${face}  /  ${m.health_score}/100\n${diagnosis}${alert}\nCPU     ${m.cpu.usage.to_u64()}%\nMemory  ${m.memory.used_percent.to_u64()}%\nDisk    ${m.disks[0].used_percent.to_u64()}%\n${controls}"
     }
     let used = display_size(m.memory.used)
     let ram = display_size(m.memory.total)
@@ -129,7 +132,12 @@ priv fn dashboard(m: Metrics, screen: i32, partial: bool) -> str {
         extra.push("\n${volume.device}  ${volume.used_percent.to_u64()}% used   ${display_size(volume.total-volume.used)} available")
     }
     let detail = if diagnosis == m.health_score_msg { "" } else { "    ${m.health_score_msg}" }
-    "${title}   ${name}   up ${m.uptime}\n${diagnosis}${alert}\nCPU     ${cpu}   ${m.cpu.logical_cpu} logical CPUs${graphics}\nMemory  ${mem}   ${used} / ${ram}${pressure}\nDisk    ${disk}   ${free} available${extra}\n${throughput}${traffic}${power}${process_card(m.top_processes, partial)}\n\nHealth  ${m.health_score}/100${detail}\n\nEnter to exit"
+    let processes = process_card(m.top_processes, partial)
+    let head = "${title}${face}   ${name}   up ${m.uptime}\n${diagnosis}${alert}\nCPU     ${cpu}   ${m.cpu.logical_cpu} logical CPUs"
+    let tail = "${graphics}\nMemory  ${mem}   ${used} / ${ram}${pressure}\nDisk    ${disk}   ${free} available${extra}\n${throughput}${traffic}${power}${processes}\n\nHealth  ${m.health_score}/100${detail}\n\n${controls}"
+    let reserved = head.split("\n").len() + tail.split("\n").len()
+    let cores = busiest_cores(m.cpu.per_core, prefs.cores, delta(rows, reserved), color)
+    "${head}${cores}${tail}"
 }
 
 priv fn delta(now: u64, before: u64) -> u64 {
@@ -276,9 +284,10 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
     let processes = ProcessSample {}
     let previous_links = links()
     let last = Directory.clock_ms()
+    let prefs = if interactive { dashboard_prefs() } else { DashboardPrefs {} }
     let delay: u64 = 30
     loop {
-        if Directory.pause_ms(delay) != 0 { return 1 }
+        if delay > 0 && Directory.pause_ms(delay) != 0 { return 1 }
         let v = sample_slots()
         if Directory.metrics(mut v.items.slice_mut(0, 1064), mut text.slice_mut(0, 960)) != 0 ||
             Directory.space(dir, mut sizes.items.slice_mut(0, 2)) != 0 {
@@ -361,15 +370,17 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
                 std.sys.Stdio.write_out("CPU ${m.cpu.usage.to_u64()}%   Memory ${ram.to_u64()}%   Disk ${disk.to_u64()}%   Health ${m.health_score}/100\n")?
                 return 0
             }
-            std.sys.Stdio.write_out("\x1b[H\x1b[2J${dashboard(m, screen, processes.partial)}\n")?
-            if Directory.pause_ms(0) != 0 { return 0 }
+            let height = Directory.browse_size().to_u64() >> 16
+            let frame = dashboard(m, screen, processes.partial, prefs, height, now / 1000 % 5 == 0)
+            std.sys.Stdio.write_out("\x1b[H\x1b[2J${frame}\n")?
+            if dashboard_key(Directory.status_key(), mut prefs) { return 0 }
         } else {
             std.sys.Stdio.write_out("${std.json.encode(m)}\n")?
             if !watch { return 0 }
         }
         before = move v
         last = now
-        delay = period
+        delay = if interactive { 0 } else { period }
     }
 }
 
@@ -426,9 +437,9 @@ test "dashboard prioritizes failing SMART and attributes load only from current 
         zombie_parents_complete: true, trash_size: 0, trash_approx: false,
         proxy: ProxyStatus { enabled: false, type: "", host: "" }, disk_io: .None,
     }
-    assert dashboard(m, 1, false).contains("SMART failing, back up now")
+    assert dashboard(m, 1, false, DashboardPrefs {}, 14, false).contains("SMART failing, back up now")
     m.disks[0].smart_status = "verified"
-    assert dashboard(m, 3, false).contains("Xcode high CPU")
+    assert dashboard(m, 3, false, DashboardPrefs {}, 24, false).contains("Xcode high CPU")
     assert status_diagnosis(m, true) == "CPU load high"
     m.process_stale = true
     assert status_diagnosis(m, false) == "CPU load high"

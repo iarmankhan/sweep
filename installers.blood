@@ -120,13 +120,26 @@ priv fn installer_file(parent: u64, name: str, size: u64, stamp: Vec<u64>) -> bo
         (suffix_matches(name, ".zip") && installer_zip(parent, name, size, stamp))
 }
 
-// Default inventory includes shared and document folders for review. Only
-// direct children of the existing allowlist can ever enter the Trash plan.
-priv fn installer_folder(base: str, parent: str) -> bool {
-    for folder in ["Downloads", "Library/Downloads", "Public", "Library/Caches/Homebrew/downloads"] {
+// Keep shared, iCloud and Mail inventories read-only. Recheck this policy
+// before each Trash move, including after the user has reviewed the list.
+priv fn installer_folder(base: str, parent: str) -> bool needs { Directory } {
+    if !physical(parent) { return false }
+    for folder in ["Downloads", "Desktop", "Documents", "Library/Downloads", "Public",
+                   "Library/Caches/Homebrew/downloads", "Library/Application Support/Telegram Desktop"] {
         if parent == join(base, folder) { return true }
     }
-    false
+    // A common download layout is Downloads/<product>/Setup.dmg. Do not
+    // enter packages, hidden directories or project trees for removal.
+    let prefix = join(base, "Downloads/")
+    if !parent.starts_with(prefix) { return false }
+    let leaf = parent[prefix.len()..]
+    if leaf.is_empty() || leaf.contains("/") || leaf.contains(".") { return false }
+    let markers = project_markers()
+    for extra in [".git", "Contents/Info.plist", "build.gradle.kts", "Podfile"] { markers.push(extra.clone()) }
+    for marker in markers {
+        if Directory.probe(join(parent, marker)) != 0 { return false }
+    }
+    true
 }
 
 priv fn select_installers(report: Report, base: str, preview: bool) -> u8 needs { Directory, Quarantine, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {

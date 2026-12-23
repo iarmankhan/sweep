@@ -2,6 +2,8 @@
 // OS operations for reversible, descriptor-relative moves. No unlink fallback.
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE 1
+#include <libproc.h>
+#include <mach-o/dyld.h>
 #else
 #define _GNU_SOURCE 1
 #endif
@@ -291,4 +293,91 @@ int32_t sweep_q_ignored(const uint8_t *path, size_t n, const uint8_t *file, size
     char *argv[] = {"/usr/bin/git", "-C", p, "-c", "core.fsmonitor=false",
                     "check-ignore", "-q", "--", name, NULL};
     return probe(argv, "");
+}
+
+// Compare with the running image, not just the executable pathname. The
+// on-disk executable may already have been replaced by another process.
+static int running_image(const struct stat *st) {
+#ifdef __APPLE__
+    struct proc_regionwithpathinfo region;
+    uint64_t address = (uintptr_t)_dyld_get_image_header(0);
+    if (!address || proc_pidinfo(getpid(), PROC_PIDREGIONPATHINFO, address,
+                                 &region, sizeof region) != (int)sizeof region) return 0;
+    return region.prp_vip.vip_vi.vi_stat.vst_dev == st->st_dev &&
+           region.prp_vip.vip_vi.vi_stat.vst_ino == st->st_ino;
+#else
+    struct stat image;
+    return !stat("/proc/self/exe", &image) &&
+           image.st_dev == st->st_dev && image.st_ino == st->st_ino;
+#endif
+}
+
+static const char *const launchers[] = { "mo", "mole", "sweep" };
+
+static int launcher_stamp(int fd, int index, uint64_t *out) {
+    struct stat st;
+    const char *name = launchers[index];
+    if (fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) ||
+        st.st_uid != geteuid() || st.st_nlink != 1) return 0;
+    if (index == 2) {
+        if (!S_ISREG(st.st_mode) || (st.st_mode & 06022) || !running_image(&st)) return 0;
+    } else {
+        const char target[] = "../sweep";
+        char text[sizeof target];
+        if (!S_ISLNK(st.st_mode) ||
+            readlinkat(fd, name, text, sizeof text) != (ssize_t)sizeof target - 1 ||
+            memcmp(text, target, sizeof target - 1)) return 0;
+    }
+    stamp(&st, out);
+    return 1;
+}
+
+int32_t sweep_q_launchers(uint64_t root, uint64_t compat, uint64_t *out, size_t count) {
+    struct stat dir, sub, entry;
+    if (count != 18 || fstat(fdof(root), &dir) || !owner(&dir) ||
+        fstat(fdof(compat), &sub) || !owner(&sub) || dir.st_dev != sub.st_dev ||
+        fstatat(fdof(root), "compat", &entry, AT_SYMLINK_NOFOLLOW) ||
+        sub.st_ino != entry.st_ino || sub.st_dev != entry.st_dev) return 0;
+    for (int i = 0; i < 3; i++)
+        if (!launcher_stamp(fdof(i == 2 ? root : compat), i, out + 6*i) ||
+            out[6*i] != (uint64_t)dir.st_dev) return 0;
+    return 1;
+}
+
+// Stage exactly three reviewed launchers under a fresh private directory.
+// Preserve the stage on any failure. Never follow links or recurse into
+// package contents, which can include unrelated, user-created files.
+int32_t sweep_q_retire(uint64_t root, uint64_t compat, const uint64_t *expected,
+                       size_t count, uint8_t *token, size_t n) {
+    uint64_t current[18];
+    if (!geteuid() || !sweep_q_launchers(root, compat, current, count) ||
+        memcmp(expected, current, sizeof current) || !sweep_q_new(root, token, n)) return 0;
+    char ticket[33];
+    memcpy(ticket, token, 32);
+    ticket[32] = 0;
+    int stage = openat(fdof(root), ticket, O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (stage < 0) return -1;
+    struct stat dir, child;
+    int result = -1;
+    if (fstat(stage, &dir) || !owner(&dir) || (dir.st_mode & 0777) != 0700) goto done;
+    for (int i = 0; i < 3; i++) {
+        int src = fdof(i == 2 ? root : compat);
+        const char *name = launchers[i];
+        if (!launcher_stamp(src, i, current) || memcmp(current, expected + 6*i, 6*sizeof *current)) goto done;
+#ifdef __APPLE__
+        if (renameatx_np(src, name, stage, name, RENAME_EXCL)) goto done;
+#else
+        if (renameat2(src, name, stage, name, RENAME_NOREPLACE)) goto done;
+#endif
+        if (!launcher_stamp(stage, i, current) || memcmp(current, expected + 6*i, 4*sizeof *current)) goto done;
+    }
+    for (int i = 0; i < 3; i++)
+        if (!launcher_stamp(stage, i, current) || memcmp(current, expected + 6*i, 4*sizeof *current) ||
+            unlinkat(stage, launchers[i], 0)) goto done;
+    if (!fstatat(fdof(root), ticket, &child, AT_SYMLINK_NOFOLLOW) &&
+        dir.st_dev == child.st_dev && dir.st_ino == child.st_ino &&
+        !unlinkat(fdof(root), ticket, AT_REMOVEDIR)) result = 1;
+done:
+    close(stage);
+    return result;
 }

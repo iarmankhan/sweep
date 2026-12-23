@@ -306,12 +306,19 @@ def check_compat_report(home):
 
 def check_system_preview(home):
     root = home / ".sweep-system-fixture"
+    background = "private/var/db/powerlog/Library/PerfPowerTelemetry/BackgroundProcessing"
+    active = root / background / "CurrentBackgroundProcessingDB.BGSQL"
+    memory = "private/var/db/reportmemoryexception/MemoryLimitViolations"
+    wallpaper = "private/var/folders/zz/owner/T/com.apple.idleassetsd"
     expected = {
         "Library/Caches/a/b/c/d/bundle.cache", "Library/Caches/a/report.log",
         "Library/Caches/a/report.tmp", "Library/Logs/DiagnosticReports/crash.ips",
         "Library/Logs/Adobe/sub/report.txt", "Library/Logs/CreativeCloud/report",
         "Library/Logs/adobegc.log", "private/var/log/a/b/crash.asl",
         "private/var/log/archive/log.gz", "private/var/log/old.log",
+        "private/var/db/diagnostics/Persist/old.tracev3", "private/var/db/DiagnosticPipeline/item",
+        f"{background}/Archive.BGSQL", f"{memory}/old.report",
+        f"{wallpaper}/CFNetworkDownload_stale.tmp",
     }
     old = time.time() - 9 * 86400
     for name in expected | {
@@ -320,9 +327,16 @@ def check_system_preview(home):
         "Library/Logs/DiagnosticReports/sub/crash.ips", "Library/Logs/other.log",
         "private/var/log/a/b/c/deep.log", "private/var/log/shared.log",
         "private/tmp/old.tmp", "Library/Updates/staged.cache",
+        f"{background}/cURRENT.BGSQL-wal", f"{memory}/recent.report",
+        f"{wallpaper}/ordinary.tmp", "private/var/folders/zz/owner/C/com.apple.idleassetsd/CFNetworkDownload_1.tmp",
+        "private/var/folders/ab/user/T/com.apple.idleassetsd/CFNetworkDownload_2.tmp",
     }:
         put(root / name, b"log")
         os.utime(root / name, (old, old))
+    for name, age in [(f"{memory}/old.report", 32 * 86400), (f"{wallpaper}/CFNetworkDownload_stale.tmp", 7200)]:
+        when = time.time() - age
+        os.utime(root / name, (when, when))
+    put(root / wallpaper / "CFNetworkDownload_live.tmp", b"active")
     put(root / "private/var/log/current.log", b"active")
     (root / "Library/Caches/redirect").symlink_to(root / "Library/Updates")
     (root / "Library/Caches/alias.tmp").symlink_to(root / "Library/Updates/staged.cache")
@@ -338,9 +352,39 @@ def check_system_preview(home):
     assert {str(Path(row["path"]).relative_to(root)) for row in preview["items"]} == expected, preview
     assert all(row["review_only"] and not row["is_dir"] for row in preview["items"])
     assert preview["bytes"] == len(expected) * 3 and not preview["errors"] and snapshot(home) == before
+    # Sparse fixtures must stay outside snapshot(), which reads all bytes.
+    for size in (10 * 1024**3 - 1, 10 * 1024**3):
+        with active.open("wb") as stream:
+            stream.truncate(size)
+        os.utime(active, (old, old))
+        run = subprocess.run(args, env=dict(env, MOLE_TEST_MODE="1"), capture_output=True, check=True)
+        assert json.loads(run.stdout) == preview and active.stat().st_size == size
+        assert (b"Power telemetry database" in run.stderr) == (size == 10 * 1024**3)
+
+
+def check_project_hint(home):
+    env = dict(HOME=str(home), TERM="dumb")
+    config = home / ".config/mole/purge_paths"
+    config.parent.mkdir(parents=True, mode=0o700)
+    config.write_text("~/custom\n")
+    config.chmod(0o600)
+    project = home / "custom/work"
+    for name in ("bin", "vendor", "target"):
+        put(project / name / "file", b"tiny")
+    command = [BIN, "clean", "-n"]
+    assert b"Build artifacts" not in subprocess.check_output(command, env=env)
+    for name in (".next", "dist", "nested/node_modules"):
+        put(project / name / "file", b"tiny")
+    before = snapshot(home)
+    assert "Build artifacts · 4 dirs" in subprocess.check_output(command, env=env, text=True)
+    assert b"scan skipped" in subprocess.check_output(command, env=dict(env, MOLE_TIMEOUT_HINT_SCAN_SEC="0"))
+    assert not json.loads(subprocess.check_output([*command, "--json"], env=env))["items"]
+    assert snapshot(home) == before
 
 
 if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        check_project_hint(Path(tmp).resolve())
     with tempfile.TemporaryDirectory() as tmp:
         check_clean(Path(tmp).resolve())
     with tempfile.TemporaryDirectory() as tmp:

@@ -9,6 +9,24 @@ import sys
 import tempfile
 
 from verify import BIN
+from verify_quarantine import interact
+
+
+def verify_dashboard(home):
+    env = dict(HOME=str(home), TERM="xterm", NO_COLOR="1", PATH="/usr/bin:/bin")
+    upstream = home / ".config/mole/status_prefs"
+    overlay = home / ".config/sweep/status_prefs"
+    upstream.parent.mkdir(parents=True)
+    overlay.parent.mkdir()
+    upstream.write_text("cpu_cores=4\ncat_hidden=true\n")
+    overlay.write_text("future=value\n")
+    interact(home, env, ["status"], [
+        (b"cores (4)", b"c"), (b"cores (8)", b"c"),
+        (b"cores (all)", b"c"), (b"cores (2)", b"k"), (b"(= ", b"q"),
+    ], binary=BIN)
+    assert upstream.read_text() == "cpu_cores=4\ncat_hidden=true\n"
+    assert set(overlay.read_text().splitlines()) == {"cpu_cores=2", "cat_hidden=false", "future=value"}
+    interact(home, env, ["status"], [(b"cores (2)", b"\x1b")], binary=BIN)
 
 
 def verify(home):
@@ -104,6 +122,8 @@ def verify(home):
 
 
 if __name__ == "__main__":
+    os.umask(0o077)
     with tempfile.TemporaryDirectory() as tmp:
         verify(Path(tmp).resolve())
+        verify_dashboard(Path(tmp).resolve())
     print("Native status, sensor ranges and consecutive network samples passed")
