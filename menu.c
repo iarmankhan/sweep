@@ -16,7 +16,7 @@ int32_t sweep_menu_screen(void) {
     if (term && !strcmp(term, "dumb")) return 0;
     struct winsize size = {0};
     ioctl(STDOUT_FILENO, TIOCGWINSZ, &size);
-    int compact = (size.ws_col && size.ws_col < 60) || (size.ws_row && size.ws_row < 16);
+    int compact = (size.ws_col && size.ws_col < 66) || (size.ws_row && size.ws_row < 16);
     return (compact ? 1 : 3) + !(plain && *plain);
 }
 
@@ -58,6 +58,9 @@ int32_t sweep_menu_key(void) {
                 key = arrow == 'A' ? 'k' : arrow == 'B' ? 'j' : 0;
             }
         }
+        // A numeric shortcut launches immediately. Do not pass its queued
+        // Enter or type-ahead to the action's first confirmation prompt.
+        if (key >= '1' && key <= '5') tcflush(STDIN_FILENO, TCIFLUSH);
         while (tcsetattr(STDIN_FILENO, TCSANOW, &saved)) {
             if (errno != EINTR) { key = -1; break; }
         }

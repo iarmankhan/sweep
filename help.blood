@@ -5,7 +5,7 @@ priv fn help(command: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError
     let details = match command {
         "clean" => "clean [HOME] [-n] [--json] [--whitelist]  Preview tool caches and review saved state from already-uninstalled apps. Use --external PATH for a volume preview.",
         "purge" => "purge [ROOT] [-n] [--paths] [--include-empty] [--json]  List or review build outputs.\n  --yes  Quarantine eligible inactive items under default or configured roots.",
-        "installer" => "installer [ROOT] [-n] [--json]  Preview or select a Downloads installer for Trash on macOS.",
+        "installer" => "installer [ROOT] [-n] [--json]  Preview installers or select several for Trash on macOS.",
         "analyze" => "analyze [--json] [PATH...]  Use --json for multiple paths. Alias: analyse.",
         "status" => "status [PATH] [--json | --watch [--interval 1s]]  Show system metrics.",
         "history" => "history [--limit N] [--json]  Read Mole history or use --receipts for Sweep moves. Limit is 1 to 200.",

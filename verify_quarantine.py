@@ -17,7 +17,7 @@ def select_in_trash(home, env, *args, confirm=True):
     interact(home, env, args, [(b"by number", b"1\n"), (b"Type yes", b"yes\n" if confirm else b"no\n")])
 
 
-def interact(home, env, args, prompts):
+def interact(home, env, args, prompts, expected=0):
     # Isolated terminal and fixture HOME. Never send input to a user's TTY.
     master, slave = pty.openpty()
     try:
@@ -28,8 +28,8 @@ def interact(home, env, args, prompts):
                 while marker not in output:
                     assert select.select([master], [], [], 20)[0], output
                     output += os.read(master, 8192)
-                os.write(master, response)
-            assert proc.wait(timeout=30) == 0
+                os.write(master, response() if callable(response) else response)
+            assert proc.wait(timeout=30) == expected
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -37,6 +37,34 @@ def interact(home, env, args, prompts):
     finally:
         os.close(slave)
         os.close(master)
+
+
+def verify_installers(home, env, trash):
+    installer = home / "Downloads/Fixture.dmg"
+    installer.parent.mkdir()
+    installer.write_text("demo")
+    select_in_trash(home, env, "installer", confirm=False)
+    assert installer.read_text() == "demo"
+    second = home / "Library/Downloads/Another.pkg"
+    second.parent.mkdir(parents=True)
+    second.write_text("pkg")
+    yes = (b"Type yes", b"yes\n")
+    interact(home, env, ("installer",), [(b"by number", b"A\n"), yes, (b"Type yes", b"\n")])
+    assert installer.read_text() == "demo" and second.read_text() == "pkg"
+
+    def replace_before_confirm():
+        installer.rename(installer.with_suffix(".old"))
+        installer.write_text("swap")
+        return b"yes\n"
+
+    interact(home, env, ("installer",), [(b"by number", b"1,2\n"),
+             (b"Type yes", replace_before_confirm), yes], expected=1)
+    assert installer.read_text() == "swap" and not (trash / installer.name).exists()
+    assert not second.exists() and (trash / second.name).read_text() == "pkg"
+    (trash / second.name).rename(second)
+    interact(home, env, ("installer",), [(b"by number", b"1,2,1\n"), yes, yes])
+    assert not installer.exists() and (trash / installer.name).read_text() == "swap"
+    assert not second.exists() and (trash / second.name).read_text() == "pkg"
 
 
 def verify(home):
@@ -218,6 +246,12 @@ def verify(home):
     cache = home / ".cache/pip"
     cache.mkdir(parents=True)
     (cache / "index").write_text("cached")
+    second = home / ".cache/ruff"
+    second.mkdir()
+    (second / "index").write_text("second")
+    interact(home, dict(env, TERM="xterm-256color"), (), [
+        (b"Q Quit", b"1\n"), (b"comma-separated", b"1,2\n"), (b"Type yes", b"no\n")])
+    assert cache.is_dir() and second.is_dir() and not history()
     cli("quarantine", cache, "--apply")
     [entry] = history()
     cli("restore", entry["receipt"], "--apply")
@@ -238,13 +272,7 @@ def verify(home):
         dest.rmdir()
         cli("trash", receipt, "--apply")
         assert (dest / "index").read_text() == "cached" and history() == []
-        installer = home / "Downloads/Fixture.dmg"
-        installer.parent.mkdir()
-        installer.write_text("demo")
-        select_in_trash(home, env, "installer", confirm=False)
-        assert installer.read_text() == "demo"
-        select_in_trash(home, env, "installer")
-        assert not installer.exists() and (trash / installer.name).read_text() == "demo"
+        verify_installers(home, env, trash)
         app = home / "Applications/Fixture.app"
         (app / "Contents").mkdir(parents=True)
         (app / "Contents/Info.plist").write_text("<plist><dict><key>CFBundleIdentifier</key><string>org.sweep.fixture</string></dict></plist>")

@@ -82,13 +82,7 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, Direc
     }
     if value_for == "--limit" { return refuse("Missing value for --limit") }
     if !value_for.is_empty() { return usage_error("missing ${value_for} value") }
-    if command.is_empty() {
-        command = menu()?
-        if command.ends_with("-preview") {
-            opts.preview = true
-            command = command[..command.len() - 8].clone()
-        }
-    }
+    if command.is_empty() { command = menu()? }
     if command.is_empty() { return 0 }
     if command == "help" { return help("")? }
     if opts.with_data && (opts.keep_data || opts.list) {
