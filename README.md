@@ -5,60 +5,60 @@ Find build artifacts, explore large directories, and move individual caches asid
 ![Sweep terminal menu](docs/menu.png)
 
 > **Breaking change in RC 18 and later**
-> `mo purge --yes` and `mole purge --yes` permanently delete eligible build artifacts. Preview first with `mo purge -n`. In RC 25, terminal input requires selection and confirmation even with `--yes`. Scripts with nonterminal input still run unattended. For a recoverable move, use `sweep purge --yes`. [Review the safeguards](docs/compatibility.md#permanent-project-removal) before upgrading scripts.
+> `mo purge --yes` and `mole purge --yes` permanently delete eligible build artifacts. Preview first with `mo purge -n`. Since RC 25, terminal input requires selection and confirmation even with `--yes`. Scripts with nonterminal input still run unattended. For a recoverable move, use `sweep purge --yes`. [Review the safeguards](docs/compatibility.md#permanent-project-removal) before upgrading scripts.
 
-[Development compatibility and test results](docs/compatibility.md#evidence) cover the newer changes on main, including 131 unchanged Mole cases on Apple silicon and 139 on Linux. See [remaining migration differences](docs/compatibility.md#where-scripts-still-differ) before switching an existing job.
+[Development compatibility and test results](docs/compatibility.md#evidence) include 135 unchanged Mole cases on Apple silicon for RC 27 and 140 on Linux for the newer development build. See [remaining migration differences](docs/compatibility.md#where-scripts-still-differ) before switching an existing job.
 
 ## Project discovery and analysis on Apple silicon
 
-Sweep RC 25 analyzed 6,000 generated files in **11.685 ms** on an Apple silicon Mac running macOS 27.2.1. Mole’s native Go analyzer took **38.266 ms** on the same input. These are medians over 11 rounds after warmup. Each fixture has one artifact per project. The benchmark checks paths, counts and sizes before accepting a timing.
+Sweep RC 27 analyzed 6,000 generated files in **10.152 ms** on a hosted Apple silicon runner with macOS 26.7.3. Mole’s native Go analyzer took **16.693 ms** on the same input. These are medians over 11 rounds after warmup. Each fixture has one artifact per project. The benchmark checks paths, counts and sizes before accepting a timing.
 
 | Projects | Files per artifact | Sweep `analyze --json` | Sweep without batching | Mole native Go analyzer |
 | ---: | ---: | ---: | ---: | ---: |
-| 3 | 10 | 5.662 ms | 5.800 ms | 37.547 ms |
-| 60 | 10 | 8.897 ms | 10.702 ms | 41.609 ms |
-| 3 | 2,000 | 11.685 ms | 30.232 ms | 38.266 ms |
+| 3 | 10 | 4.511 ms | 5.512 ms | 17.366 ms |
+| 60 | 10 | 7.526 ms | 8.783 ms | 18.973 ms |
+| 3 | 2,000 | 10.152 ms | 21.569 ms | 16.693 ms |
 
 The unbatched column runs the same Sweep executable with `SWEEP_ANALYZE_BULK=0`. It isolates the effect of reading nested metadata in batches. In an [earlier RC 12 run on a different Mac](benchmarks/rc12-macos-arm64.csv), Mole won the 6,000-file case at 26.474 ms against Sweep’s 29.057 ms.
 
 | Projects | Files per artifact | Sweep `purge -n --json` | Mole Bash scanner with `find` |
 | ---: | ---: | ---: | ---: |
-| 3 | 10 | 6.366 ms | 969.571 ms |
-| 60 | 10 | 10.867 ms | 4,683.373 ms |
-| 3 | 2,000 | 21.952 ms | 985.229 ms |
+| 3 | 10 | 5.450 ms | 497.530 ms |
+| 60 | 10 | 8.775 ms | 3,908.948 ms |
+| 3 | 2,000 | 15.879 ms | 489.634 ms |
 
-[RC 25 Mac samples](benchmarks/rc25-samples-macos-arm64.csv) · [Deletion history](benchmarks/rc25-history-macos-arm64.csv) · [Rotated operations](benchmarks/rc25-operations-macos-arm64.csv) · [Benchmark script](benchmark.py) · [Tested revision](https://github.com/iarmankhan/sweep/commit/f2823511bd6672fe1f03ddd8c3fe7fa105451281)
+[RC 27 Mac samples](benchmarks/rc27-samples-macos-arm64.csv) · [Deletion history](benchmarks/rc27-history-macos-arm64.csv) · [Rotated operations](benchmarks/rc27-operations-macos-arm64.csv) · [Benchmark script](benchmark.py) · [Tested revision](https://github.com/iarmankhan/sweep/commit/1e354ba543cc7232041359a6d5633d0d4c50bb1b)
 
 This comparison includes process startup and path discovery on generated projects. It does not measure deleting files, interactive use or a full Mac cleanup. Discovery rules differ outside these fixtures.
 
 ## Looking up recent deletions on Linux
 
-This test runs both CLIs with `history --json --limit 20` against generated deletion logs and empty session logs. It checks the newest 20 paths independently and compares the entire parsed JSON response in every round. These are RC 20 Linux x86-64 medians over 11 measured rounds after warmup, alternating command order.
+This test runs both CLIs with `history --json --limit 20` against generated deletion logs and empty session logs. It checks the newest 20 paths independently and compares the entire parsed JSON response in every round. These are RC 27 Linux x86-64 medians over 11 measured rounds after warmup, alternating command order.
 
 | Log rows | Sweep | Mole |
 | ---: | ---: | ---: |
-| 100 | 0.845 ms | 26.692 ms |
-| 75,000 | 0.909 ms | 27.886 ms |
-| 310,000 | 0.815 ms | 27.568 ms |
+| 100 | 0.891 ms | 30.709 ms |
+| 75,000 | 0.912 ms | 30.756 ms |
+| 310,000 | 0.898 ms | 30.691 ms |
 
-[Raw history samples](benchmarks/rc20-history-linux-x86_64.csv) · [Benchmark script](benchmark.py)
+[Raw history samples](benchmarks/rc27-history-linux-x86_64.csv) · [Benchmark script](benchmark.py)
 
 ## Reading a session across rotated logs
 
-One cleanup starts in `operations.log.old` and ends in `operations.log`. Both commands must return the same JSON session, start and end times, and action counts. In the larger fixture the rotated file alone exceeds 16 MiB. These are RC 20 medians on Linux x86-64 over 11 rounds after warmup, alternating command order.
+One cleanup starts in `operations.log.old` and ends in `operations.log`. Both commands must return the same JSON session, start and end times, and action counts. In the larger fixture the rotated file alone exceeds 16 MiB. These are RC 27 medians on Linux x86-64 over 11 rounds after warmup, alternating command order.
 
 | Actions | Sweep | Mole |
 | ---: | ---: | ---: |
-| 100 | 0.875 ms | 24.324 ms |
-| 75,000 | 34.349 ms | 136.997 ms |
+| 100 | 0.934 ms | 27.250 ms |
+| 75,000 | 35.678 ms | 152.078 ms |
 
-[Raw operations samples](benchmarks/rc20-operations-linux-x86_64.csv) · [Benchmark script](benchmark.py)
+[Raw operations samples](benchmarks/rc27-operations-linux-x86_64.csv) · [Benchmark script](benchmark.py)
 
 ## Trying the Mole command interface
 
-[Download the 0.3.0 RC 25 prerelease](https://github.com/iarmankhan/sweep/releases/tag/v0.3.0-rc.25) for Apple silicon or Linux. It includes `mo` and `mole` entry points, a Blood-themed menu, live status, multi-path JSON Lines analysis and reversible project cleanup. It runs without a Mole installation. Homebrew v0.2.0 predates these changes.
+[Download the 0.3.0 RC 27 prerelease](https://github.com/iarmankhan/sweep/releases/tag/v0.3.0-rc.27) for Apple silicon or Linux. It includes `mo` and `mole` entry points, a Blood-themed menu, live status, multi-path JSON Lines analysis and reversible project cleanup. It runs without a Mole installation. Homebrew v0.2.0 predates these changes.
 
-[Check which scripts still behave differently](docs/compatibility.md#where-scripts-still-differ) before switching. RC 25 passed 128 selected unchanged Mole CLI tests on Apple silicon and [133 on each Linux runner](https://github.com/iarmankhan/sweep/actions/runs/51413265327). The separate Mac check used disposable fixtures and compared JSON results with Mole’s native analyzer on a shared fixture. Review the [command map](docs/compatibility.md#command-map) before using it. Cleanup behavior and some JSON formats differ.
+[Check which scripts still behave differently](docs/compatibility.md#where-scripts-still-differ) before switching. RC 27 passed 135 selected unchanged Mole CLI tests on Apple silicon and [136 on each Linux runner](https://github.com/iarmankhan/sweep/actions/runs/51426642352). The separate Mac check used disposable fixtures and compared JSON results with Mole’s native analyzer on a shared fixture. Review the [command map](docs/compatibility.md#command-map) before using it. Cleanup behavior and some JSON formats differ.
 
 ```sh
 scripts/build-release.sh
