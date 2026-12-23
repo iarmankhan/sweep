@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/mount.h>
 #include <unistd.h>
 #endif
 
@@ -31,9 +32,19 @@ int32_t sweep_lint_plist(uint64_t dir, const uint8_t *name, size_t n) {
     struct stat st, after;
     uint8_t *bytes = NULL;
     if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
-        st.st_nlink != 1 || (st.st_mode & 0022) || st.st_size <= 0 ||
+        st.st_nlink != 1 || (st.st_mode & 0022) || st.st_size < 0 ||
         st.st_size > 4 * 1024 * 1024 || (st.st_flags & SF_DATALESS)) goto done;
     size_t size = (size_t)st.st_size;
+    // An empty Finder list fails plutil lint. Other empty preference
+    // files can be deliberate placeholders and must remain unclassified.
+    if (!size) {
+        if (n >= 5 && !memcmp(leaf + n - 5, ".sfl", 4) &&
+            (leaf[n-1] == '2' || leaf[n-1] == '3' || leaf[n-1] == '4') &&
+            !fstat(fd, &after) && !after.st_size &&
+            after.st_ctimespec.tv_sec == st.st_ctimespec.tv_sec &&
+            after.st_ctimespec.tv_nsec == st.st_ctimespec.tv_nsec) result = 1;
+        goto done;
+    }
     bytes = malloc(size);
     if (!bytes) goto done;
     for (size_t used = 0; used < size;) {
@@ -211,15 +222,13 @@ void sweep_smart_status(const char *source, char *result, size_t cap, uint64_t d
 }
 #endif
 
-// Fixed, local queries only. A timeout, truncated response or partial read
-// must never be treated as evidence that the route is safe for a DNS reset.
-int64_t sweep_audit_dns_probe(int32_t mode, uint8_t *buf, size_t cap) {
 #ifdef __APPLE__
-    char *services[] = {"/usr/sbin/scutil", "--nc", "list", NULL};
-    char *route[] = {"/sbin/route", "-n", "get", "default", NULL};
+// Accept only a successful complete reply. A truncated response must never
+// be treated as evidence that a DNS refresh or backup probe is safe.
+static int64_t query_text(char **args, uint8_t *buf, size_t cap) {
     int out[2];
-    if ((mode != 0 && mode != 1) || !cap || pipe(out)) return -1;
-    int32_t result = run_probe(mode ? route : services, out, 2000);
+    if (!cap || pipe(out)) return -1;
+    int32_t result = run_probe(args, out, 2000);
     close(out[1]);
     size_t used = 0;
     int complete = 0;
@@ -232,6 +241,44 @@ int64_t sweep_audit_dns_probe(int32_t mode, uint8_t *buf, size_t cap) {
     }
     close(out[0]);
     return complete && used && !memchr(buf, 0, used) ? (int64_t)used : -1;
+}
+
+// tmutil opens mounted volumes even for status. Consult the cached mount
+// table before every query to avoid touching a network share.
+static int local_mounts_only(void) {
+    struct statfs *mounts = NULL;
+    int count = getmntinfo(&mounts, MNT_NOWAIT);
+    if (!mounts || count < 1) return 0;
+    for (int i = 0; i < count; ++i)
+        if (!(mounts[i].f_flags & MNT_LOCAL) && strcmp(mounts[i].f_fstypename, "autofs")) return 0;
+    return 1;
+}
+#endif
+
+int64_t sweep_audit_snapshot_probe(int32_t mode, uint8_t *buf, size_t cap) {
+#ifdef __APPLE__
+    char *config[] = {"/usr/bin/defaults", "read", "/Library/Preferences/com.apple.TimeMachine", "AutoBackup", NULL};
+    char *status[] = {"/usr/bin/tmutil", "status", NULL};
+    char *list[] = {"/usr/bin/tmutil", "listlocalsnapshots", "/", NULL};
+    if (!local_mounts_only()) return -1;
+    switch (mode) {
+        case 0: return query_text(config, buf, cap);
+        case 1: return query_text(status, buf, cap);
+        case 2: return query_text(list, buf, cap);
+        default: return -1;
+    }
+#else
+    (void)mode; (void)buf; (void)cap;
+    return -1;
+#endif
+}
+
+int64_t sweep_audit_dns_probe(int32_t mode, uint8_t *buf, size_t cap) {
+#ifdef __APPLE__
+    char *services[] = {"/usr/sbin/scutil", "--nc", "list", NULL};
+    char *route[] = {"/sbin/route", "-n", "get", "default", NULL};
+    if (mode != 0 && mode != 1) return -1;
+    return query_text(mode ? route : services, buf, cap);
 #else
     (void)mode; (void)buf; (void)cap;
     return -1;

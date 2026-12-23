@@ -51,6 +51,40 @@ priv fn network_audit_result(route: i32, dns: i32) -> str {
     "${status}, example.com resolved"
 }
 
+// A failed probe is not a diagnosis. Offer a reset only for a reachable
+// direct interface with an explicitly requested, unsuccessful lookup.
+priv fn stack_health(route: i32, dns: i32) -> str {
+    if route == 1 && dns == 0 { return "ready" }
+    if route == 1 && dns == 1 { return "unchanged" }
+    network_audit_result(route, dns)
+}
+
+priv fn network_stack_state(base: str) -> str needs { Directory, std.sys.Env } {
+    let vpn = folded(std.sys.Env.var("MOLE_ASSUME_VPN_ACTIVE") ?? "")
+    if vpn == "yes" || vpn == "true" || vpn == "1" { return "skipped, active VPN detected" }
+    if !std.os.macos() || Directory.login_home(base) != 1 || std.sys.Env.var("MOLE_TEST_MODE").is_some() ||
+       std.sys.Env.var("MOLE_TEST_NO_AUTH").is_some() { return "skipped" }
+    for key in ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "MOSH_CONNECTION"] {
+        if std.sys.Env.var(key).is_some() { return "skipped, remote session" }
+    }
+    if Directory.flush_allowed() != 1 || !dns_services_idle(dns_probe(0)) || !dns_direct_route(dns_probe(1)) {
+        return "skipped, possible VPN or unknown tunnel state"
+    }
+    let lookup = (std.sys.Env.var("SWEEP_NETWORK_PROBE") ?? "") == "1"
+    let dns = if lookup { Directory.audit_lookup() } else { -2 }
+    if dns == 0 && (Directory.flush_allowed() != 1 || !dns_services_idle(dns_probe(0)) || !dns_direct_route(dns_probe(1))) {
+        return "skipped, network changed"
+    }
+    stack_health(1, dns)
+}
+
+test "network repair requires a live direct route and a definite lookup failure" {
+    assert stack_health(1, 0) == "ready"
+    assert stack_health(1, 1) == "unchanged"
+    assert stack_health(1, -2) != "ready" && stack_health(1, -1) != "ready"
+    assert stack_health(0, 0) != "ready" && stack_health(-1, 0) != "ready"
+}
+
 priv fn maintenance_audits(base: str, rules: Vec<str>, protections: Vec<str>) needs { Directory, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     if !std.os.macos() || Directory.login_home(base) != 1 || (std.sys.Env.var("MOLE_TEST_NO_AUTH") ?? "") == "1" { return }
     if !disabled(rules, "login_items_audit") && protections.is_empty() {
@@ -65,18 +99,6 @@ priv fn maintenance_audits(base: str, rules: Vec<str>, protections: Vec<str>) ne
         let summary = audit_spotlight()
         std.sys.Stdio.write_out("  [read-only] Spotlight search rules: ${summary}.\n")?
     }
-    if disabled(rules, "network_stack_optimize") { return }
-    let vpn = folded(std.sys.Env.var("MOLE_ASSUME_VPN_ACTIVE") ?? "")
-    let summary = if vpn == "yes" || vpn == "true" || vpn == "1" || Directory.flush_allowed() == 0 {
-        "skipped, possible VPN or unknown tunnel state"
-    } else {
-        let route = Directory.audit_network(0)
-        let dns = if (std.sys.Env.var("SWEEP_NETWORK_PROBE") ?? "") == "1" && Directory.flush_allowed() == 1 {
-            Directory.audit_network(1)
-        } else { -2 }
-        network_audit_result(route, dns)
-    }
-    std.sys.Stdio.write_out("  [read-only] Network stack: ${summary}.\n")?
 }
 
 test "Spotlight switches and invalid preference rules never count as missing apps" {

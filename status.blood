@@ -46,6 +46,8 @@ priv struct Metrics {
     path: str, capacity: u64, available: u64,
     collected_at: str, host: str, uptime: str, uptime_seconds: u64, platform: str, procs: u64,
     cpu: CpuInfo, gpu: Vec<GpuInfo>, memory: MemoryInfo, disks: Vec<DiskInfo>, hardware: HardwareInfo,
+    // Mole disables standalone sensors and emits null for this field.
+    sensors: Option<Vec<SensorReading>> = .None, bluetooth: Option<Vec<BluetoothDevice>> = .None,
     batteries: Vec<BatteryInfo>, thermal: ThermalInfo, network_history: TrafficHistory,
     health_score: u64, health_score_msg: str,
     process_watch: ProcessWatchConfig = ProcessWatchConfig {}, process_alerts: Option<Vec<ProcessAlert>> = .None,
@@ -269,6 +271,10 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
     let deadline = Directory.clock_ms() + 1000
     let external = Directory.volume_info(dir, deadline, mut volume.slice_mut(0, 2240))
     let extra = other_volumes(sample_text(volume, 1024, 1024), [], deadline)
+    let probe_bluetooth = !interactive && (std.sys.Env.var("SWEEP_SKIP_BLUETOOTH") ?? "") != "1"
+    let full_bluetooth = (std.sys.Env.var("SWEEP_BLUETOOTH") ?? "") == "full"
+    let devices: Option<Vec<BluetoothDevice>> = .None
+    let refresh_devices = 0u64
     let hz = Directory.refresh_rate()
     let refresh_extra = Directory.clock_ms() + 5000
     let refresh_volume = Directory.clock_ms() + 120000
@@ -288,6 +294,12 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
     let delay: u64 = 30
     loop {
         if delay > 0 && Directory.pause_ms(delay) != 0 { return 1 }
+        // Match Mole's fast first watch frame. Run the slower device probe
+        // only for snapshots and later watch frames, never in the dashboard.
+        if probe_bluetooth && (!watch || !history.rx_history.is_empty()) && Directory.clock_ms() >= refresh_devices {
+            devices = .Some(bluetooth_snapshot(full_bluetooth))
+            refresh_devices = Directory.clock_ms() + 30000
+        }
         let v = sample_slots()
         if Directory.metrics(mut v.items.slice_mut(0, 1064), mut text.slice_mut(0, 960)) != 0 ||
             Directory.space(dir, mut sizes.items.slice_mut(0, 2)) != 0 {
@@ -362,7 +374,7 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
                 adapter_power: v[30].to_f64(), system_power: v[31].to_f64()/1000.0,
                 battery_power: (v[32].to_f64() - v[33].to_f64())/1000.0 },
             trash_size: trash.bytes, trash_approx: trash.approx,
-            proxy: proxy.clone(), batteries: move batteries, disk_io: move io, network: move network, network_history: history.clone(),
+            bluetooth: devices.clone(), proxy: proxy.clone(), batteries: move batteries, disk_io: move io, network: move network, network_history: history.clone(),
         }
         if interactive {
             let screen = Directory.menu_screen()

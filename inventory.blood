@@ -37,10 +37,23 @@ priv fn installer(name: str) -> bool {
 
 // Only these application/leaf pairs may move. Discovery also lists other
 // rebuildable paths for review, including browser caches.
-priv fn editor_owner(home: str, path: str) -> str {
+priv fn cache_owner(home: str, path: str) -> str {
     let support = join(home, "Library/Application Support/")
     if !path.starts_with(support) { return "" }
-    let parts = path[support.len()..].clone().split("/")
+    let relative = path[support.len()..].clone()
+    // Mole's named Electron cache targets. Session data, settings and
+    // service worker storage beside these directories are not disposable.
+    match relative {
+        "discord/Cache" => { return "Discord" },
+        "legcord/Cache" => { return "Legcord" },
+        "vesktop/sessionData/Cache" | "vesktop/sessionData/Code Cache" => { return "Vesktop" },
+        "Slack/Cache" => { return "Slack" },
+        "obsidian/Cache" | "obsidian/Code Cache" => { return "Obsidian" },
+        "Microsoft/Teams/Cache" | "Microsoft/Teams/Application Cache" | "Microsoft/Teams/Code Cache" |
+        "Microsoft/Teams/GPUCache" | "Microsoft/Teams/logs" | "Microsoft/Teams/tmp" => { return "Microsoft Teams" },
+        _ => {},
+    }
+    let parts = relative.split("/")
     if parts.len() != 2 { return "" }
     match parts[0] {
         "Code" => match parts[1] {
@@ -60,9 +73,13 @@ priv fn editor_owner(home: str, path: str) -> str {
     }
 }
 
-priv fn editor_idle(home: str, path: str) -> bool needs { Directory } {
-    let owner = editor_owner(home, path)
-    owner.is_empty() || Directory.editor_idle(owner) == 1
+priv fn cache_owner_idle(home: str, path: str) -> bool needs { Directory } {
+    let owner = cache_owner(home, path)
+    if owner.is_empty() { return true }
+    let root = picker_parent(path)
+    if Directory.probe(join(root, "SingletonLock")) != 0 { return false }
+    if owner == "Vesktop" && Directory.probe(join(picker_parent(root), "SingletonLock")) != 0 { return false }
+    Directory.editor_idle(owner) == 1
 }
 
 // Only named cache directories, never their owner roots (which can hold
@@ -93,7 +110,7 @@ pub fn cache_path(home: str, path: str) -> bool {
     if home.is_empty() || home == "/" { return false }
     let base = join(home, "")
     if !path.starts_with(base) { return false }
-    if std.os.macos() && !editor_owner(home, path).is_empty() { return true }
+    if std.os.macos() && !cache_owner(home, path).is_empty() { return true }
     let relative = path[base.len()..]
     let pnpm = "Library/Caches/pnpm/"
     if relative.starts_with(pnpm) { return pnpm_metadata(relative[pnpm.len()..]) }

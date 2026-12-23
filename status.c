@@ -767,3 +767,111 @@ int32_t sweep_platform(uint8_t *buf, size_t cap) {
 #endif
     return 1;
 }
+#ifdef __APPLE__
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/wait.h>
+
+// Drain while the child runs. A profiler report can exceed the pipe buffer.
+// Return only a complete result, never a partial list from a slow process.
+extern uint64_t sweep_clock_ms(void);
+static int64_t bluetooth_report(uint8_t *buf, size_t cap) {
+    char *args[] = {"/usr/sbin/system_profiler", "-timeout", "2", "SPBluetoothDataType", NULL};
+    char *env[] = {"PATH=/usr/bin:/bin", "LC_ALL=C", "LANG=C", NULL};
+    int pipefd[2];
+    if (pipe(pipefd)) return -1;
+    int64_t result = -1;
+    posix_spawn_file_actions_t actions;
+    if (fcntl(pipefd[0], F_SETFL, O_NONBLOCK) || posix_spawn_file_actions_init(&actions)) goto done;
+    pid_t pid;
+    int failure = posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO) ||
+        posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) ||
+        posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) ||
+        posix_spawn(&pid, args[0], &actions, NULL, args, env);
+    posix_spawn_file_actions_destroy(&actions);
+    if (failure) goto done;
+    close(pipefd[1]);
+    pipefd[1] = -1;
+    uint64_t deadline = sweep_clock_ms() + 2500;
+    size_t used = 0;
+    struct pollfd read_end = { .fd = pipefd[0], .events = POLLIN };
+    for (;;) {
+        uint64_t now = sweep_clock_ms();
+        if (!now || now >= deadline || used == cap) break;
+        ssize_t n = read(pipefd[0], buf + used, cap - used);
+        if (n > 0) {
+            used += n;
+        } else if (!n) {
+            int status;
+            pid_t rc = waitpid(pid, &status, WNOHANG);
+            if (rc == pid) {
+                if (WIFEXITED(status) && WEXITSTATUS(status) == 0) result = (int64_t)used;
+                goto done;
+            }
+            if (rc < 0 && errno != EINTR) goto done;
+            usleep(10000);
+        } else if (errno == EAGAIN) {
+            if (poll(&read_end, 1, (int)(deadline - now)) < 0 && errno != EINTR) break;
+        } else if (errno != EINTR) break;
+    }
+    kill(pid, SIGKILL);
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+done:
+    close(pipefd[0]);
+    if (pipefd[1] >= 0) close(pipefd[1]);
+    return result;
+}
+#endif
+
+int64_t sweep_audit_bluetooth(uint8_t *buf, size_t cap) {
+#ifdef __APPLE__
+    return bluetooth_report(buf, cap);
+#else
+    (void)buf; (void)cap;
+    return -1;
+#endif
+}
+
+// Look up attached Bluetooth peripherals in the existing IORegistry only.
+// No device discovery, radio access, connection attempts or serial numbers.
+// Each row holds a UTF-8 product name and a percentage (255 if unavailable).
+int32_t sweep_audit_bluetooth_hid(uint8_t *buf, size_t cap) {
+#ifdef __APPLE__
+    if (cap != 32 * 256) return -1;
+    CFMutableDictionaryRef match = IOServiceMatching("IOHIDDevice");
+    io_iterator_t iter = IO_OBJECT_NULL;
+    if (!match || IOServiceGetMatchingServices(kIOMainPortDefault, match, &iter) != KERN_SUCCESS) return -1;
+    int count = 0;
+    for (int i = 0; i < 128 && count < 32; i++) {
+        io_service_t dev = IOIteratorNext(iter);
+        if (!dev) break;
+        CFTypeRef type = IORegistryEntryCreateCFProperty(dev, CFSTR("Transport"), NULL, 0);
+        int bt = type && (CFEqual(type, CFSTR("Bluetooth")) ||
+                          CFEqual(type, CFSTR("Bluetooth Low Energy")));
+        if (type) CFRelease(type);
+        if (bt) {
+            uint8_t *row = buf + count * 256;
+            CFTypeRef name = IORegistryEntryCreateCFProperty(dev, CFSTR("Product"), NULL, 0);
+            if (name && CFGetTypeID(name) == CFStringGetTypeID() &&
+                CFStringGetCString(name, (char *)row, 255, kCFStringEncodingUTF8) && *row) {
+                CFTypeRef battery = IORegistryEntryCreateCFProperty(dev, CFSTR("BatteryPercent"), NULL, 0);
+                int32_t pct = -1;
+                row[255] = battery && CFGetTypeID(battery) == CFNumberGetTypeID() &&
+                    CFNumberGetValue(battery, kCFNumberSInt32Type, &pct) && pct >= 0 && pct <= 100
+                    ? (uint8_t)pct : 255;
+                if (battery) CFRelease(battery);
+                count++;
+            }
+            if (name) CFRelease(name);
+        }
+        IOObjectRelease(dev);
+    }
+    IOObjectRelease(iter);
+    return count;
+#else
+    (void)buf; (void)cap;
+    return -1;
+#endif
+}

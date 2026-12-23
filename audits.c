@@ -80,57 +80,38 @@ done:
 #endif
 }
 
-// Both probes have short, fixed output. A failed or truncated probe cannot
-// establish network health. Ignore the actual address and interface values.
-int32_t sweep_audit_network(int32_t dns) {
+// Use the lookup exit status, as Mole does. No addresses or probe output
+// are consumed. A timeout, launch error or signal can never request a reset.
+int32_t sweep_audit_lookup(void) {
 #ifdef __APPLE__
-    char *route[] = {"/sbin/route", "-n", "get", "default", NULL};
-    char *lookup[] = {"/usr/bin/dscacheutil", "-q", "host", "-a", "name", "example.com", NULL};
-    char **args = dns ? lookup : route;
+    char *args[] = {"/usr/bin/dscacheutil", "-q", "host", "-a", "name", "example.com", NULL};
     char *env[] = {"PATH=/usr/bin:/bin", "LC_ALL=C", NULL};
-    int out[2];
-    if (pipe(out)) return -1;
-    int result = -1;
     posix_spawn_file_actions_t actions;
-    if (posix_spawn_file_actions_init(&actions)) goto done;
+    if (posix_spawn_file_actions_init(&actions)) return -1;
     pid_t pid;
-    int err = posix_spawn_file_actions_adddup2(&actions, out[1], STDOUT_FILENO) ||
+    int err = posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0) ||
         posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) ||
         posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) ||
         posix_spawn(&pid, args[0], &actions, NULL, args, env);
     posix_spawn_file_actions_destroy(&actions);
-    if (err) goto done;
+    if (err) return -1;
     uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     for (;;) {
         int status;
         pid_t rc = waitpid(pid, &status, WNOHANG);
         if (rc == pid) {
-            if (!WIFEXITED(status) || WEXITSTATUS(status) > 1) break;
-            if (WEXITSTATUS(status) == 1) { result = 0; break; }
-            char text[8192];
-            if (fcntl(out[0], F_SETFL, O_NONBLOCK)) break;
-            ssize_t n = read(out[0], text, sizeof text - 1);
-            if (n < 0 && errno == EAGAIN) n = 0;
-            if (n < 0 || n == (ssize_t)sizeof text - 1) break;
-            text[n] = 0;
-            result = dns ? (strstr(text, "ip_address:") || strstr(text, "ipv6_address:")) :
-                strstr(text, "interface:") != NULL;
-            break;
+            if (!WIFEXITED(status) || WEXITSTATUS(status) > 1) return -1;
+            return WEXITSTATUS(status) == 0;
         }
-        if (rc < 0 && errno != EINTR) break;
+        if (rc < 0 && errno != EINTR) return -1;
         if (clock_gettime_nsec_np(CLOCK_MONOTONIC) - start >= 3000000000ULL) {
             kill(pid, SIGKILL);
             while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
-            break;
+            return -1;
         }
         usleep(20000);
     }
-done:
-    close(out[0]);
-    close(out[1]);
-    return result;
 #else
-    (void)dns;
     return -1;
 #endif
 }

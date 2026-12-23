@@ -455,8 +455,10 @@ int32_t sweep_installer_local(const uint8_t *path, size_t length) {
     CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, path, (CFIndex)length, false);
     if (!url) return 0;
     CFBooleanRef synced = NULL;
+    // The local filesystem can return success with no value. A failed
+    // lookup or a positive iCloud flag still excludes the file.
     int local = CFURLCopyResourcePropertyForKey(url, kCFURLIsUbiquitousItemKey, &synced, NULL)
-                && synced == kCFBooleanFalse;
+                && (!synced || synced == kCFBooleanFalse);
     if (synced) CFRelease(synced);
     CFRelease(url);
     return local;

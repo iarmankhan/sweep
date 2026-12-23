@@ -375,14 +375,22 @@ def interactive_analyzer(root):
         for key in (b"B", b"e", b"t", b"a"):
             frame(key, b"Esc clear")
         filtered = frame(b"\r")
-        assert b'"Alpha"' not in filtered and b"1 selected, 10 B" in filtered
+        assert b'"Alpha"' not in filtered and b"selected," not in filtered and b"(1 match)" in filtered
+        assert b"1 selected, 10 B" in frame(b" ")
         assert b"selected," not in frame(b"\x1b")
         assert b'"other"' in frame(b"\r")
         assert b'"Alpha"' in frame(b"b")
         put(root / "Fresh/added", b"new")
         put(root / "Fresh/archive.bin", os.urandom(1048576))
         assert b'"Fresh"' in frame(b"r")
-        assert b'"Fresh/archive.bin"' in frame(b"t")
+        assert b'"~/Fresh/archive.bin"' in frame(b"t")
+        frame(b"/", b"Esc clear")
+        for key in (b"~", b"/", b"F", b"x"):
+            frame(key, b"Esc clear")
+        assert b"No matches" in frame(b"\r")
+        frame(b"/", b"Esc clear")
+        assert b"(1 match)" in frame(b"\x1b[3~", b"Esc clear")
+        frame(b"\r")
         assert b"1 selected" in frame(b" ")
         for key in (b"o", b"f", b"p", b"c"):
             if sys.platform == "darwin":
@@ -393,6 +401,11 @@ def interactive_analyzer(root):
         assert b'"Fresh"/' in frame(b"t")
         frame(b"3", b"Enter open")
         assert b'"added"' in frame(b"\r")
+        if sys.platform == "linux":
+            # Use only the synthetic HOME, without macOS system overview roots.
+            frame(b"b")
+            assert b"Disk overview" in frame(b"b")
+            assert b"Filter:" not in frame(b"/")
         os.write(master, b"q")
         assert proc.wait(timeout=5) == 0
         restored = termios.tcgetattr(slave)

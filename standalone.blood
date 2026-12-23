@@ -9,18 +9,23 @@ priv fn standalone_folder() -> Option<str> needs { std.sys.Process, std.sys.Env,
     let folder = picker_parent(path)
     if !physical(folder) { return .None }
     let leaf = basename(folder)
-    for target in ["macos-arm64", "linux-arm64", "linux-x86_64"] {
-        if leaf == "sweep-${SWEEP_VERSION}-${target}" { return .Some(folder) }
+    // Updates swap the executable in place. The outer folder keeps its
+    // original version so existing PATH entries and launcher links survive.
+    let target = release_target()
+    let suffix = "-${target}"
+    if !target.is_empty() && leaf.starts_with("sweep-") && leaf.ends_with(suffix) && leaf.len() > 6+suffix.len() &&
+       release_rank(leaf[6..leaf.len()-suffix.len()]) > 0 {
+        return .Some(folder)
     }
     let .Some(base) = home_path() else { return .None }
-    if folder == join(base, ".local/opt/sweep/${SWEEP_VERSION}") { return .Some(folder) }
+    if release_rank(leaf) > 0 && picker_parent(folder) == join(base, ".local/opt/sweep") { return .Some(folder) }
     .None
 }
 
-priv fn standalone_remove(preview: bool) -> u8 needs { std.sys.Process, std.sys.Env, Directory, Quarantine, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn manage_standalone(command: str, preview: bool, force: bool) -> u8 needs { std.sys.Process, std.sys.Env, Directory, Quarantine, std.sys.Stdio } fails { std.sys.IoError } {
     let .Some(path) = standalone_folder() else {
         if preview {
-            std.sys.Stdio.write_out("No supported Sweep installation detected. No files will be removed.\n")?
+            std.sys.Stdio.write_out("No supported Sweep installation detected. No changes made.\n")?
             return 0
         }
         return refuse("expected a verified Sweep Homebrew installation or an intact standalone package")
@@ -37,6 +42,7 @@ priv fn standalone_remove(preview: bool) -> u8 needs { std.sys.Process, std.sys.
     if Directory.local(root) != 1 || Quarantine.launchers(root, compat, mut files.items.slice_mut(0, 18)) != 1 {
         return refuse("cannot verify the standalone executable and both aliases. No files removed")
     }
+    if command == "update" { return standalone_update(path, root, compat, id, aliases, files, preview, force)? }
     std.sys.Stdio.write_out("Standalone Sweep. Keep documentation, shell settings, history and quarantine receipts.\n")?
     for name in ["compat/mo", "compat/mole", "sweep"] {
         std.sys.Stdio.write_out("  Would remove: ${terminal_path(join(path, name))}\n")?

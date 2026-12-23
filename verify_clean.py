@@ -37,6 +37,9 @@ def check_clean(home):
         support / "Figma/DesktopProfile/1/DawnGraphiteCache": 15,
         support / "Arc/User Data/Profile 2/GPUCache": 16,
         support / "Slack/Cache": 17,
+        support / "vesktop/sessionData/Code Cache": 28,
+        support / "obsidian/Cache": 29,
+        support / "Microsoft/Teams/GPUCache": 30,
         home / ".cpan/build": 18,
         home / ".kube/cache/http": 19,
         caches / "pdm/wheels": 20,
@@ -149,8 +152,10 @@ def check_clean(home):
     checked.update(package_caches)
     if sys.platform == "darwin":
         checked.update(editors)
+        checked.update({support / "Slack/Cache", support / "obsidian/Cache",
+                        support / "vesktop/sessionData/Code Cache", support / "Microsoft/Teams/GPUCache"})
     assert eligible == checked, eligible
-    for target in [caches / "BrowserOS/Default/Cache", support / "Dia/User Data/GPUPersistentCache",
+    for target in [support / "Slack/Local Storage", caches / "BrowserOS/Default/Cache", support / "Dia/User Data/GPUPersistentCache",
                    caches / "pnpm/dlx", caches / "pnpm/metadata-v1.3-copy", home / ".tnpm/_npx",
                    home / ".sonar", home / ".sonar/ssl", home / ".github/cache", home / ".hex/cache",
                    caches / "Codex/Default/Cache", support / "t3code-v2/Partitions/t3code-preview-demo/Cache",
@@ -196,8 +201,15 @@ def check_clean(home):
     assert partial.returncode == 1 and json.loads(partial.stdout)["errors"] > 0, partial
     browser.unlink()
     if sys.platform == "darwin":
-        # A helper with no cache descriptors must still block its parent app's move.
         subprocess.run(["git", "init", "-q", home], env=env, check=True)
+        # A dangling parent lock also protects a nested Electron session cache.
+        lock = support / "vesktop/SingletonLock"
+        lock.symlink_to("missing")
+        refused = subprocess.run([BIN, "quarantine", support / "vesktop/sessionData/Code Cache", "--apply"],
+                                 env=env, capture_output=True)
+        assert refused.returncode and b"profile lock" in refused.stderr
+        lock.unlink()
+        # A helper with no cache descriptors must still block its parent app's move.
         worker = home / "Qoder.app/Contents/MacOS/worker"
         worker.parent.mkdir(parents=True)
         # macOS can kill a relocated copy of a platform binary at launch.

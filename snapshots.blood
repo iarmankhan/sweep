@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+// Read-only guidance from Mole lib/clean/snapshots.sh. Never request a
+// snapshot size or deletion, or print an arbitrary tmutil response.
+priv fn snapshot_rows(list: str, include_tm: bool) -> str {
+    let owners: Vec<str> = []
+    let tm = 0u64
+    let apps = 0u64
+    for line in list.lines() {
+        let name = line.trim()
+        if !name.contains(".") || name.starts_with(".") || name.ends_with(".") || name.contains("..") { continue }
+        let valid = for c in name.chars() {
+            if !(c >= '0' && c <= '9') && !(c >= 'A' && c <= 'Z') && !(c >= 'a' && c <= 'z') &&
+               c != '_' && c != '-' && c != '.' { break false }
+        } else { true }
+        if !valid { continue }
+        if name.starts_with("com.apple.") {
+            if name.starts_with("com.apple.TimeMachine.") {
+                let time = name[22..]
+                if time.len() >= 17 && time.byte(4) == 45 && time.byte(7) == 45 && time.byte(10) == 45 &&
+                   decimal_field(time[..4]).is_some() && decimal_field(time[5..7]).is_some() &&
+                   decimal_field(time[8..10]).is_some() && decimal_field(time[11..17]).is_some() { tm += 1 }
+            }
+            continue
+        }
+        let parts = name.split(".")
+        let owner = parts[0].clone()
+        if parts.len() > 2 { owner.push(".${parts[1]}") }
+        if parts.len() > 3 { owner.push(".${parts[2]}") }
+        if !owners.contains(owner) { owners.push(move owner) }
+        apps += 1
+    }
+    let out = ""
+    if include_tm && tm > 0 { out.push("Time Machine local snapshots · ${tm} · macOS removes them when space runs low\n") }
+    if apps > 0 {
+        let names = owners[0].clone()
+        for i in 1..owners.len() {
+            if i == 3 && owners.len() > 4 { names.push(" and ${owners.len()-3} more"); break }
+            let sep = if i+1 == owners.len() { " and " } else { ", " }
+            names.push("${sep}${owners[i]}")
+        }
+        out.push("APFS snapshots · ${apps} · from ${names}, deleted files keep using space until removed\n")
+    }
+    out
+}
+
+priv fn snapshot_probe(mode: i32) -> str needs { Directory } {
+    let buf = std.bytes.Bytes.zeroed(16384)
+    let n = Directory.snapshot_probe(mode, mut buf.slice_mut(0, 16384))
+    if n <= 0 { return "" }
+    try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch { std.Malformed { .. } => { return "" }, }
+}
+
+priv fn backup_running(text: str) -> i32 {
+    let result: i32 = -1
+    for line in text.lines() {
+        let field = line.trim().replace("\"", "").replace(" ", "").replace("\t", "")
+        if !field.starts_with("Running=") { continue }
+        if result != -1 { return -1 }
+        result = match field {
+            "Running=1;" | "Running=1" => 1,
+            "Running=0;" | "Running=0" => 0,
+            _ => { return -1 },
+        }
+    }
+    result
+}
+
+priv fn snapshot_notice(base: str) needs { Directory, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    if !std.os.macos() || Directory.login_home(base) != 1 || std.sys.Env.var("MOLE_TEST_MODE").is_some() ||
+       std.sys.Env.var("MOLE_TEST_NO_AUTH").is_some() { return }
+    let auto = snapshot_probe(0).trim()
+    let idle = false
+    if auto == "0" || auto == "1" {
+        let state = backup_running(snapshot_probe(1))
+        idle = state == 0
+        if !idle {
+            let why = if state == 1 { "backup in progress" } else { "status unknown" }
+            std.sys.Stdio.write_out("Time Machine snapshots · skipped (${why})\n")?
+        }
+    }
+    let rows = snapshot_rows(snapshot_probe(2), idle)
+    if !rows.is_empty() { std.sys.Stdio.write_out(rows)? }
+}
+
+test "APFS review separates third-party snapshots from backup state and system updates" {
+    assert backup_running("NotRunning=0;") == -1
+    assert backup_running("  \"Running\" = 0;") == 0 && backup_running("Running = 1;") == 1
+    let list = "Snapshots for disk /:\ncom.synology.activebackup.abc\ncom.bombich.ccc.id\ncom.bombich.ccc.id.date\ncom.apple.os.update-MSUPrepareUpdate\ncom.apple.TimeMachine.2023-10-25-120000.local\n"
+    let rows = snapshot_rows(list, false)
+    assert rows.contains("APFS snapshots · 3 · from com.synology.activebackup and com.bombich.ccc,")
+    assert !rows.contains("Time Machine")
+    assert snapshot_rows(list, true).contains("Time Machine local snapshots · 1 ·")
+    assert snapshot_rows("com.apple.TimeMachine.unknown\ninvalid\nfoo..bar\nx.y\x1b[0m", true).is_empty()
+}

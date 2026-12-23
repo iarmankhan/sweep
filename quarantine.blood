@@ -2,6 +2,7 @@
 namespace sweep
 
 pub extern service Quarantine {
+    fn upgrade(root: u64, compat: u64, files: [u64], stage: u64, path: [u8], ticket: [u8], version: [u8], folder: [u8], digest: [u8]) -> i32 = "sweep_q_upgrade"
     fn launchers(root: u64, compat: u64, mut files: [u64]) -> i32 = "sweep_q_launchers"
     fn retire(root: u64, compat: u64, files: [u64], mut ticket: [u8]) -> i32 = "sweep_q_retire"
     fn candidate(parent: u64, name: [u8], path: [u8], directory: i32, mut out: [u64]) -> i32 = "sweep_q_candidate"
@@ -132,7 +133,7 @@ priv fn place(home: u64, command: str, permanent: bool, base: str, path: str, ap
     if Quarantine.untracked(a.parent, a.name) != 1 { return refuse("tracked files or Git status unavailable") }
     if Quarantine.idle(path) != 1 { return refuse("artifact is in use or lsof could not verify it") }
     if unattended && !agents_clear(base, a.parent) { return refuse("cannot verify LaunchAgent references") }
-    if !editor_idle(base, path) { return refuse("close the editor or verify its process state before moving this cache") }
+    if !cache_owner_idle(base, path) { return refuse("close the editor or app and verify its process state and profile lock before moving this cache") }
     if permanent {
         if !apply || !unattended || selected.len() != 6 { return refuse("expected unattended selection") }
         return purge_output(home, base, a, path, parent, child, project, data)?
@@ -161,7 +162,7 @@ priv fn place(home: u64, command: str, permanent: bool, base: str, path: str, ap
     let .Some(latest) = configured_paths(base, true) else { return refuse("cannot recheck protections") }
     let .Some(current) = tool_protections(latest) else { return refuse("cannot recheck developer homes") }
     if excluded(path, current) || !pinned(a.parent, project, 0) || !pinned(location, id, 1) ||
-        !editor_idle(base, path) || Quarantine.relocate(parent, a.name, folder, "data", data) != 1 {
+        !cache_owner_idle(base, path) || Quarantine.relocate(parent, a.name, folder, "data", data) != 1 {
         return refuse("source changed or atomic quarantine failed")
     }
     if !arrived(folder, "data", data) || !pinned(location, id, 1) {

@@ -5,6 +5,7 @@ namespace sweep
 // never on a cursor movement, and the highlight follows its path across sorts.
 priv struct BrowseLevel { path: str, focus: str = "" }
 priv struct BrowseView {
+    display_home: str = "",
     preview: bool = false, downloads: bool = false,
     rows: Vec<u64> = [], cursor: u64 = 0, page: u64 = 1,
     by_name: bool = false, hidden: bool = true, editing: bool = false,
@@ -17,6 +18,21 @@ priv fn browse_query(view: BrowseView) -> str {
     try { std.text.from_utf8_slice(view.filter.items.slice(0, view.filter.len()))? } catch { std.Malformed { .. } => "…", }
 }
 
+// Filtering follows the displayed home-relative path. Keep the original
+// absolute path on the report for every file action and identity check.
+priv fn browse_display(path: str, home: str) -> str {
+    if !home.is_empty() {
+        if path == home { return "~" }
+        if path.starts_with("${home}/") { return "~${path[home.len()..]}" }
+    }
+    path.clone()
+}
+
+priv fn clear_marks(mut view: BrowseView) {
+    view.selected = Set.new<u64>()
+    view.selected_bytes = 0
+}
+
 priv fn browse_rows(report: Report, focus: str, mut view: BrowseView) {
     let query = folded(browse_query(view))
     view.rows = []
@@ -25,7 +41,7 @@ priv fn browse_rows(report: Report, focus: str, mut view: BrowseView) {
         let path = report.items[i].path
         let name = basename(path)
         if !view.hidden && name.starts_with(".") { continue }
-        if !query.is_empty() && !folded(name).contains(query) && !folded(path).contains(query) { continue }
+        if !query.is_empty() && !folded(name).contains(query) && !folded(browse_display(path, view.display_home)).contains(query) { continue }
         view.rows.push(i)
     }
     if view.selected.len() > 0 {
@@ -68,7 +84,7 @@ priv fn browse_draw(path: str, report: Report, mut view: BrowseView) needs { Dir
     let out = "\x1b[H\x1b[2J"
     let files = report.mode == "top files"
     let title = if files { "Top files  /  1 MiB and larger" } else if path.is_empty() { "Disk overview" }
-        else { browse_label(path, if width > 10 { width-10 } else { 8 }) }
+        else { browse_label(browse_display(path, view.display_home), if width > 10 { width-10 } else { 8 }) }
     out.push("${accent}SWEEP${reset}  ${title}\n")
     let order = if view.by_name { "name" } else { "size" }
     let count = view.rows.len()
@@ -86,15 +102,19 @@ priv fn browse_draw(path: str, report: Report, mut view: BrowseView) needs { Dir
     view.page = if height > fixed { height-fixed } else { 1 }
     let start = view.cursor / view.page * view.page
     let end = if start + view.page > count { count } else { start + view.page }
-    if count == 0 { out.push("  No matching entries\n") }
+    if count == 0 {
+        if !view.filter.is_empty() { out.push("  No matches for ${browse_label(browse_query(view), if width > 20 { width-20 } else { 8 })}\n") }
+        else if files { out.push("  No large files found\n") }
+        else { out.push("  No matching entries\n") }
+    }
     for i in start..end {
         let item = report.items[view.rows[i]]
         let size = display_size(item.bytes)
         let marker = if i == view.cursor { "${accent}> " } else { "  " }
         let checked = if view.selected.contains(view.rows[i]) { "*" } else { "" }
         let lead = "${checked}${i+1}. ${"           "[size.len()..]}${size}  "
-        let label = if path.is_empty() { item.path.clone() }
-            else if files { item.path[join(path, "").len()..].clone() } else { basename(item.path) }
+        let label = if path.is_empty() || files { browse_display(item.path, view.display_home) }
+            else { basename(item.path) }
         let room = if width > lead.len()+6 { width-lead.len()-6 } else { 8u64 }
         let suffix = if item.is_dir { "/" } else { "" }
         out.push("${marker}${lead}${browse_label(label, room)}${suffix}${reset}\n")
@@ -107,10 +127,13 @@ priv fn browse_draw(path: str, report: Report, mut view: BrowseView) needs { Dir
     else { out.push("Space mark  o open  f reveal  p Quick Look  c copy paths\n") }
     if !view.editing && !view.notice.is_empty() { out.push("${view.notice}\n") }
     else if view.editing || !view.filter.is_empty() {
-        out.push("Filter: ${browse_label(browse_query(view), if width > 12 { width-12 } else { 8 })}\n")
+        let suffix = if count == 1 { "  (1 match)" } else { "  (${count} matches)" }
+        let room = if width > 10+suffix.len() { width-10-suffix.len() } else { 8u64 }
+        out.push("Filter: ${browse_label(browse_query(view), room)}${suffix}\n")
     } else { out.push("${view.notice}\n") }
     if view.editing { out.push("Enter apply  Esc clear") }
     else if !view.number.is_empty() { out.push("Directory number: ${view.number}  Enter open") }
+    else if path.is_empty() { out.push("j/k move  Enter open  r refresh  q quit") }
     else if files { out.push("j/k move  t back  / filter  r refresh  q quit") }
     else if width < 76 { out.push("j/k move  Enter open  b back  / filter  q quit") }
     else {
@@ -122,14 +145,19 @@ priv fn browse_draw(path: str, report: Report, mut view: BrowseView) needs { Dir
 
 priv fn edit_filter(key: i32, report: Report, mut view: BrowseView) {
     if key == 10 || key == 13 { view.editing = false; return }
-    if key == 27 { view.editing = false; view.filter = [] }
-    else if key == 8 || key == 127 {
+    if key == 27 {
+        view.editing = false
+        if view.filter.is_empty() { return }
+        view.filter = []
+    } else if key == 8 || key == 127 || key == 262 {
+        if view.filter.is_empty() { return }
         while !view.filter.is_empty() {
             let b = view.filter.pop() ?? 0
             if b < 128 || b >= 192 { break }
         }
     } else if key >= 32 && key <= 255 && view.filter.len() < 256 { view.filter.push(key.to_u8()) }
     else { return }
+    clear_marks(mut view)
     browse_rows(report, "", mut view)
 }
 
@@ -153,15 +181,14 @@ priv fn browse_input(path: str, report: Report, mut view: BrowseView) -> BrowseA
         let current = if count == 0 { "" } else { report.items[view.rows[view.cursor]].path.clone() }
         if key == 27 && !number.is_empty() { continue }
         if key == 27 && view.selected.len() > 0 {
-            view.selected = Set.new<u64>()
-            view.selected_bytes = 0
+            clear_marks(mut view)
             continue
         }
         if key == 27 && !view.filter.is_empty() { view.filter = []; browse_rows(report, current, mut view); continue }
         if key == 27 || key == 259 || key == 'b' || key == 'B' || key == 'h' || key == 'H' { return .Back }
         if key == 'r' || key == 'R' { return .Refresh }
         if (key == 't' || key == 'T') && !path.is_empty() { return .Top }
-        if key == '/' { view.editing = true; continue }
+        if key == '/' && !path.is_empty() && !report.items.is_empty() { view.editing = true; continue }
         if key == '.' || key == 's' || key == 'S' {
             if key == '.' { view.hidden = !view.hidden } else { view.by_name = !view.by_name }
             browse_rows(report, current, mut view)
@@ -219,12 +246,18 @@ priv fn browse_directory(path: str, report: Report, large: Vec<FileEntry>, mut v
     loop {
         let action = browse_input(path, report, mut view)?
         if action is .Top {
+            clear_marks(mut view)
+            if !view.filter.is_empty() {
+                let focus = if view.rows.is_empty() { "" } else { report.items[view.rows[view.cursor]].path.clone() }
+                view.filter = []
+                browse_rows(report, focus, mut view)
+            }
             let top = Report { mode: "top files", errors: report.errors }
             for file in large {
                 top.items.push(Item { path: file.path.clone(), bytes: file.size })
                 top.bytes += file.size
             }
-            let files = BrowseView { preview: view.preview }
+            let files = BrowseView { preview: view.preview, display_home: view.display_home.clone() }
             browse_rows(top, "", mut files)
             let response = browse_input(path, top, mut files)?
             if response is .Back | .Top { continue }
@@ -236,7 +269,9 @@ priv fn browse_directory(path: str, report: Report, large: Vec<FileEntry>, mut v
 
 priv fn browser(root: str, home: str, top: Report, preview: bool) -> u8 needs { Directory, Quarantine, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     let stack: Vec<BrowseLevel> = [BrowseLevel { path: root.clone() }]
-    let view = BrowseView { preview: preview }
+    let source = trim_root(std.sys.Env.var("HOME") ?? "")
+    let view = BrowseView { preview: preview, display_home: if physical(source) { source.clone() } else { "" } }
+    let scope = home.clone()
     let first = true
     let exit_code: u8 = 0
     let downloads = join(home_path() ?? "", "Downloads")
@@ -244,23 +279,22 @@ priv fn browser(root: str, home: str, top: Report, preview: bool) -> u8 needs { 
         let index = stack.len()-1
         let path = stack[index].path.clone()
         let report = Report { mode: "browse" }
-        let scan = AnalysisScan { home: home.clone(), deadline: Directory.clock_ms()+15000,
-            explicit: home.is_empty(), details: !path.is_empty() }
+        let scan = AnalysisScan { home: scope.clone(), deadline: Directory.clock_ms()+15000,
+            explicit: scope.is_empty(), details: !path.is_empty() }
         if path.is_empty() {
-            report = if first { top.clone() } else { overview_scan(home, false, mut scan) }
+            report = if first { top.clone() } else { overview_scan(scope, false, mut scan) }
         } else {
             let dir = Directory.open(0, path)
             if dir == 0 { return refuse("cannot open directory") }
             defer Directory.close(dir)
             let device = Directory.device(dir)
-            if device == 0 || (!home.is_empty() && Directory.local(dir) != 1) { return refuse("cannot verify volume") }
+            if device == 0 || (!scope.is_empty() && Directory.local(dir) != 1) { return refuse("cannot verify volume") }
             report.bytes = analysis_walk(dir, path, device, 0, true, mut scan, mut report)
             rank(mut report)
         }
         first = false
         view.downloads = path == downloads && report.errors == 0
-        view.selected = Set.new<u64>()
-        view.selected_bytes = 0
+        clear_marks(mut view)
         browse_rows(report, stack[index].focus, mut view)
         let action = browse_directory(path, report, scan.large, mut view)?
         match action {
@@ -276,8 +310,16 @@ priv fn browser(root: str, home: str, top: Report, preview: bool) -> u8 needs { 
                 continue
             },
             .Back | .Top => {
-                if index == 0 { std.sys.Stdio.write_out("\n")?; return exit_code }
-                let _ = stack.pop() ?? BrowseLevel { path: "" }
+                if index == 0 {
+                    if top.mode != "analyze" || path.is_empty() || view.display_home.is_empty() {
+                        std.sys.Stdio.write_out("\n")?
+                        return exit_code
+                    }
+                    // Back at an explicit root opens the same local-only
+                    // overview as an argument-free analyzer invocation.
+                    scope = view.display_home.clone()
+                    stack[0] = BrowseLevel { path: "" }
+                } else { let _ = stack.pop() ?? BrowseLevel { path: "" } }
             },
             .Enter(child) => {
                 stack[index].focus = child.clone()

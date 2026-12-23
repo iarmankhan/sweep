@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 #endif
 
@@ -35,8 +36,8 @@ int32_t sweep_editor_idle(const uint8_t *owner, size_t len) {
             goto blocked;
         }
         const char *name = strrchr(exe, '/');
-        if (!name || strstr(exe, bundle) ||
-            (strlen(name + 1) == len && !memcmp(name + 1, owner, len))) goto blocked;
+        if (!name || strcasestr(exe, bundle) ||
+            (strlen(name + 1) == len && !strncasecmp(name + 1, (const char *)owner, len))) goto blocked;
     }
     free(pids);
     return seen_self;

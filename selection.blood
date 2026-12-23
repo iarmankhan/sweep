@@ -23,7 +23,7 @@ priv fn select_cleanup(report: Report, base: str, yes: bool, permanent: bool, pr
         std.sys.Stdio.write_out("Permanent purge. Eligible artifacts will be deleted without a restore copy.\n")?
     }
     if report.mode == "clean" {
-        std.sys.Stdio.write_out("Only verified developer cache directories can be quarantined. Other entries are informational.\n")?
+        std.sys.Stdio.write_out("Only verified app and developer cache directories can be quarantined. Other entries are informational.\n")?
     }
     let choices = Set.new<u64>()
     if !yes && Directory.menu_screen() != 0 {
@@ -168,6 +168,9 @@ priv fn trash_selection(report: Report, base: str, choices: Set<u64>) -> u8 need
             if identity[k] != plan.stamp[k] { return refuse("file changed since scan. Nothing moved") }
         }
         if Directory.browse_prepare() != 1 { return refuse("confirmation unavailable") }
+        if plan.parent == join(base, "Desktop") || plan.parent == join(base, "Documents") {
+            std.sys.Stdio.write_out("If this folder syncs, moving this item may affect other devices.\n")?
+        }
         let reply = answer("\nMove ${terminal_path(item.path)} to Trash? Type yes to confirm, no to skip, or Enter to cancel all > ")?
         if reply == "no" { continue }
         if reply != "yes" { return code }

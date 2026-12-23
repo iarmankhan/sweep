@@ -37,11 +37,12 @@ priv fn brew_install() -> Option<BrewInstall> needs { Directory, std.sys.Process
 
 // The running executable must belong to this formula's keg. Never search
 // PATH for brew or use a package name taken from the command line.
-priv fn manage_package(command: str, preview: bool) -> u8 needs { Quarantine, std.sys.Process, std.sys.Env, std.sys.Stdio, Directory } fails { std.sys.IoError } {
+priv fn manage_package(command: str, preview: bool, force: bool) -> u8 needs { Quarantine, std.sys.Process, std.sys.Env, std.sys.Stdio, Directory } fails { std.sys.IoError } {
     let action = if command == "update" { "upgrade" } else { "uninstall" }
     let formula = "iarmankhan/tap/sweep"
     let detected = brew_install()
-    if command == "remove" && detected.is_none() { return standalone_remove(preview)? }
+    if detected.is_none() { return manage_standalone(command, preview, force)? }
+    if force { std.sys.Stdio.write_out("Homebrew manages the installed version. --force uses the normal upgrade path.\n")? }
     let fetch = if detected is .Some(keg) { command == "update" && keg.keg.starts_with("HEAD-") } else { false }
     let display = if fetch { "upgrade --fetch-HEAD" } else { action.clone() }
     std.sys.Stdio.write_out("Homebrew: brew ${display} ${formula}. Quarantine receipts are separate.\n")?
@@ -96,6 +97,8 @@ priv fn maintenance_plan(disk: bool) -> Vec<Action> {
             command: ["/usr/bin/sudo", "-n", "--", "/usr/bin/mdutil", "-E", "/"] },
         Action { key: "network_optimization", title: "Flush directory service caches and reload the system DNS responder (requires cached administrator access)",
             command: ["/usr/bin/sudo", "-n", "--", "/usr/bin/dscacheutil", "-flushcache"] },
+        Action { key: "network_stack_optimize", title: "Network stack: flush routing and ARP tables if DNS fails (may disconnect this Mac, requires cached administrator access)",
+            command: ["/usr/bin/sudo", "-n", "--", "/sbin/route", "-n", "flush"] },
         Action { key: "cache_refresh", title: "Reset Quick Look thumbnail cache", command: ["/usr/bin/qlmanage", "-r", "cache"] },
         Action { key: "cache_refresh", title: "Reload Quick Look generators", command: ["/usr/bin/qlmanage", "-r"] },
     ]
@@ -137,6 +140,10 @@ priv fn action_state(action: Action, rules: Vec<str>, protected_paths: Vec<str>,
         for name in finder_caches() {
             if excluded(join(base, "Library/Caches/${name}"), protected_paths) { return "protected" }
         }
+    }
+    if action.key == "network_stack_optimize" {
+        if !protected_paths.is_empty() { return "protected" }
+        return network_stack_state(base)
     }
     if action.key == "network_optimization" { return dns_target(base, rules, protected_paths).state }
     let testing = (std.sys.Env.var("MOLE_TEST_MODE") ?? "") == "1"
@@ -226,7 +233,7 @@ priv fn periodic_state(base: str, protections: Vec<str>, isolated: bool, testing
 priv struct Repair { path: str, key: str, kind: i32 }
 priv struct RepairScan {
     items: Vec<Repair> = [], deadline: u64,
-    remaining: u64 = 50000, incomplete: bool = false,
+    remaining: u64 = 50000, incomplete: bool = false, unverified: bool = false,
 }
 
 priv fn inspect_preferences(dir: u64, path: str, lists: bool, depth: u64, device: u64,
@@ -264,7 +271,7 @@ priv fn inspect_preferences(dir: u64, path: str, lists: bool, depth: u64, device
         } else if !name.ends_with(".plist") || lower.starts_with("com.apple.") ||
                   lower.starts_with(".globalpreferences") || lower == "loginwindow.plist" { continue }
         let lint = Directory.lint_plist(dir, name)
-        if lint < 0 { scan.incomplete = true }
+        if lint < 0 { scan.unverified = true }
         if lint == 1 {
             let key = if lists { "shared_file_list_repair" } else { "fix_broken_configs" }
             scan.items.push(Repair { path: file, key: key.clone(), kind: 1 })
@@ -307,7 +314,15 @@ priv fn inspect_repairs(base: str, rules: Vec<str>, protections: Vec<str>) -> Re
         defer Directory.close(dir)
         let device = Directory.device(dir)
         if device == 0 || Directory.local(dir) != 1 { scan.incomplete = true; continue }
-        inspect_preferences(dir, path, lists, 0, device, protections, mut scan)
+        // A failed enumeration cannot turn its partial prefix into a
+        // repair plan. Individual unreadable files remain unknown.
+        let family = RepairScan { deadline: scan.deadline, remaining: scan.remaining }
+        inspect_preferences(dir, path, lists, 0, device, protections, mut family)
+        scan.remaining = family.remaining
+        if family.unverified || family.incomplete { scan.incomplete = true }
+        if !family.incomplete {
+            for repair in family.items { scan.items.push(repair.clone()) }
+        }
     }
     scan
 }
@@ -378,10 +393,8 @@ priv fn maintenance(command: str, opts: Options) -> u8 needs { std.sys.Env, std.
             if brew_install().is_some() { return refuse("Homebrew installs follow stable releases. For the main branch use brew install --HEAD iarmankhan/tap/sweep. No changes made.") }
             return refuse("Sweep does not publish nightly installers. No update was installed.")
         }
-        // Like Mole, the Homebrew path delegates version selection to brew.
-        if opts.force { std.sys.Stdio.write_out("Homebrew manages the installed version. --force uses the normal upgrade path.\n")? }
     }
-    if command == "update" || command == "remove" { return manage_package(command, opts.preview)? }
+    if command == "update" || command == "remove" { return manage_package(command, opts.preview, opts.force)? }
     let .Some(base) = home_path() else { return usage_error("invalid HOME") }
     let .Some(rules) = optimization_rules(base) else { return setting_refusal(base, 2, "cannot verify optimization rules") }
     if opts.whitelist {
@@ -452,7 +465,11 @@ priv fn maintenance(command: str, opts: Options) -> u8 needs { std.sys.Env, std.
     }
     for i in ready {
         let action = plan[i]
-        let consent = if action.key == "disk_permissions_repair" { "reset permissions" } else { "yes" }
+        let consent = match action.key {
+            "disk_permissions_repair" => "reset permissions",
+            "network_stack_optimize" => "reset network",
+            _ => "yes",
+        }
         if answer("${action.title}? Type ${consent} to run, Enter to skip > ")? != consent { continue }
         let .Some(current) = optimization_rules(base) else { std.sys.Stdio.eprintln("sweep: cannot verify optimization rules"); failed += 1; break }
         let .Some(paths) = optimization_paths(base, current) else { std.sys.Stdio.eprintln("sweep: cannot verify path protections"); failed += 1; break }
@@ -478,6 +495,24 @@ priv fn maintenance(command: str, opts: Options) -> u8 needs { std.sys.Env, std.
             let .Some(latest) = optimization_rules(base) else { std.sys.Stdio.eprintln("sweep: cannot verify optimization rules"); failed += 1; break }
             let .Some(protected) = optimization_paths(base, latest) else { std.sys.Stdio.eprintln("sweep: cannot verify path protections"); failed += 1; break }
             if disabled(latest, action.key) || !protected.is_empty() { continue }
+        }
+        if action.key == "network_stack_optimize" {
+            let route = invoke(action.command).is_some()
+            let arp = false
+            if route && optimization_rules(base) is .Some(latest) && !disabled(latest, action.key) &&
+               optimization_paths(base, latest) is .Some(protected) && protected.is_empty() &&
+               Directory.flush_allowed() == 1 && dns_services_idle(dns_probe(0)) {
+                arp = invoke(["/usr/bin/sudo", "-n", "--", "/usr/sbin/arp", "-a", "-d"]).is_some()
+            }
+            if route && arp {
+                completed += 1
+                std.sys.Stdio.write_out("Network routing table refreshed and ARP cache cleared\n")?
+            } else {
+                failed += 1
+                if !route { std.sys.Stdio.eprintln("sweep: routing table refresh failed") } else { std.sys.Stdio.eprintln("sweep: routing table refreshed") }
+                if !arp { std.sys.Stdio.eprintln("sweep: ARP cache refresh skipped or failed") }
+            }
+            continue
         }
         if opts.debug { std.sys.Stdio.eprintln("sweep: running ${action.command[0]}") }
         if invoke(action.command).is_none() {

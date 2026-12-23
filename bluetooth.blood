@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+@derive(std.Json)
+priv struct BluetoothDevice { name: str, connected: bool = false, battery: str = "" }
+
+@derive(std.Json)
+priv struct SensorReading { label: str, value: f64, unit: str, note: str }
+
+priv struct BatteryPart { label: str, value: str }
+
+priv fn battery_rank(label: str) -> u64 {
+    match label { "" => 0, "Main" => 1, "Left" => 2, "Right" => 3, "Case" => 4, _ => 5, }
+}
+
+priv fn finish_device(mut devices: Vec<BluetoothDevice>, mut parts: Vec<BatteryPart>) {
+    if parts.is_empty() { return }
+    parts.sort_by { (a: BatteryPart, b: BatteryPart) -> Ordering =>
+        let l = battery_rank(a.label)
+        let r = battery_rank(b.label)
+        if l == r { a.label.cmp(b.label) } else { l.cmp(r) }
+    }
+    let labels: Vec<str> = []
+    for part in parts {
+        labels.push(if part.label.is_empty() { part.value.clone() } else { "${part.label} ${part.value}" })
+    }
+    devices[devices.len()-1].battery = std.text.join(labels, ", ")
+    parts = []
+}
+
+// The fixed-English profiler groups devices by connection state. Only the
+// name, connection state and battery readings belong in Mole's JSON output.
+priv fn bluetooth_devices(report: str) -> Vec<BluetoothDevice> {
+    let devices: Vec<BluetoothDevice> = []
+    let parts: Vec<BatteryPart> = []
+    let connected = false
+    let level = 0u64
+    for line in report.lines() {
+        let text = line.trim()
+        if text.is_empty() { continue }
+        let indent = 0u64
+        while indent < line.len() && line.byte(indent) == ' ' { indent += 1 }
+        let split = try { text.find(":")? } catch { std.NotFound { .. } => { continue }, }
+        let field = text[..split].trim()
+        let value = text[split+1..].trim()
+        let battery = field == "Battery Level" || field.ends_with(" Battery Level")
+        if text.ends_with(":") {
+            if level != 0 && indent > level && battery && value.is_empty() { continue }
+            finish_device(mut devices, mut parts)
+            if indent < 8 {
+                connected = text == "Connected:"
+                level = 0
+            } else {
+                level = indent
+                devices.push(BluetoothDevice { name: text[..text.len()-1].clone(), connected })
+            }
+            continue
+        }
+        if level == 0 || value.is_empty() { continue }
+        if field == "Connected" { devices[devices.len()-1].connected = folded(value) == "yes" }
+        if !battery { continue }
+        let label = field[..field.len()-"Battery Level".len()].trim()
+        let replaced = for i in 0..parts.len() {
+            if parts[i].label == label {
+                parts[i].value = value.clone()
+                break true
+            }
+        } else { false }
+        if !replaced && parts.len() < 32 { parts.push(BatteryPart { label: label.clone(), value: value.clone() }) }
+    }
+    finish_device(mut devices, mut parts)
+    if devices.is_empty() { devices.push(BluetoothDevice { name: "No devices" }) }
+    devices
+}
+
+priv fn bluetooth_snapshot(full: bool) -> Vec<BluetoothDevice> needs { Directory } {
+    let missing: Vec<BluetoothDevice> = [BluetoothDevice { name: "No Bluetooth info" }]
+    if !std.os.macos() { return missing }
+    if !full {
+        let data = std.bytes.Bytes.zeroed(8192)
+        let count = Directory.bluetooth_hid(mut data.slice_mut(0, 8192))
+        if count <= 0 { return missing }
+        let rows: Vec<BluetoothDevice> = []
+        for i in 0..count.to_u64() {
+            let percent = data.view_of()[i*256+255]
+            let battery = if percent <= 100 { "${percent}%" } else { "" }
+            rows.push(BluetoothDevice { name: sample_text(data, i*256, 255), connected: true, battery })
+        }
+        return rows
+    }
+    let buf = std.bytes.Bytes.zeroed(262144)
+    let n = Directory.bluetooth(mut buf.slice_mut(0, 262144))
+    if n <= 0 { return missing }
+    let report = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+        std.Malformed { .. } => { return missing },
+    }
+    bluetooth_devices(report)
+}
+
+test "Bluetooth device state, battery ordering and addresses are isolated" {
+    let raw = "Bluetooth:\n      Connected:\n          Earbuds:\n              Address: private\n              Case Battery Level: 80%\n              Right Battery Level: 30%\n              Left Battery Level: 40%\n          Mouse:\n              Connected: No\n      Not Connected:\n          Keypad:\n              Battery Level: 50%\n"
+    let rows = bluetooth_devices(raw)
+    assert rows.len() == 3 && rows[0].connected && rows[0].battery == "Left 40%, Right 30%, Case 80%"
+    assert !rows[1].connected && rows[1].battery.is_empty() && !rows[2].connected && rows[2].battery == "50%"
+    assert !std.json.encode(rows).contains("private")
+}

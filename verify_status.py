@@ -57,6 +57,12 @@ def verify(home):
         raw = subprocess.check_output([BIN, "status", home, "--json"], env=env)
         assert b"private-argument-marker" not in raw
         initial = json.loads(raw)
+        assert initial["sensors"] is None
+        if env.get("SWEEP_SKIP_BLUETOOTH") == "1":
+            assert initial["bluetooth"] is None
+        else:
+            assert initial["bluetooth"] and all(set(row) == {"name", "connected", "battery"}
+                                                for row in initial["bluetooth"])
         assert initial["process_watch"] == {"enabled": True, "cpu_threshold": 100, "window": "5m0s"}
         assert initial["process_alerts"] == []
         assert initial["zombie_count"] >= 1
@@ -76,6 +82,10 @@ def verify(home):
         for n in range(1, 4):
             assert select.select([proc.stdout], [], [], 10)[0], "no status update"
             sample = json.loads(proc.stdout.readline())
+            if n == 1 or env.get("SWEEP_SKIP_BLUETOOTH") == "1":
+                assert sample["bluetooth"] is None
+            else:
+                assert sample["bluetooth"]
             assert sample["process_watch"] == {"enabled": False, "cpu_threshold": 100.5, "window": "1.001s"}
             assert sample["process_alerts"] is None
             processes = sample["top_processes"]

@@ -160,6 +160,20 @@ def verify_repairs(home):
     assert preview.count(b"[review]") == 2 and b"Finder cache" not in preview, preview
     assert broken.read_bytes() == damaged_list.read_bytes() == invalid and not list(trash.iterdir())
 
+    # Invalid empty shared lists qualify. A truncated enumeration must
+    # discard the whole list family but preserve independent repairs.
+    empty = lists / "empty.sfl4"
+    empty.touch()
+    preview = subprocess.check_output([BIN, "optimize", "-n"], env=env)
+    assert str(empty).encode() in preview and b"ApplicationRecentDocuments" not in preview
+    deep = lists.joinpath(*(["subdir"] * 17))
+    deep.mkdir(parents=True)
+    partial = subprocess.check_output([BIN, "optimize", "-n"], env=env)
+    assert b"[incomplete]" in partial and str(broken).encode() in partial
+    assert b"Damaged shared file list" not in partial and empty.exists()
+    deep.rmdir()
+    empty.unlink()
+
     def repair_before_consent():
         broken.write_bytes(plistlib.dumps({"fixed": True}))
         return b"yes\n"
@@ -195,6 +209,8 @@ def verify_standalone(home):
     assert all(str(p).encode() in preview for p in (mo, mole, binary)) and b"brew uninstall" not in preview
     assert subprocess.run([binary, "remove"], env=env, input=b"yes\n", capture_output=True).returncode
     assert binary.exists() and mo.is_symlink() and mole.is_symlink()
+    assert str(binary).encode() in subprocess.check_output([mole, "update", "--force", "-n"], env=env)
+    assert subprocess.run([mo, "update"], env=env, input=b"yes\n", capture_output=True).returncode
     if os.geteuid() == 0:
         return
     def confirm(reply, expected=0):
@@ -220,10 +236,54 @@ def verify_standalone(home):
     confirm(replace_binary, 1)
     assert binary.read_bytes() == b"replacement" and mo.is_symlink() and mole.is_symlink()
     (home / "original").replace(binary)
+    # An in-place upgrade keeps the original version directory and PATH.
+    original = root
+    root = root.with_name("0.0.1")
+    original.rename(root)
+    compat = root / "compat"
+    binary = root / "sweep"
+    mo, mole = compat / "mo", compat / "mole"
+    notes = compat / "personal"
     confirm(b"yes\n")
     assert not binary.exists() and not mo.is_symlink() and not mole.is_symlink()
     assert notes.read_bytes() == b"keep" and other.read_bytes() == b"unrelated"
     assert list(root.iterdir()) == [compat]
+
+
+def verify_standalone_download(home):
+    """Opt-in for a published version. Exercise the real release download in a private HOME."""
+    env = dict(HOME=str(home), PATH="/usr/bin:/bin", TERM="dumb")
+    version = subprocess.check_output([BIN, "--version"], env=env).splitlines()[0].split()[1].decode()
+    for change in ("package", "ticket", "compat", "unchanged"):
+        root = home / change / ".local/opt/sweep" / version
+        env["HOME"] = str(home / change)
+        compat = root / "compat"
+        compat.mkdir(parents=True)
+        binary = root / "sweep"
+        shutil.copy2(BIN, binary)
+        binary.chmod(0o755)
+        previous = binary.stat().st_ino
+        for name in ("mo", "mole"):
+            (compat / name).symlink_to("../sweep")
+
+        def move_during_download():
+            if change != "unchanged":
+                ticket, = (p for p in root.iterdir() if p.is_dir() and p != compat)
+                source = {"package": root, "compat": compat, "ticket": ticket}[change]
+                moved = source.with_name("moved")
+                source.rename(moved)
+                source.symlink_to(moved, target_is_directory=True)
+            return b""
+
+        verify_quarantine.interact(home, env, ["update", "--force"],
+                                    [(b"Type yes", b"yes\n"), (b"Staging in", move_during_download)],
+                                    int(change != "unchanged"), binary)
+        if change == "unchanged":
+            assert binary.stat().st_ino != previous
+            rollback, = root.glob("*/sweep")
+            assert rollback.stat().st_ino == previous
+        else:
+            assert binary.stat().st_ino == previous
 
 
 def verify(home):
@@ -394,6 +454,8 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         verify(Path(tmp).resolve())
         verify_standalone(Path(tmp).resolve() / "standalone")
+        if os.environ.get("SWEEP_VERIFY_STANDALONE_DOWNLOAD") == "1":
+            verify_standalone_download(Path(tmp).resolve())
         verify_repairs(Path(tmp).resolve() / "repairs")
         verify_databases(Path(tmp).resolve() / "databases")
     print("Maintenance protections, dry runs and confirmed Homebrew commands passed")

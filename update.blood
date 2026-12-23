@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+@derive(std.Json)
+priv struct ReleaseAsset { name: str, digest: Option<str> }
+@derive(std.Json)
+priv struct SweepRelease { tag_name: str, draft: bool, prerelease: bool, assets: Vec<ReleaseAsset> }
+priv struct Upgrade { version: str, folder: str, digest: str }
+
+// Only canonical stable and RC tags can form URLs. GitHub lists releases
+// by creation date, which need not match version order. Reserve 65535 for
+// stable so that a final release sorts above every RC of the same version.
+priv fn release_rank(version: str) -> u64 {
+    let parts = version.split("-rc.")
+    if parts.len() > 2 { return 0 }
+    let digits = parts[0].split(".")
+    if digits.len() != 3 { return 0 }
+    let rank = 0u64
+    for part in digits {
+        let .Some(value) = decimal_field(part) else { return 0 }
+        if value > 65535 || part != "${value}" { return 0 }
+        rank = rank * 65536 + value
+    }
+    if parts.len() == 1 { return rank * 65536 + 65535 }
+    let .Some(rc) = decimal_field(parts[1]) else { return 0 }
+    if rc == 0 || rc >= 65535 || parts[1] != "${rc}" { return 0 }
+    rank * 65536 + rc
+}
+
+priv fn select_release(releases: Vec<SweepRelease>, current: str, target: str) -> Option<Upgrade> {
+    let allow_rc = current.contains("-rc.")
+    let best = 0u64
+    let choice: Option<Upgrade> = .None
+    for release in releases {
+        if release.draft || !release.tag_name.starts_with("v") { continue }
+        let version = release.tag_name[1..]
+        if !allow_rc && (release.prerelease || version.contains("-rc.")) { continue }
+        let rank = release_rank(version)
+        if rank <= best { continue }
+        // Never skip an incomplete newer release in favour of an older asset.
+        best = rank
+        choice = .None
+        let folder = "sweep-${version}-${target}"
+        for asset in release.assets {
+            if asset.name != "${folder}.tar.gz" { continue }
+            let .Some(hash) = asset.digest else { break }
+            if hash.len() != 71 || !hash.starts_with("sha256:") { break }
+            let digest = hash[7..]
+            let valid = for c in digest.chars() {
+                if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') { break false }
+            } else { true }
+            if valid {
+                choice = .Some(Upgrade { version: version.clone(), folder: folder.clone(), digest: digest.clone() })
+            }
+            break
+        }
+    }
+    choice
+}
+
+priv fn release_target() -> str needs { Directory } {
+    let system = std.bytes.Bytes.zeroed(384)
+    if Directory.platform(mut system.slice_mut(0, 384)) != 1 { return "" }
+    let arch = sample_text(system, 0, 128)
+    if std.os.macos() { return if arch == "arm64" { "macos-arm64" } else { "" } }
+    match arch { "x86_64" => "linux-x86_64", "aarch64" => "linux-arm64", _ => "" }
+}
+
+priv fn available_upgrade() -> Option<Upgrade> needs { Directory, std.sys.Process } {
+    let target = release_target()
+    if target.is_empty() { return .None }
+    let .Some(text) = invoke(["/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "LC_ALL=C",
+        "/usr/bin/curl", "-q", "--proto", "=https", "-fsS", "--max-time", "20",
+        "--max-filesize", "4194304", "https://api.github.com/repos/iarmankhan/sweep/releases?per_page=100"]) else { return .None }
+    let releases = try { std.json.decode<Vec<SweepRelease>>(text)? } catch { std.json.Bad { .. } => { return .None }, }
+    select_release(releases, SWEEP_VERSION, target)
+}
+
+test "release selection orders RC numbers and restricts stable installs to stable releases" {
+    let digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let releases: Vec<SweepRelease> = []
+    for version in ["0.3.0-rc.7", "0.3.0-rc.20", "0.2.0", "0.3.0-rc.8", "1.0.0/other", "0.3.0-rc.021"] {
+        releases.push(SweepRelease { tag_name: "v${version}", draft: false, prerelease: version.contains("-rc."),
+            assets: [ReleaseAsset { name: "sweep-${version}-linux-arm64.tar.gz", digest: .Some(digest.clone()) }] })
+    }
+    let .Some(rc) = select_release(releases, "0.3.0-rc.4", "linux-arm64") else { assert false; return }
+    assert rc.version == "0.3.0-rc.20"
+    let .Some(stable) = select_release(releases, "0.1.0", "linux-arm64") else { assert false; return }
+    assert stable.version == "0.2.0"
+    assert release_rank("0.3.0") > release_rank(rc.version)
+    assert select_release(releases, "0.1.0", "macos-arm64").is_none()
+    releases.push(SweepRelease { tag_name: "v0.3.0", draft: false, prerelease: false,
+        assets: [ReleaseAsset { name: "sweep-0.3.0-linux-arm64.tar.gz", digest: .None }] })
+    assert select_release(releases, "0.2.0", "linux-arm64").is_none()
+}
+
+priv fn standalone_update(path: str, root: u64, compat: u64, id: Vec<u64>, aliases: Vec<u64>, files: Vec<u64>, preview: bool, force: bool)
+    -> u8 needs { std.sys.Process, Directory, Quarantine, std.sys.Stdio } fails { std.sys.IoError } {
+    if preview {
+        std.sys.Stdio.write_out("Standalone update: check GitHub for a verified release and replace ${terminal_path(join(path, "sweep"))}. No changes made.\n")?
+        return 0
+    }
+    if Directory.terminal() == 0 { return refuse("interactive confirmation required. Use --dry-run to preview") }
+    if (std.os.current_euid() ?? 0u32) == 0 { return refuse("update requires a non-root account") }
+    let .Some(release) = available_upgrade() else { return refuse("cannot verify GitHub release information for this platform") }
+    let latest = release_rank(release.version)
+    let current = release_rank(SWEEP_VERSION)
+    if current == 0 || latest < current { return refuse("no matching release at or above the installed version. Refusing downgrade") }
+    if latest == current && !force {
+        std.sys.Stdio.write_out("Sweep ${SWEEP_VERSION} is up to date. Use --force to reinstall.\n")?
+        return 0
+    }
+    std.sys.Stdio.write_out("Install Sweep ${release.version} over ${SWEEP_VERSION} at ${terminal_path(join(path, "sweep"))}. The previous executable will be kept for rollback.\n")?
+    if answer("Type yes to continue > ")? != "yes" { return 0 }
+    if !pinned(path, id, 0) || !pinned(join(path, "compat"), aliases, 0) {
+        return refuse("standalone directory changed. No update installed")
+    }
+    let token = std.bytes.Bytes.zeroed(32)
+    if Quarantine.new_ticket(root, mut token.slice_mut(0, 32)) != 1 { return refuse("cannot create private staging folder") }
+    let ticket = try { token.to_str()? } catch { std.Malformed { .. } => { return refuse("invalid staging name") }, }
+    let folder = join(path, ticket)
+    let stage = Directory.open(root, ticket)
+    if stage == 0 { return refuse("cannot open private staging folder") }
+    defer Directory.close(stage)
+    std.sys.Stdio.write_out("Staging in ${terminal_path(folder)}\n")?
+    let result = Quarantine.upgrade(root, compat, files, stage, path, ticket, release.version, release.folder, release.digest)
+    if result < 0 { return refuse("executable exchanged, but the installation or rollback location changed. Check both before using Sweep") }
+    if result != 1 { return refuse("update failed verification or exchange. No update installed") }
+    std.sys.Stdio.write_out("Installed Sweep ${release.version}. Previous binary: ${terminal_path(join(folder, "sweep"))}\n")?
+    0
+}

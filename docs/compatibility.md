@@ -4,9 +4,18 @@ Sweep is a standalone implementation. It does not execute Mole, its shell librar
 
 The current comparison target is [Mole at e1180cc](https://github.com/tw93/Mole/tree/e1180cc9e61de3461f4179e51d8da640848784bc). Run scripts in preview mode before switching. The two tools differ in cleanup policy and output. **Starting in RC 18, `mo purge --yes` and `mole purge --yes` permanently delete eligible project outputs.** Use `sweep purge --yes` for reversible quarantine. Permanent app removal still requires `--permanent`. Since RC 19, interactive `mo clean` and `mole clean` can permanently remove reviewed home Trash entries after two typed prompts. All service changes require confirmation.
 
+## RC 22 development changes
+
+- Standalone packages support verified upgrades. A moved install, alias directory or staging directory stops the exchange. Only the executable changes. The update checks the first 100 GitHub releases.
+- Clean can quarantine 13 named cache folders for Discord, Legcord, Vesktop, Slack, Obsidian and legacy Teams when the app is closed and the profile is unlocked. Snapshot hints report counts only. No snapshots are deleted. Network mounts suppress Time Machine queries.
+- Status JSON adds Bluetooth device information from local HID metadata on macOS. Set `SWEEP_SKIP_BLUETOOTH=1` to disable collection or `SWEEP_BLUETOOTH=full` to request system_profiler details. Device names may be private.
+- The analyzer clears marks on filter and view changes. Back from an explicit analysis root returns to the storage overview.
+- With `SWEEP_NETWORK_PROBE=1`, optimize can offer a routing and ARP table reset following a failed DNS lookup. **This may disconnect the Mac.** It requires a direct route, no detected VPN or SSH session, cached administrator access and the exact confirmation `reset network`. Skip it during remote work. Timeouts never authorize a reset.
+- Fixed local installer and analyzer moves when macOS returns no value for an ordinary file's iCloud status. A detected iCloud item stays protected. Other sync providers may propagate changes on Desktop or in Documents.
+
 ## RC 21 development changes
 
-- In the dashboard, press C (lowercase `c`) to cycle the busiest two, four, eight or all cores. Lowercase `k` toggles the mascot. The dashboard reads Mole preferences and saves changes separately in `~/.config/sweep/status_prefs`.
+- In the dashboard, press `c` to cycle the busiest two, four, eight or all cores. Lowercase `k` toggles the mascot. The dashboard reads Mole preferences and saves changes separately in `~/.config/sweep/status_prefs`.
 - Human-readable clean output samples up to three project outputs under a time budget. These estimates never enter the cleanup list. Review system diagnostics, old power logs, memory reports and abandoned wallpaper downloads without deleting them.
 - Scheduled maintenance checks `MOLE_PERIODIC_LOG` when supplied and skips execution in test mode.
 - For a verified standalone package, `remove -n` lists the executable and both aliases. Interactive removal requires explicit confirmation. Documentation, history, settings, unrelated files and quarantine receipts stay in place.
@@ -134,7 +143,7 @@ On Linux x86-64, 12 Blood tests and 112 selected upstream CLI tests passed along
 | `mo touchid status` | Looks for a pam_tid rule. Enable and disable accept `-n` for preview. | Interactive administrator execution can enable or disable the standard local rule. Custom and legacy policies require manual review. No hardware enrollment check. Verification uses isolated policies only. |
 | `mo history --json --limit 10` | Reads current and rotated Mole session and deletion logs. | Reads the newest complete records within the last 16 MiB of each deletion log. Skips unsafe files. Streams operation logs across rotation, with a 16 MiB record limit and a 64 MiB budget for session metadata. A limit error stops the report to avoid misleading counts. Empty logs yield empty sessions and deletions. Use `--receipts` for the array explicitly. |
 | `mo completion bash` | Prints completion definitions for bash, zsh or fish. | Omit the shell to request installation after confirmation. Use `completion -n` to preview. Existing Mole hooks are detected and left unchanged. Linked startup files and shared settings are refused. |
-| `mo update -n`, `mo remove -n` | Previews Homebrew management. Omit -n to confirm an upgrade or uninstall from a verified Sweep keg. Failed commands show up to 4 KiB of each output stream. | Standalone removal is supported for intact archive and versioned install layouts. Standalone updates are pending. Use Homebrew HEAD to build main. |
+| `mo update -n`, `mo remove -n` | Previews Homebrew management. Omit -n to confirm an upgrade or uninstall from a verified Sweep keg. Failed commands show up to 4 KiB of each output stream. | Standalone removal is supported for intact archive and versioned install layouts. Standalone updates use the newest compatible stable release or, for RC builds, a newer RC or stable release. The updater checks the GitHub asset digest, verifies the candidate version and verifies the macOS signature before exchanging the executable in place. The original directory name and PATH are preserved. The previous binary remains in a private folder for rollback. Use `--force` to reinstall the current release. Requires system curl, shasum and tar. Nightly installers are unavailable. Use Homebrew HEAD to build main. |
 
 ## Permanent project removal
 

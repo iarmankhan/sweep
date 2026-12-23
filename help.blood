@@ -14,7 +14,7 @@ priv fn help(command: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError
         "optimize" => "optimize [--dry-run]  Review macOS maintenance or use --whitelist to protect actions and paths. Alias: optimise.",
         "completion" => "completion [bash|zsh|fish]  Print a script.\nUsage: mole completion [bash|zsh|fish]\n  Auto-install after confirmation when the shell is omitted. Use -n to preview.",
         "touchid" => "touchid [status | enable | disable] [-n]  Review Touch ID for sudo. Changing the standard local rule requires administrator confirmation.",
-        "update" => "update [-n] [-f | --force] [--nightly]\nUsage: mo update [--force] [--nightly]\n  Homebrew uses its stable upgrade path even with --force. Sweep has no nightly installer.",
+        "update" => "update [-n] [-f | --force] [--nightly]\nUsage: mo update [--force] [--nightly]\n  Standalone installs use verified GitHub release assets. --force reinstalls the same version. Homebrew uses its normal upgrade path. Sweep has no nightly installer.",
         "remove" => "${command} -n  Preview Homebrew uninstall or standalone launcher removal. Omit -n to confirm.",
         _ => { std.sys.Stdio.write_out(USAGE)?; return 0 },
     }

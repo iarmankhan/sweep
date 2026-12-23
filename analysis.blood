@@ -384,7 +384,7 @@ priv fn analyze(words: Vec<str>, json: bool, debug: bool, preview: bool) -> u8 n
     let roots: Vec<str> = if override.is_empty() { words.clone() } else { [override.clone()] }
     if roots.is_empty() { return analyze_overview(json, debug, preview)? }
     if !json && roots.len() > 1 { return usage_error("multiple paths require --json") }
-    if !json && Directory.terminal() == 1 { return browse(roots[0], preview)? }
+    if !json && Directory.terminal() == 1 { return browse(roots[0], preview, true)? }
     let code: u8 = 0
     for raw in roots {
         let root = std.path.normalize(if raw.starts_with("/") { raw.clone() } else { join(std.sys.Fs.resolve(".")?, raw) })
