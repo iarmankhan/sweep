@@ -17,6 +17,10 @@ Download a matching archive from [Releases](https://github.com/iarmankhan/sweep/
 
 To build from source, install [Blood](https://blood-lang.org/) 0.0.19 and a C compiler, then run `scripts/build-release.sh`. Install `git` and `lsof` for the cleanup checks. Do not run Sweep with sudo.
 
+## Try a reversible cleanup without touching your projects
+
+[Watch the 16-second demo](https://github.com/iarmankhan/sweep/releases/download/v0.2.0/sweep-recovery.mp4) or run `python3 scripts/demo.py` from this checkout. The script creates a temporary Git repository and a sparse sample file, previews and applies quarantine, then restores the directory and checks the file identity. It uses a temporary HOME. The video replays the output with simulated typing and abbreviates the receipt path as `$receipt`.
+
 ## Find the space
 
 ```sh
