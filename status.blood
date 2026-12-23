@@ -56,11 +56,15 @@ priv fn dashboard(m: Metrics, screen: i32) -> str {
     let used = display_size(m.memory.used)
     let ram = display_size(m.memory.total)
     let free = display_size(m.available)
+    let throughput = match m.disk_io {
+        .Some(io) => "I/O     ${display_size((io.read_rate * 1048576.0).to_u64())}/s read   ${display_size((io.write_rate * 1048576.0).to_u64())}/s written",
+        .None => "I/O     unavailable",
+    }
     let name = terminal_path(m.host)
     let cpu = gauge(m.cpu.usage, color)
     let mem = gauge(m.memory.used_percent, color)
     let disk = gauge(m.disks[0].used_percent, color)
-    "${title}   ${name}   up ${m.uptime}\n\nCPU     ${cpu}   ${m.cpu.logical_cpu} logical CPUs\nMemory  ${mem}   ${used} / ${ram}\nDisk    ${disk}   ${free} available\n\nHealth  ${m.health_score}/100    ${m.health_score_msg}\n\nEnter to exit"
+    "${title}   ${name}   up ${m.uptime}\n\nCPU     ${cpu}   ${m.cpu.logical_cpu} logical CPUs\nMemory  ${mem}   ${used} / ${ram}\nDisk    ${disk}   ${free} available\n${throughput}\n\nHealth  ${m.health_score}/100    ${m.health_score_msg}\n\nEnter to exit"
 }
 
 priv fn delta(now: u64, before: u64) -> u64 {
@@ -68,7 +72,8 @@ priv fn delta(now: u64, before: u64) -> u64 {
 }
 
 priv fn rate(now: u64, before: u64, elapsed: u64) -> f64 {
-    delta(now, before).to_f64() / elapsed.to_f64() / 1000.0
+    // Mole expresses both network and disk rates in MiB per second.
+    delta(now, before).to_f64() * 1000.0 / elapsed.to_f64() / 1048576.0
 }
 
 // Counters follow status.c. Read one initial sample and use consecutive
@@ -90,11 +95,11 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
     let sizes: Vec<u64> = [0, 0]
     let text = std.bytes.Bytes.zeroed(320)
     let before: Vec<u64> = [0,0,0,0,0,0,0,0,0,0,0,0,0]
-    let last = Directory.clock_ms()
     if Directory.metrics(mut before.items.slice_mut(0, 13), mut text.slice_mut(0, 320)) != 0 {
         std.sys.Stdio.eprintln("sweep: unable to sample system metrics")
         return 1
     }
+    let last = Directory.clock_ms()
     let delay: u64 = 30
     loop {
         if Directory.pause_ms(delay) != 0 { return 1 }
@@ -120,7 +125,7 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
         if v[8] == 1 && before[8] == 1 {
             network.push(Traffic { name: "all", rx_rate_mbs: rate(v[6], before[6], elapsed), tx_rate_mbs: rate(v[7], before[7], elapsed) })
         }
-        let io: Option<Transfer> = if v[11] == 1 && before[11] == 1 {
+        let io: Option<Transfer> = if v[11] != 0 && before[11] == v[11] && v[9] >= before[9] && v[10] >= before[10] {
             .Some(Transfer { read_rate: rate(v[9], before[9], elapsed), write_rate: rate(v[10], before[10], elapsed) })
         } else { .None }
         let m = Metrics {

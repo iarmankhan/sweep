@@ -466,13 +466,12 @@ priv fn uninstall_selection(report: Report, apps: Vec<AppListing>, chosen: Vec<u
         // preview or outside the selected root can share these data files.
         let others = Set.new<str>()
         let budget = ReviewBudget {}
-        for root in [join(base, "Applications"), "/Applications"] {
-            if !state_owners(root, 0, false, app.path, mut others, mut buf, mut budget) ||
-               others.contains(folded(app.bundle_id)) {
-                std.sys.Stdio.write_out("Cannot establish unique ownership. Keeping all associated data.\n")?
-                for i in 1..plan.len() { selected[i] = false }
-                break
-            }
+        let user_apps = join(base, "Applications")
+        if !state_owners(user_apps, 0, false, app.path, mut others, mut buf, mut budget) ||
+           !state_owners("/Applications", 0, false, app.path, mut others, mut buf, mut budget) ||
+           others.contains(folded(app.bundle_id)) || Directory.app_unique(app.path, app.bundle_id) != 1 {
+            std.sys.Stdio.write_out("Cannot establish unique ownership. Keeping all associated data.\n")?
+            for i in 1..plan.len() { selected[i] = false }
         }
     }
     for i in 0..plan.len() {

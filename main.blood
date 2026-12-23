@@ -2,6 +2,7 @@
 namespace sweep
 
 pub extern service Directory {
+    fn app_unique(path: [u8], id: [u8]) -> i32 = "sweep_app_unique"
     fn app_info(dir: u64, mut buf: [u8]) -> i64 = "sweep_app_info"
     fn app_entry(dir: u64, name: [u8], mut meta: [u64]) -> i32 = "sweep_app_entry"
     fn app_link(dir: u64, name: [u8], mut buf: [u8]) -> i64 = "sweep_app_link"

@@ -71,11 +71,20 @@ priv fn state_owners(path: str, depth: u64, agents: bool, except: str, mut owner
         if agents {
             if suffix_matches(name, ".plist") { let _ = owners.insert(state_vendor(folded(name))) }
         } else if suffix_matches(name, ".app") {
-            if meta[0] != 2 { return false }
+            // System app aliases and non-bundle placeholders cannot be parsed
+            // as regular bundles. Live uninstall also checks Launch Services.
+            let registered = !except.is_empty() && (path == "/Applications" || path.starts_with("/Applications/"))
+            if meta[0] != 2 {
+                if registered { continue }
+                return false
+            }
             let bundle = join(path, name)
             if bundle == except { continue }
             let info = app_info(bundle, mut plist)
-            if info.id.is_empty() { return false }
+            if info.id.is_empty() {
+                if registered { continue }
+                return false
+            }
             let key = if except.is_empty() { state_vendor(folded(info.id)) } else { folded(info.id) }
             let _ = owners.insert(key)
         } else if meta[0] == 2 && !name.starts_with(".") {

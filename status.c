@@ -2,6 +2,8 @@
 // Only system counters cross this boundary. Sampling, rates and output live in Blood.
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE 1
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
 #include <net/if_dl.h>
 #include <sys/sysctl.h>
@@ -23,7 +25,7 @@
 #include <unistd.h>
 
 enum { BUSY, TICKS, CPUS, TOTAL, AVAIL, UPTIME, RX, TX, NET_OK, READ_BYTES,
-       WRITE_BYTES, IO_OK, HOST_LEN, COUNTERS };
+       WRITE_BYTES, IO_SOURCE, HOST_LEN, COUNTERS };
 
 static void network(uint64_t *v) {
     struct ifaddrs *list = NULL;
@@ -47,6 +49,51 @@ static void network(uint64_t *v) {
 }
 
 #ifdef __APPLE__
+static int add_counter(CFDictionaryRef stats, CFStringRef key, uint64_t *total) {
+    CFNumberRef value = CFDictionaryGetValue(stats, key);
+    int64_t n;
+    if (!value || CFGetTypeID(value) != CFNumberGetTypeID() ||
+        !CFNumberGetValue(value, kCFNumberSInt64Type, &n) ||
+        n < 0 || (uint64_t)n > UINT64_MAX - *total) return 0;
+    *total += (uint64_t)n;
+    return 1;
+}
+
+// Aggregate each storage driver once, below partitions and APFS volumes.
+// An incomplete snapshot or a changed device set cannot yield a valid rate.
+static void disk_io(uint64_t *v) {
+    CFMutableDictionaryRef match = IOServiceMatching("IOBlockStorageDriver");
+    io_iterator_t iter = IO_OBJECT_NULL;
+    // IOServiceGetMatchingServices consumes the matching dictionary.
+    if (!match || IOServiceGetMatchingServices(kIOMainPortDefault, match, &iter) != KERN_SUCCESS) return;
+    uint64_t reads = 0, writes = 0, source = 0;
+    unsigned count = 0;
+    io_service_t device;
+    while ((device = IOIteratorNext(iter)) != IO_OBJECT_NULL) {
+        uint64_t id;
+        if (++count > 64 || IORegistryEntryGetRegistryEntryID(device, &id) != KERN_SUCCESS) {
+            IOObjectRelease(device);
+            goto done;
+        }
+        CFTypeRef stats = IORegistryEntryCreateCFProperty(device, CFSTR("Statistics"), kCFAllocatorDefault, 0);
+        IOObjectRelease(device);
+        if (!stats) goto done;
+        int valid = CFGetTypeID(stats) == CFDictionaryGetTypeID() &&
+                    add_counter(stats, CFSTR("Bytes (Read)"), &reads) &&
+                    add_counter(stats, CFSTR("Bytes (Write)"), &writes);
+        CFRelease(stats);
+        if (!valid) goto done;
+        source = source * 1099511628211ULL + id;
+    }
+    if (count && IOIteratorIsValid(iter)) {
+        v[READ_BYTES] = reads;
+        v[WRITE_BYTES] = writes;
+        v[IO_SOURCE] = source;
+    }
+done:
+    IOObjectRelease(iter);
+}
+
 static int counters(uint64_t *v) {
     size_t sz = sizeof v[TOTAL];
     if (sysctlbyname("hw.memsize", &v[TOTAL], &sz, NULL, 0)) return -1;
@@ -66,7 +113,7 @@ static int counters(uint64_t *v) {
               + cpu.cpu_ticks[CPU_STATE_NICE];
     v[TICKS] = v[BUSY] + cpu.cpu_ticks[CPU_STATE_IDLE];
     v[AVAIL] = ((uint64_t)vm.free_count + vm.inactive_count) * (uint64_t)getpagesize();
-    // Darwin disk throughput requires IOKit. Keep it unavailable, not zero.
+    disk_io(v);
     return 0;
 }
 #else
@@ -108,7 +155,7 @@ static int counters(uint64_t *v) {
             if (access(device, F_OK)) continue;
             v[READ_BYTES] += rd * 512;
             v[WRITE_BYTES] += wr * 512;
-            v[IO_OK] = 1;
+            v[IO_SOURCE] = 1;
         }
         fclose(f);
     }

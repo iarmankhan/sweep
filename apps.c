@@ -60,3 +60,45 @@ int64_t sweep_app_link(uint64_t dir, const uint8_t *name, size_t n, uint8_t *buf
     ssize_t len = readlinkat(dirfd((DIR *)(uintptr_t)dir), leaf, (char *)buf, cap);
     return len > 0 && (size_t)len < cap ? len : 0;
 }
+
+#ifdef __APPLE__
+#include <CoreServices/CoreServices.h>
+#endif
+
+// Check registered applications too, including bundles outside /Applications.
+// A missing registration is expected for a newly copied or synthetic app.
+int32_t sweep_app_unique(const uint8_t *path, size_t n, const uint8_t *id, size_t len) {
+#ifdef __APPLE__
+    char selected[PATH_MAX];
+    if (!n || n >= sizeof selected || !len || len > 255 || memchr(path, 0, n)) return 0;
+    memcpy(selected, path, n);
+    selected[n] = 0;
+    struct stat expected;
+    if (lstat(selected, &expected) || !S_ISDIR(expected.st_mode)) return 0;
+    CFStringRef key = CFStringCreateWithBytes(NULL, id, len, kCFStringEncodingUTF8, false);
+    if (!key) return 0;
+    CFErrorRef error = NULL;
+    CFArrayRef apps = LSCopyApplicationURLsForBundleIdentifier(key, &error);
+    CFRelease(key);
+    int ok = apps != NULL || (error && CFErrorGetCode(error) == kLSApplicationNotFoundErr);
+    if (error) CFRelease(error);
+    if (apps) {
+        for (CFIndex i = 0; i < CFArrayGetCount(apps); i++) {
+            CFURLRef url = CFArrayGetValueAtIndex(apps, i);
+            uint8_t resolved[PATH_MAX];
+            struct stat other;
+            if (!CFURLGetFileSystemRepresentation(url, true, resolved, sizeof resolved) ||
+                stat((const char *)resolved, &other) ||
+                other.st_dev != expected.st_dev || other.st_ino != expected.st_ino) {
+                ok = 0;
+                break;
+            }
+        }
+        CFRelease(apps);
+    }
+    return ok;
+#else
+    (void)path; (void)n; (void)id; (void)len;
+    return 0;
+#endif
+}

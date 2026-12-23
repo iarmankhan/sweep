@@ -75,6 +75,13 @@ def verify(home):
     rules.chmod(0o600)
     interact(home, env, ("uninstall", app, "--with-data"), prompts[:-1] + [(b"Type yes", b"\n")])
     assert app.is_dir() and cache.is_dir() and prefs.is_file() and not list(trash.iterdir())
+    duplicate = apps / "Archive/Other.app"
+    (duplicate / "Contents").mkdir(parents=True)
+    (duplicate / "Contents/Info.plist").write_bytes((app / "Contents/Info.plist").read_bytes())
+    interact(home, env, ("uninstall", app, "--with-data"), prompts)
+    assert not app.exists() and cache.is_dir() and prefs.is_file() and duplicate.is_dir()
+    (trash / app.name).rename(app)
+    duplicate.rename(home / "retired-fixture")
     interact(home, env, ("uninstall", app, "--with-data"), prompts)
     assert not app.exists() and (trash / app.name / "Contents/Info.plist").is_file()
     assert not cache.exists() and (trash / f"Sweep - Caches - {cache.name}").is_dir()
