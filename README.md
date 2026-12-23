@@ -8,7 +8,7 @@ Find build artifacts, explore large directories, and move individual caches asid
 
 The development build includes `mo` and `mole` entry points, a Blood-themed menu, live status, multi-path JSON Lines analysis and reversible project cleanup. It runs without a Mole installation. Homebrew v0.2.0 predates these changes.
 
-[Check the migration guide](docs/compatibility.md) before using existing scripts. Sweep passes 20 selected upstream CLI tests. Cleanup behavior and some JSON formats differ, and several system operations are preview-only.
+[Check the migration guide](docs/compatibility.md) before using existing scripts. Sweep passes 48 selected upstream tests on Linux (20 CLI and 28 history). Cleanup behavior and some JSON formats differ, and several system operations are preview-only.
 
 ```sh
 scripts/build-release.sh
@@ -58,7 +58,7 @@ To build from source, install [Blood](https://blood-lang.org/) 0.0.19 and a C co
 | installer ROOT | DMG, PKG, MPKG, XIP, DEB, RPM and AppImage packages |
 | apps ROOT | Outermost macOS app bundles by size |
 
-Use `-n` for previews. Interactive clean, purge, installer and uninstall commands can offer a move after confirmation. `purge --yes` requests unattended quarantine. Add `--json` for structured output except in the interactive browser. Use physical paths such as `pwd -P`. Symlinks in the supplied path are refused and symlink entries are skipped. Directory depth is limited to 128 and names must be UTF-8. An incomplete scan exits 1. Invalid arguments exit nonzero. Scans can cross mounts and touch cloud-backed paths, so prefer a specific local project tree. Hard links, sparse files and APFS clones can make logical size very different from recoverable space.
+Use `-n` for previews. Interactive clean, purge, installer and uninstall commands can offer a move after confirmation. `purge --yes` requests unattended quarantine. Add `--json` for structured output except in the interactive browser. Use physical paths such as `pwd -P`. Except for macOS system aliases /var, /tmp and /etc, symlinks in the supplied path are refused and symlink entries are skipped. Directory depth is limited to 128 and names must be UTF-8. An incomplete scan exits 1. Invalid arguments exit nonzero. Scans can cross mounts and touch cloud-backed paths, so prefer a specific local project tree. Hard links, sparse files and APFS clones can make logical size very different from recoverable space.
 
 ## Move one item and restore it
 
@@ -68,7 +68,7 @@ Review the exact path and stop any build using it. For example, from a Next.js p
 ./sweep quarantine "$(pwd -P)/.next"
 ```
 
-Repeat with `--apply` to move it to a private directory under `$HOME/.sweep-quarantine`. The command prints a receipt path. List active receipts with `./sweep history` or `./sweep history --json`. Set `receipt` to the absolute path for the item you want to recover.
+Repeat with `--apply` to move it to a private directory under `$HOME/.sweep-quarantine`. The command prints a receipt path. List active receipts with `./sweep history --receipts` or `./sweep history --receipts --json`. Set `receipt` to the absolute path for the item you want to recover.
 
 ```sh
 ./sweep restore "$receipt"
@@ -108,6 +108,9 @@ blood check && blood lint && blood test
 scripts/build-release.sh
 python3 verify.py
 python3 verify_quarantine.py
+python3 verify_apps.py
+python3 verify_history.py
+python3 verify_clean.py
 git clone https://github.com/tw93/Mole.git reference
 git -C reference checkout --detach e1180cc9e61de3461f4179e51d8da640848784bc
 scripts/verify-mole.sh reference  # requires bats-core

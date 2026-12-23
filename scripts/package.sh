@@ -14,6 +14,7 @@ esac
 name="sweep-$version-$target"
 mkdir "$name"
 cp sweep LICENSE README.md "$name/"
+cp -R docs "$name/"
 mkdir "$name/compat"
 ln -s ../sweep "$name/compat/mo"
 ln -s ../sweep "$name/compat/mole"

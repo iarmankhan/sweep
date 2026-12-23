@@ -40,6 +40,9 @@ jobs:
           scripts/build-release.sh
           python3 verify.py
           python3 verify_quarantine.py
+          python3 verify_apps.py
+          python3 verify_history.py
+          python3 verify_clean.py
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           repository: tw93/Mole
