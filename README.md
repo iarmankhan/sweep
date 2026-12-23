@@ -10,19 +10,19 @@ On a macOS 15 GitHub runner, both commands found the expected paths in every tim
 
 | Projects | Files per artifact | Sweep `purge -n --json` | Mole Bash scanner with `find` |
 | ---: | ---: | ---: | ---: |
-| 3 | 10 | 6.78 | 662.25 |
-| 60 | 10 | 10.10 | 5,551.78 |
-| 3 | 2,000 | 21.39 | 664.11 |
+| 3 | 10 | 6.02 | 571.49 |
+| 60 | 10 | 9.58 | 4,796.90 |
+| 3 | 2,000 | 18.31 | 566.50 |
 
-[Raw RC 4 samples](benchmarks/rc4-macos-arm64.csv) · [Benchmark script](benchmark.py) · [CI run](https://github.com/iarmankhan/sweep/actions/runs/51339508543)
+[Raw RC 5 samples](benchmarks/rc5-macos-arm64.csv) · [Benchmark script](benchmark.py) · [CI run](https://github.com/iarmankhan/sweep/actions/runs/51355883934)
 
 This comparison includes process startup and path discovery on generated projects. It does not measure deleting files, interactive use or a full Mac cleanup. Discovery rules differ outside these fixtures.
 
 ## Trying the Mole command interface
 
-[Download the 0.3.0 RC 4 prerelease](https://github.com/iarmankhan/sweep/releases/tag/v0.3.0-rc.4) for Apple silicon or Linux. It includes `mo` and `mole` entry points, a Blood-themed menu, live status, multi-path JSON Lines analysis and reversible project cleanup. It runs without a Mole installation. Homebrew v0.2.0 predates these changes.
+[Download the 0.3.0 RC 5 prerelease](https://github.com/iarmankhan/sweep/releases/tag/v0.3.0-rc.5) for Apple silicon or Linux. It includes `mo` and `mole` entry points, a Blood-themed menu, live status, multi-path JSON Lines analysis and reversible project cleanup. It runs without a Mole installation. Homebrew v0.2.0 predates these changes.
 
-[Check the migration guide](docs/compatibility.md) before using existing scripts. RC 4 passed [85 selected upstream tests on macOS and Linux](https://github.com/iarmankhan/sweep/actions/runs/51339508543) (29 CLI, 28 history, 2 cleanup, 3 purge and 23 completion). The macOS job also compared JSON results with Mole’s native analyzer on a shared fixture. Review the [command map](docs/compatibility.md#command-map) before using it. Cleanup behavior and some JSON formats differ.
+[Check the migration guide](docs/compatibility.md) before using existing scripts. RC 5 passed [95 selected upstream tests on macOS and 96 on each Linux runner](https://github.com/iarmankhan/sweep/actions/runs/51355883934). The macOS job also compared JSON results with Mole’s native analyzer on a shared fixture. Review the [command map](docs/compatibility.md#command-map) before using it. Cleanup behavior and some JSON formats differ.
 
 ```sh
 scripts/build-release.sh

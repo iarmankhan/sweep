@@ -61,12 +61,12 @@ Use `sweep history --receipts` and then `sweep restore RECEIPT --apply` to resto
 
 The macOS job builds Mole’s Go analyzer from the same commit. Both executables receive a directory with a nested large file, symbolic links and APFS clones, a missing path and a valid target after the error. The comparison covers paths, entry types, counts, sizes, scan state, large files and exit code. It excludes timing and enumeration order. Explicit JSON scans report links without following them. Sweep emits extra fields and returns a nonzero exit code for incomplete scans.
 
-[Raw Linux x86-64 measurements for bf9795c](../benchmarks/rc4-linux-x86_64.csv) include CLI startup and output collection. Every sample checks candidate paths on generated fixtures. Medians in milliseconds for 11 measured rounds after warmup are shown below.
+[Raw Linux x86-64 measurements for aea38e4](../benchmarks/rc5-linux-x86_64.csv) include CLI startup and output collection. Every sample checks candidate paths on generated fixtures. Medians in milliseconds for 11 measured rounds after warmup are shown below.
 
 | Projects | Files per artifact | Sweep purge -n --json | Sweep scan | Mole discovery via find |
 | ---: | ---: | ---: | ---: | ---: |
-| 3 | 10 | 0.894 | 0.849 | 114.465 |
-| 60 | 10 | 2.485 | 2.362 | 566.947 |
-| 3 | 2,000 | 8.326 | 8.460 | 114.844 |
+| 3 | 10 | 0.730 | 0.777 | 109.755 |
+| 60 | 10 | 1.760 | 2.000 | 582.213 |
+| 3 | 2,000 | 7.396 | 7.718 | 111.479 |
 
 Mole timings include starting Bash, sourcing the scanner and running `scan_purge_targets` with the find backend. Sweep and Mole have different discovery policies outside these fixtures. This measures a shared operation on Linux. It does not establish a general macOS speedup or equivalent end-to-end cleanup.
