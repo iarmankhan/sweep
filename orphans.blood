@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+// Saved state can contain unsaved documents. Missing owners are only a
+// review hint. Never add these paths to Report.items or reclaimable bytes.
+priv fn state_identifier(name: str) -> str {
+    if !name.ends_with(".savedState") { return "" }
+    let id = folded(name[..name.len()-11])
+    let info = AppInfo {}
+    app_field(mut info, "CFBundleIdentifier", id)
+    if info.id.is_empty() || id.starts_with("com.apple.") || clean_cache_protected(id) { return "" }
+    if !id.starts_with("com.") && !id.starts_with("org.") && !id.starts_with("net.") && !id.starts_with("io.") { return "" }
+    if !id[4..].contains(".") { return "" }
+    for key in ["1password", "keychain", "bitwarden", "lastpass", "keepass", "dashlane",
+                "enpass", "ssh", "gpg", "gnupg", "wallet", "vault"] {
+        if id.contains(key) { return "" }
+    }
+    id
+}
+
+@derive(Copy)
+priv struct ReviewBudget { remaining: u64 = 20000 }
+
+// Require the entire tree to be old. Any link, recent entry, inaccessible
+// child or exhausted walk budget disqualifies the state directory.
+priv fn stale_state(parent: u64, name: str, depth: u64, mut budget: ReviewBudget) -> bool needs { Directory } {
+    if depth > 12 { return false }
+    let dir = Directory.open(parent, name)
+    if dir == 0 { return false }
+    defer Directory.close(dir)
+    let buf = std.bytes.Bytes.zeroed(1024)
+    let meta: Vec<u64> = [0,0,0,0]
+    loop {
+        if budget.remaining == 0 { return false }
+        budget.remaining -= 1
+        let n = Directory.next(dir, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, 4))
+        if n == 0 { return true }
+        if n < 0 || meta[0] == 0 || meta[3] != 1 { return false }
+        let child = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+            std.Malformed { .. } => { return false },
+        }
+        if protected(child, true) { return false }
+        if meta[0] == 2 && !stale_state(dir, child, depth + 1, mut budget) { return false }
+    }
+}
+
+// Read only bundle metadata, never size applications. A vendor match also
+// protects its helpers, whose own bundle IDs may not appear in Info.plist.
+priv fn state_vendor(id: str) -> str {
+    let parts = id.split(".")
+    if parts.len() < 2 { return "" }
+    "${parts[0]}.${parts[1]}"
+}
+
+priv fn state_owners(path: str, depth: u64, agents: bool, mut owners: Set<str>, mut plist: std.bytes.Bytes, mut budget: ReviewBudget) -> bool needs { Directory } {
+    if depth > 6 { return false }
+    let dir = Directory.open(0, path)
+    if dir == 0 { return depth == 0 && Directory.probe(path) == 0 }
+    defer Directory.close(dir)
+    let buf = std.bytes.Bytes.zeroed(1024)
+    let meta: Vec<u64> = [0,0]
+    loop {
+        if budget.remaining == 0 { return false }
+        budget.remaining -= 1
+        let n = Directory.next(dir, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, 2))
+        if n == 0 { return true }
+        if n < 0 { return false }
+        let name = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+            std.Malformed { .. } => { return false },
+        }
+        if agents {
+            if suffix_matches(name, ".plist") { let _ = owners.insert(state_vendor(folded(name))) }
+        } else if suffix_matches(name, ".app") {
+            if meta[0] != 2 { return false }
+            let info = app_info(join(path, name), mut plist)
+            if info.id.is_empty() { return false }
+            let _ = owners.insert(state_vendor(folded(info.id)))
+        } else if meta[0] == 2 && !name.starts_with(".") {
+            if !state_owners(join(path, name), depth+1, false, mut owners, mut plist, mut budget) { return false }
+        }
+    }
+}
+
+priv fn orphan_review(base: str, keep: Vec<str>) -> Vec<str> needs { Directory } {
+    let root = join(base, "Library/Saved Application State")
+    let dir = Directory.open(0, root)
+    if dir == 0 { return [] }
+    defer Directory.close(dir)
+    let buf = std.bytes.Bytes.zeroed(1024)
+    let meta: Vec<u64> = [0,0,0,0]
+    let budget = ReviewBudget {}
+    let candidates: Vec<str> = []
+    loop {
+        if budget.remaining == 0 { return [] }
+        budget.remaining -= 1
+        let n = Directory.next(dir, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, 4))
+        if n == 0 { break }
+        if n < 0 { return [] }
+        if meta[0] != 2 || meta[3] != 1 { continue }
+        let name = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+            std.Malformed { .. } => { continue },
+        }
+        if state_identifier(name).is_empty() || excluded(join(root, name), keep) { continue }
+        if stale_state(dir, name, 0, mut budget) { candidates.push(name.clone()) }
+    }
+    if candidates.is_empty() { return [] }
+    let owners = Set.new<str>()
+    let plist = std.bytes.Bytes.zeroed(262144)
+    for path in [join(base, "Applications"), "/Applications", join(base, "Library/LaunchAgents"), "/Library/LaunchAgents"] {
+        if !state_owners(path, 0, path.ends_with("/LaunchAgents"), mut owners, mut plist, mut budget) { return [] }
+    }
+    let result: Vec<str> = []
+    for name in candidates {
+        if !owners.contains(state_vendor(folded(name))) { result.push(join(root, name)) }
+    }
+    result.sort_by { (a: str, b: str) -> Ordering => a.cmp(b) }
+    result
+}
+
+priv fn show_orphan_review(paths: Vec<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if paths.is_empty() { return }
+    std.sys.Stdio.write_out("Saved state inactive for 30 days with no matching app in standard folders.\nReview only. These folders may contain unsaved work and will be kept.\n")?
+    for path in paths { std.sys.Stdio.write_out("  ${terminal_path(path)}\n")? }
+}

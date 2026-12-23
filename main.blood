@@ -6,6 +6,9 @@ pub extern service Directory {
     fn app_entry(dir: u64, name: [u8], mut meta: [u64]) -> i32 = "sweep_app_entry"
     fn app_link(dir: u64, name: [u8], mut buf: [u8]) -> i64 = "sweep_app_link"
     fn flush_allowed() -> i32 = "sweep_flush_allowed"
+    fn device(dir: u64) -> u64 = "sweep_external_device"
+    fn mounted(dir: u64) -> i32 = "sweep_external_mounted"
+    fn fixture_root(home: [u8], root: [u8], mut buf: [u8]) -> i64 = "sweep_external_fixture_root"
     fn cwd_valid() -> i32 = "sweep_cwd_valid"
     fn clock_ms() -> u64 = "sweep_clock_ms"
     fn menu_key() -> i32 = "sweep_menu_key"
@@ -34,6 +37,7 @@ priv struct Item { path: str, bytes: u64, is_dir: bool = false, partial: bool = 
 
 @derive(std.Json)
 priv struct Report {
+    review_only: Vec<str> = [],
     mode: str,
     bytes: u64 = 0,
     items: Vec<Item> = [],

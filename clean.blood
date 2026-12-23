@@ -121,6 +121,7 @@ priv fn clean_inventory(base: str, protected_paths: Vec<str>, debug: bool) -> Re
             clean_folder(join(support, leaf), keep, mut report)
         }
     }
+    report.review_only = orphan_review(base, keep)
     rank(mut report)
     report
 }

@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+@derive(Copy)
+priv struct ExternalPolicy { device: u64, deadline: u64, ds: bool, apple: bool }
+
+priv fn external_tree(dir: u64, path: str, policy: ExternalPolicy, rules: Vec<str>, depth: u64, temporary: bool, mut report: Report) -> u64 needs { Directory, std.sys.Stdio } {
+    let buf = std.bytes.Bytes.zeroed(1024)
+    let meta: Vec<u64> = [0, 0]
+    let total = 0u64
+    loop {
+        if report.errors > 0 { break }
+        if Directory.clock_ms() >= policy.deadline { problem(path, mut report); break }
+        let n = Directory.next(dir, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, 2))
+        if n == 0 { break }
+        if n < 0 { problem(path, mut report); break }
+        if meta[0] == 0 { continue }
+        let name = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+            std.Malformed { .. } => { problem(path, mut report); break },
+        }
+        let target = join(path, name)
+        if meta[0] == 1 {
+            if temporary {
+                if meta[1] > 18446744073709551615u64 - total { problem(target, mut report); break }
+                total += meta[1]
+            } else if ((policy.ds && name == ".DS_Store") || (policy.apple && name.starts_with("._"))) && !excluded(target, rules) {
+                clean_add(target, meta[1], false, mut report)
+            }
+            continue
+        }
+        if depth == 0 && (name == ".Trashes" || name == ".Spotlight-V100" || name == ".fseventsd" ||
+            name == ".DocumentRevisions-V100" || name == ".AppInstallationStaging") { continue }
+        let staging = depth == 0 && name == ".TemporaryItems"
+        if staging && excluded(target, rules) { continue }
+        if !temporary && !staging && !policy.ds && !policy.apple { continue }
+        if depth >= 128 { problem(target, mut report); break }
+        let child = Directory.open(dir, name)
+        if child == 0 {
+            problem(target, mut report)
+            break
+        }
+        defer Directory.close(child)
+        let device = Directory.device(child)
+        if device == 0 { problem(target, mut report); break }
+        if device != policy.device { continue }
+        let size = external_tree(child, target, policy, rules, depth + 1, temporary || staging, mut report)
+        if staging { clean_add(target, size, true, mut report) }
+        else if temporary {
+            if size > 18446744073709551615u64 - total { problem(target, mut report); break }
+            total += size
+        }
+    }
+    total
+}
+
+priv fn external_inventory(volume: str, base: str, protected_paths: Vec<str>) -> Report needs { Directory, std.sys.Env, std.sys.Stdio } {
+    let report = Report { mode: "clean" }
+    let testing = try { std.os.env("MOLE_TEST_NO_AUTH")? } catch { std.NotFound { .. } => "0", }
+    let root = "/Volumes"
+    if testing == "1" {
+        root = try { std.os.env("MOLE_EXTERNAL_VOLUMES_ROOT")? } catch { std.NotFound { .. } => "/Volumes", }
+    }
+    let name = basename(volume)
+    if !physical(volume) || !physical(root) || volume != join(root, name) {
+        problem(volume, mut report)
+        return report
+    }
+    let fixture = root != "/Volumes"
+    if fixture {
+        if !root.starts_with(join(base, "")) { problem(root, mut report); return report }
+        let buf = std.bytes.Bytes.zeroed(4096)
+        let n = Directory.fixture_root(base, root, mut buf.slice_mut(0, 4096))
+        if n <= 0 { problem(root, mut report); return report }
+        root = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+            std.Malformed { .. } => { problem(root, mut report); return report },
+        }
+    }
+    let dir = Directory.open(0, join(root, name))
+    if dir == 0 { problem(volume, mut report); return report }
+    defer Directory.close(dir)
+    let device = Directory.device(dir)
+    if device == 0 || (!fixture && Directory.mounted(dir) != 1) {
+        problem(volume, mut report)
+        return report
+    }
+    // Before Mole format 2, both metadata classes were always protected.
+    let .Some(config) = setting(base, "mole", 1) else { problem(base, mut report); return report }
+    let split = for line in config.text.lines() {
+        if line.trim() == "# mole_whitelist_format=2" { break true }
+    } else { false }
+    let policy = ExternalPolicy { device: device, deadline: Directory.clock_ms() + 15000, ds: split && !disabled(protected_paths, "DS_STORE"),
+        apple: split && !disabled(protected_paths, "FINDER_METADATA") }
+    let _ = external_tree(dir, volume, policy, protected_paths, 0, false, mut report)
+    if report.errors > 0 { return Report { mode: "clean", errors: report.errors } }
+    rank(mut report)
+    report
+}

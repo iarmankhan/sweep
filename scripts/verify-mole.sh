@@ -19,7 +19,7 @@ export MOLE_TEST_ANALYZE_BIN="$work/bin/analyze.sh" MOLE_TEST_STATUS_BIN="$work/
 unset OPERATIONS_LOG_FILE MOLE_DELETE_LOG
 # Only run contract tests with temporary fixture paths. In particular do not
 # scan the host's /tmp, modify system services or invoke admin commands.
-filter='^(mole --help |mole refuses a deleted cwd|mole unknown command |every subcommand sends|every command answers |mole (check|doctor) is not |mole optimize --check |optimize accepts -n |mole uninstall --whitelist |mo analyze --json with multiple paths|mo status --(json|watch) )'
+filter='^(mo clean --help includes external|mo uninstall --help directs|mo clean --external accepts|mole --help |mole refuses a deleted cwd|mole unknown command |every subcommand sends|every command answers |mole (check|doctor) is not |mole optimize --check |optimize accepts -n |mole uninstall --whitelist |mo analyze --json with multiple paths|mo status --(json|watch) )'
 bats --formatter tap --filter "$filter" "$work/tests/cli.bats"
 
 # Select only history tests that invoke the CLI on isolated fixture logs.

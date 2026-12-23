@@ -17,7 +17,7 @@ priv fn completion(shell: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoE
 priv struct Options {
     json: bool = false, debug: bool = false, preview: bool = false, apply: bool = false,
     yes: bool = false, whitelist: bool = false, paths: bool = false, include_empty: bool = false, list: bool = false,
-    receipts: bool = false, keep_data: bool = false, with_data: bool = false,
+    external: str = "", receipts: bool = false, keep_data: bool = false, with_data: bool = false,
     watch: bool = false, interval: str = "", limit: u64 = 0,
     words: Vec<str> = [],
 }
@@ -43,7 +43,11 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, Direc
     for arg in args {
         if arg.is_empty() { return usage_error("empty argument") }
         if literal { opts.words.push(arg.clone()); continue }
-        if value_for == "--limit" {
+        if value_for == "--external" {
+            if !arg.starts_with("/") { return usage_error("--external requires an absolute volume path") }
+            opts.external = arg.clone()
+            value_for = ""
+        } else if value_for == "--limit" {
             opts.limit = positive(arg)
             if opts.limit == 0 || opts.limit > 200 { return diagnostic("Invalid value for --limit", arg) }
             value_for = ""
@@ -63,6 +67,7 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, Direc
         else if command == "history" && arg == "--limit" && opts.limit == 0 { value_for = arg.clone() }
         else if command == "status" && (arg == "--watch" || arg == "--ndjson" || arg == "-watch") { opts.watch = true }
         else if command == "status" && arg == "--interval" && opts.interval.is_empty() { value_for = arg.clone() }
+        else if command == "clean" && arg == "--external" && opts.external.is_empty() { value_for = arg.clone() }
         else if command == "purge" && arg == "--yes" { opts.yes = true }
         else if (command == "clean" || command == "optimize") && arg == "--whitelist" { opts.whitelist = true }
         else if command == "purge" && arg == "--paths" { opts.paths = true }
@@ -99,7 +104,7 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, Direc
     if opts.apply { return usage_error("--apply requires quarantine, restore or trash") }
     if command == "version" {
         if count > 0 || opts.preview || opts.json { return usage_error("unexpected version argument") }
-        std.sys.Stdio.write_out("sweep 0.3.0-rc.1\n")?
+        std.sys.Stdio.write_out("sweep 0.3.0-rc.2\n")?
         return 0
     }
     if Directory.cwd_valid() == 0 { return refuse("Cannot access the current directory. Run cd ~ and retry") }
@@ -131,6 +136,15 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, Direc
         return maintenance(command, opts)?
     }
     if opts.yes && (count > 0 || opts.paths || opts.json) { return usage_error("--yes requires purge without a root, --paths or --json") }
+    if !opts.external.is_empty() {
+        if count > 0 || opts.whitelist { return usage_error("use --external PATH on its own") }
+        let .Some(base) = home_path() else { return usage_error("invalid HOME") }
+        let .Some(rules) = configured_paths(base, true) else { return refuse("cannot verify protection rules") }
+        let report = external_inventory(opts.external, base, rules)
+        if !opts.json { std.sys.Stdio.write_out("Clean External Volume\nExternal volume cleanup preview only. Nothing moved.\n")? }
+        output(report, opts.json, false)?
+        return if report.errors == 0 { 0 } else { 1 }
+    }
     if opts.whitelist && count > 0 { return usage_error("--whitelist reads the current user configuration") }
     if opts.paths && (count > 0 || opts.include_empty) { return usage_error("--paths lists configured roots only") }
     inventory(command, opts)?

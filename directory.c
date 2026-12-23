@@ -91,6 +91,7 @@ int64_t sweep_next(uint64_t dir, uint8_t *name, size_t cap, uint64_t *meta, size
         if (fstatat(dirfd(stream), s, &st, AT_SYMLINK_NOFOLLOW)) return -1;
         memcpy(name, s, n);
         if (count >= 3) meta[2] = inactive(st.st_mtime);
+        if (count >= 4) meta[3] = st.st_mtime > 0 && time(NULL) - st.st_mtime >= 2592000;
         meta[0] = S_ISREG(st.st_mode) ? 1 : S_ISDIR(st.st_mode) ? 2 : 0;
         meta[1] = S_ISREG(st.st_mode) && st.st_size > 0 ? (uint64_t)st.st_size : 0;
         return (int64_t)n;
