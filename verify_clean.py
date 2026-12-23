@@ -2,7 +2,6 @@
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -97,9 +96,11 @@ def check_clean(home):
         subprocess.run(["git", "init", "-q", home], env=env, check=True)
         worker = home / "Qoder.app/Contents/MacOS/worker"
         worker.parent.mkdir(parents=True)
-        shutil.copy("/bin/sleep", worker)
+        # macOS can kill a relocated copy of a platform binary at launch.
+        subprocess.run(["cc", "-x", "c", "-", "-o", worker], check=True,
+                       input=b"#include <unistd.h>\nint main(void) { sleep(60); return 0; }\n")
         before = snapshot(home)
-        with subprocess.Popen([worker, "60"], env=env, cwd=home) as proc:
+        with subprocess.Popen([worker], env=env, cwd=home) as proc:
             try:
                 refused = subprocess.run([BIN, "quarantine", support / "Qoder/Cache", "--apply"],
                                          env=env, capture_output=True)
