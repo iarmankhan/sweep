@@ -61,7 +61,14 @@ priv struct SliceRange { start: u64, end: u64 }
 @derive(Copy)
 priv enum SlimWalk { Find, Bundle, Code }
 
-priv fn inspect_app(dir: u64, path: str, phase: SlimWalk, depth: u64, rules: Vec<str>, mut report: Report) needs { Directory, std.sys.Stdio } {
+priv fn inspect_app(dir: u64, path: str, phase: SlimWalk, depth: u64, rules: Vec<str>, mut report: Report) needs { Directory, Quarantine, std.sys.Stdio } {
+    // Bind discovery to the open bundle before reading its first binary.
+    // Unsafe roots remain visible in previews but cannot enter the picker.
+    if phase is .Bundle {
+        if snapshot(dir, 0) is .Some(identity) {
+            report.identities.insert(trim_root(path), move identity)
+        }
+    }
     let buf = std.bytes.Bytes.zeroed(1024)
     let meta: Vec<u64> = [0, 0]
     loop {
@@ -160,7 +167,6 @@ priv fn slim_copy(stage: str, original: str, report: Report) -> bool needs { Dir
 priv fn slim_selection(report: Report, base: str) -> u8 needs { Directory, Quarantine, std.sys.Stdio } fails { std.sys.IoError } {
     let apps = Report { mode: "slim" }
     let indices = Map.new<str, u64>()
-    let identities: Vec<Vec<u64>> = []
     for item in report.items {
         let end = try { item.path.find(".app/Contents/")? } catch { std.NotFound { .. } => { continue }, }
         let path = item.path[..end + 4].clone()
@@ -170,11 +176,7 @@ priv fn slim_selection(report: Report, base: str) -> u8 needs { Directory, Quara
         if parent != join(base, "Applications") && parent != "/Applications" { continue }
         let index = indices.lookup(path) ?? apps.items.len()
         if index == apps.items.len() {
-            let handle = Directory.open(0, path)
-            if handle == 0 { continue }
-            defer Directory.close(handle)
-            let .Some(identity) = snapshot(handle, 0) else { continue }
-            identities.push(move identity)
+            if report.identities.lookup(path).is_none() { continue }
             indices.insert(path.clone(), index)
             apps.items.push(Item { path: path.clone(), bytes: 0, is_dir: true })
         }
@@ -182,36 +184,93 @@ priv fn slim_selection(report: Report, base: str) -> u8 needs { Directory, Quara
         apps.bytes += item.bytes
     }
     rank(mut apps)
-    output(apps, false, true)?
-    if apps.items.is_empty() { return 0 }
-    let raw = answer("Review one app by number, or Enter to cancel > ")?
-    if raw.is_empty() || raw == "q" { return 0 }
-    let number = positive(raw)
-    if number == 0 || number > apps.items.len() { return usage_error("invalid selection") }
-    let app = apps.items[number-1].path
-    let name = basename(app)
-    let parent = app[..app.len()-name.len()-1]
-    let source = Directory.open(0, app)
-    if source == 0 { return refuse("cannot pin application") }
-    defer Directory.close(source)
-    let .Some(index) = indices.lookup(app) else { return refuse("unknown selection") }
-    let original = identities[index]
-    if !same(source, original, 0) { return refuse("application changed after scan") }
+    if apps.items.is_empty() { std.sys.Stdio.write_out("No eligible apps with Intel code.\n")?; return 0 }
+    let choices = Set.new<u64>()
+    if Directory.menu_screen() != 0 {
+        let .Some(marked) = pick_items(apps, base, "Select apps to slim")? else { return usage_error("invalid selection or terminal too small") }
+        std.sys.Stdio.write_out("\n")?
+        choices = move marked
+    } else {
+        output(apps, false, true)?
+        let raw = answer("Review apps by number (comma-separated), or Enter to cancel > ")?
+        if raw.is_empty() || raw == "q" || raw == "Q" { return 0 }
+        for value in raw.split(",") {
+            let number = positive(value.trim())
+            if number == 0 || number > apps.items.len() { return usage_error("invalid selection") }
+            let _ = choices.insert(number)
+        }
+    }
+    if choices.len() == 0 { return 0 }
     let trash = Directory.open(0, join(base, ".Trash"))
     if trash == 0 { return refuse("private Trash unavailable") }
     defer Directory.close(trash)
     let .Some(dest) = snapshot(trash, 1) else { return refuse("unsafe Trash") }
+    let .Some(rules) = configured_paths(base, true) else { return refuse("cannot verify protection rules") }
+    let batch: Vec<SlimTarget> = []
+    let total = 0u64
+    std.sys.Stdio.write_out("Apps to slim:\n")?
+    for i in 0..apps.items.len() {
+        if !choices.contains(i+1) { continue }
+        let item = apps.items[i]
+        let .Some(original) = report.identities.lookup(item.path) else { return refuse("missing application identity") }
+        let id = slim_identity(item.path, original, dest, rules)
+        if id.is_empty() { return refuse("protected, running, tracked or changed app ${terminal_path(item.path)}. Nothing changed") }
+        batch.push(SlimTarget { path: item.path.clone(), id: move id, identity: original.clone() })
+        total += item.bytes
+        std.sys.Stdio.write_out("  ${display_size(item.bytes)}  ${terminal_path(item.path)}\n")?
+    }
+    std.sys.Stdio.write_out("Selected ${batch.len()}  ·  ${display_size(total)} of Intel code. Originals go to Trash after verification.\n")?
+    if batch.len() > 1 {
+        std.sys.Stdio.write_out("Sweep verifies and replaces each app separately. If one fails, earlier replacements stay installed.\n")?
+    }
+    if Directory.browse_prepare() != 1 { return refuse("confirmation unavailable") }
+    if answer("Slim selected apps? Type yes > ")? != "yes" { return 0 }
+    let completed = 0u64
+    for i in 0..batch.len() {
+        let target = batch[i]
+        std.sys.Stdio.write_out("[${i+1}/${batch.len()}] ${terminal_path(target.path)}\n")?
+        if slim_one(target, base, dest, report)? != 0 {
+            return refuse("stopped after ${completed} of ${batch.len()} apps. No further apps changed")
+        }
+        completed += 1
+    }
+    std.sys.Stdio.write_out("Slimmed ${completed} of ${batch.len()} apps.\n")?
+    0
+}
+
+priv struct SlimTarget { path: str, id: str, identity: Vec<u64> }
+
+// Keep the app open while checking for other users of the bundle. The
+// idle probe requires this process to be the only holder.
+priv fn slim_identity(app: str, original: Vec<u64>, dest: Vec<u64>, rules: Vec<str>) -> str needs { Directory, Quarantine } {
+    if original[0] != dest[0] || excluded(app, rules) { return "" }
+    let source = Directory.open(0, app)
+    if source == 0 { return "" }
+    defer Directory.close(source)
+    let .Some(stamp) = snapshot(source, 0) else { return "" }
+    for k in 0..6 { if stamp[k] != original[k] { return "" } }
     let buf = std.bytes.Bytes.zeroed(262144)
     let id = app_info(app, mut buf).id
+    let name = basename(app)
     if clean_cache_protected(id) || vendor_protected(id, name) ||
-       original[0] != dest[0] || Quarantine.untracked(parent, name) != 1 || Quarantine.idle(app) != 1 {
-        return refuse("protected, running, tracked or unrecognized app")
-    }
-    if answer("Remove Intel code from a copy of ${terminal_path(app)}? The original goes to Trash only after verification. Type yes > ")? != "yes" { return 0 }
+       Quarantine.untracked(picker_parent(app), name) != 1 || Quarantine.idle(app) != 1 { return "" }
+    id
+}
+
+priv fn slim_one(target: SlimTarget, base: str, dest: Vec<u64>, report: Report) -> u8 needs { Directory, Quarantine, std.sys.Stdio } fails { std.sys.IoError } {
+    let app = target.path
+    let original = target.identity
+    let id = target.id
     let .Some(rules) = configured_paths(base, true) else { return refuse("cannot verify protection rules") }
-    if excluded(app, rules) || !pinned(app, original, 0) || !pinned(join(base, ".Trash"), dest, 1) {
+    if slim_identity(app, original, dest, rules) != id || !pinned(join(base, ".Trash"), dest, 1) {
         return refuse("app protected or changed")
     }
+    // Preserve the open descriptor required by the final idle check.
+    let source = Directory.open(0, app)
+    if source == 0 { return refuse("cannot pin application") }
+    defer Directory.close(source)
+    if !same(source, original, 0) { return refuse("application changed after review") }
+    defer Directory.slim_reset()
     let location = std.bytes.Bytes.zeroed(4096)
     let n = Directory.slim_stage(app, base, id, mut location.slice_mut(0, 4096))
     if n <= 0 { return refuse("Apple silicon, ownership, Rosetta, signature or clone check failed. Original retained") }
@@ -221,9 +280,10 @@ priv fn slim_selection(report: Report, base: str) -> u8 needs { Directory, Quara
     if !slim_copy(stage, app, report) || Directory.slim_finish(app, stage, id, 0) != 1 {
         return refuse("staged copy failed verification. Original retained. Discard ${terminal_path(stage)} in Trash")
     }
-    let .Some(current) = configured_paths(base, true) else { return refuse("cannot reload protection rules") }
-    if excluded(app, current) || !pinned(app, original, 0) || !pinned(join(base, ".Trash"), dest, 1) ||
-       Directory.slim_finish(app, stage, id, 1) != 1 { return refuse("unsafe swap. Original retained") }
+    let retained = "Original retained. Review the staged copy at ${terminal_path(stage)} in Trash."
+    let .Some(current) = configured_paths(base, true) else { return refuse("cannot reload protection rules. ${retained}") }
+    if slim_identity(app, original, dest, current) != id || !pinned(join(base, ".Trash"), dest, 1) ||
+       Directory.slim_finish(app, stage, id, 1) != 1 { return refuse("unsafe swap. ${retained}") }
     std.sys.Stdio.write_out("Installed verified Apple silicon copy. Original in Trash at ${terminal_path(stage)}\n")?
     0
 }

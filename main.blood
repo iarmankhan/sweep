@@ -20,6 +20,8 @@ pub extern service Directory {
     fn app_release(plan: u64) = "sweep_app_release"
     fn app_absent(id: [u8]) -> i32 = "sweep_app_absent"
     fn app_unique(path: [u8], id: [u8]) -> i32 = "sweep_app_unique"
+    fn app_now() -> u64 = "sweep_app_now"
+    fn app_last_used(path: [u8], wait_ms: u64) -> u64 = "sweep_app_last_used"
     fn app_info(dir: u64, mut buf: [u8]) -> i64 = "sweep_app_info"
     fn app_entry(dir: u64, name: [u8], mut meta: [u64]) -> i32 = "sweep_app_entry"
     fn app_link(dir: u64, name: [u8], mut buf: [u8]) -> i64 = "sweep_app_link"
@@ -33,7 +35,6 @@ pub extern service Directory {
     fn volume_info(dir: u64, deadline: u64, mut text: [u8]) -> i32 = "sweep_volume_info"
     fn canonical(path: [u8], mut out: [u8]) -> i64 = "sweep_external_canonical"
     fn external_uuid(dir: u64, mut out: [u8]) -> i32 = "sweep_external_uuid"
-    fn external_writable(dir: u64) -> i32 = "sweep_external_writable"
     fn spotlight_probe(mode: i32) -> i32 = "sweep_spotlight_probe"
     fn permission_issue(dir: u64, reviewed: u64) -> i32 = "sweep_permission_issue"
     fn agent_xml(input: [u8], mut out: [u8]) -> i64 = "sweep_agent_xml"
@@ -71,6 +72,7 @@ pub extern service Directory {
     fn refresh_rate() -> u64 = "sweep_refresh_rate"
     fn metrics(mut counters: [u64], mut text: [u8]) -> i32 = "sweep_metrics"
     fn pause_ms(ms: u64) -> i32 = "sweep_pause_ms"
+    fn slim_reset() = "sweep_slim_reset"
     fn slim_stage(app: [u8], base: [u8], id: [u8], mut out: [u8]) -> i64 = "sweep_slim_stage"
     fn slim_thin(dir: u64, name: [u8], fd: i32, start: u64, size: u64) -> i32 = "sweep_slim_thin"
     fn slim_finish(app: [u8], stage: [u8], id: [u8], commit: i32) -> i32 = "sweep_slim_finish"
@@ -105,6 +107,7 @@ priv struct Item { path: str, bytes: u64, is_dir: bool = false, partial: bool = 
 
 priv struct Report {
     // Internal identities are never serialized to an inventory.
+    app_dates: Vec<AppDate> = [],
     identities: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>(),
     review_only: Vec<str> = [],
     incomplete_review: bool = false,
@@ -241,6 +244,12 @@ priv fn git_entry(name: str) -> bool {
 
 priv fn protected(name: str, top: bool) -> bool {
     if git_entry(name) || suffix_matches(name, "-keypair.json") { return true }
+    if name.starts_with(".") {
+        match folded(name) {
+            ".claude" | ".codex" | ".gemini" | ".grok" => { return true },
+            _ => {},
+        }
+    }
     if !top { return false }
     match folded(name) {
         "package.json" | "cargo.toml" | "go.mod" | "pom.xml" | "build.gradle" |
@@ -274,6 +283,7 @@ priv fn join(path: str, name: str) -> str {
 priv fn walk(dir: u64, path: str, task: Task, depth: u64, mut report: Report) -> Option<u64> needs { Directory, std.sys.Stdio } {
     let buf = std.bytes.Bytes.zeroed(1024)
     let meta: Vec<u64> = [0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+    if task is .Discover && agent_store(path) { return .Some(0) }
     let installed = if task is .Nested(stamp) { stamp }
         else if task is .Candidate && (path == "node_modules" || path.ends_with("/node_modules")) {
             let .Some(stamp) = node_install_time(dir) else { problem(path, mut report); return .None }
@@ -405,6 +415,7 @@ priv fn walk(dir: u64, path: str, task: Task, depth: u64, mut report: Report) ->
                 return .None
             }
             if next is .Candidate && errors != report.errors { continue }
+            if report.mode == "purge" && name == ".output" && Directory.file(child, "nitro.json") != 1 { review = true }
             size = count
             if next is .Candidate || (next is .Size && !(task is .Size)) {
                 if report.mode == "purge" && next is .Candidate && !review {
@@ -445,6 +456,7 @@ priv fn verified_output(parent: u64, child: u64, name: str, path: str, unattende
         std.os.Errno { .. } => { return .None },
     }
     let .Some(Task.Candidate) = candidate else { return .None }
+    if name == ".output" && Directory.file(child, "nitro.json") != 1 { return .None }
     verified_cache(child, path, unattended)
 }
 

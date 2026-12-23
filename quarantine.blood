@@ -13,6 +13,7 @@ pub extern service Quarantine {
     fn new_ticket(store: u64, mut name: [u8]) -> i32 = "sweep_q_new"
     fn write(dir: u64, data: [u8]) -> i32 = "sweep_q_write"
     fn read(dir: u64, mut data: [u8]) -> i64 = "sweep_q_read"
+    fn runtime_idle(path: [u8], project: i32) -> i32 = "sweep_q_runtime_idle"
     fn idle(path: [u8]) -> i32 = "sweep_q_idle"
     fn event(home: u64, event: i32) -> i32 = "sweep_q_event"
     fn audit(home: u64, ticket: [u8], bytes: u64) -> i32 = "sweep_q_audit"
@@ -28,6 +29,7 @@ priv const STORE: str = ".sweep-quarantine"
 // Adding a new scanner must never implicitly make more directories movable.
 priv fn allowed(name: str) -> bool {
     match name {
+        ".zig-cache" | "zig-out" | ".astro" | ".svelte-kit" | ".output" |
         "node_modules" | "target" | ".venv" | "venv" | ".next" | ".nuxt" |
         ".turbo" | ".parcel-cache" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache" => true,
         _ => false,
@@ -108,10 +110,17 @@ priv struct Origin {
     folder: Vec<u64>,
 }
 
+// A runtime can close its entry script and still need assets later.
+// Match Mole's broader project check for environments and build trees.
+priv fn runtime_clear(a: Artifact, path: str) -> bool needs { Quarantine } {
+    let project = kind(a.name) is .Node | .Target | .Venv
+    if project { Quarantine.runtime_idle(a.parent, 1) == 1 } else { Quarantine.runtime_idle(path, 0) == 1 }
+}
+
 priv fn place(home: u64, command: str, permanent: bool, base: str, path: str, apply: bool, unattended: bool, selected: Vec<u64>) -> u8 needs { Directory, Quarantine, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     let .Some(rules) = configured_paths(base, true) else { return refuse("cannot verify protection rules") }
     let .Some(keep) = tool_protections(rules) else { return refuse("invalid developer tool home") }
-    if excluded(path, keep) { return refuse("protected by whitelist or developer tool home") }
+    if agent_store(path) || excluded(path, keep) { return refuse("protected by agent storage, whitelist or developer tool home") }
     let .Some(a) = artifact(base, path) else { return refuse("expected an absolute path to a supported artifact") }
     if base == path || base.starts_with("${path}/") { return refuse("artifact contains the home directory") }
     let parent = Directory.open(0, a.parent)
@@ -136,6 +145,9 @@ priv fn place(home: u64, command: str, permanent: bool, base: str, path: str, ap
     if Quarantine.idle(path) != 1 { return refuse("artifact is in use or lsof could not verify it") }
     if unattended && !agents_clear(base, a.parent) { return refuse("cannot verify LaunchAgent references") }
     if !cache_owner_idle(base, path) { return refuse("close the editor or app and verify its process state and profile lock before moving this cache") }
+    if command == "purge" && !runtime_clear(a, path) {
+        return refuse("project runtime active or process state unavailable")
+    }
     if permanent {
         if !apply || !unattended || selected.len() != 6 { return refuse("expected unattended selection") }
         return purge_output(home, base, a, path, parent, child, project, data)?
@@ -164,7 +176,8 @@ priv fn place(home: u64, command: str, permanent: bool, base: str, path: str, ap
     let .Some(latest) = configured_paths(base, true) else { return refuse("cannot recheck protections") }
     let .Some(current) = tool_protections(latest) else { return refuse("cannot recheck developer homes") }
     if excluded(path, current) || !pinned(a.parent, project, 0) || !pinned(location, id, 1) ||
-        !cache_owner_idle(base, path) || Quarantine.relocate(parent, a.name, folder, "data", data) != 1 {
+        (command == "purge" && !runtime_clear(a, path)) || !cache_owner_idle(base, path) ||
+        Quarantine.relocate(parent, a.name, folder, "data", data) != 1 {
         return refuse("source changed or atomic quarantine failed")
     }
     if !arrived(folder, "data", data) || !pinned(location, id, 1) {
@@ -378,7 +391,7 @@ priv fn purge_output(home: u64, base: str, a: Artifact, path: str, parent: u64, 
     let .Some(id) = snapshot(stage, 1) else { return refuse("unsafe staging directory") }
     let location = join(bin, ticket)
     std.sys.Stdio.write_out("Staging ${terminal_path(path)} in ${terminal_path(location)} for permanent removal.\n")?
-    if !purge_unprotected(base, path) || !pinned(a.parent, project, 0) || !pinned(location, id, 1) ||
+    if !runtime_clear(a, path) || !purge_unprotected(base, path) || !pinned(a.parent, project, 0) || !pinned(location, id, 1) ||
        Quarantine.relocate(parent, a.name, stage, a.name, data) != 1 {
         return refuse("cannot safely stage project output")
     }
@@ -398,6 +411,7 @@ priv fn purge_output(home: u64, base: str, a: Artifact, path: str, parent: u64, 
         }
         if record.is_empty() || current != record { return refuse("install record changed. Recover from Trash") }
     }
+    if !runtime_clear(a, path) { return refuse("cannot verify project runtime. Recover from Trash") }
     let result = Directory.app_purge(plan, trash, ticket, stage)
     if result == 0 { return refuse("staged files changed. Recover from Trash") }
     if result != 1 { return refuse("interrupted deletion may be partial. Check staging in Trash") }

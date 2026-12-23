@@ -85,7 +85,7 @@ priv fn clean_children(base: str, relative: str, protected_paths: Vec<str>, mut 
         if relative == "Library/Caches/pnpm" && (meta[0] != 2 || !pnpm_metadata(name)) { continue }
         if relative == "Library/Logs" {
             let lower = folded(name)
-            if lower == "mole" || lower == "sweep" || lower == "diagnosticreports" { continue }
+            if lower == "mole" || lower == "sweep" || lower == "com.openai.codex" || lower == "diagnosticreports" { continue }
         }
         let path = join(root, name)
         if meta[0] == 2 { clean_folder(path, protected_paths, mut report) }
@@ -177,7 +177,7 @@ priv fn clean_inventory(base: str, protected_paths: Vec<str>, debug: bool, previ
         ".cache/mypy", ".cache/node-gyp", ".cache/electron", ".cache/webpack",
         ".cache/vite", ".cache/eslint", ".cache/prettier", ".cache/swift-package-manager",
         ".bun/install/cache", ".cargo/registry/cache", ".bundle/cache",
-        ".local/share/pnpm/store", ".local/share/NuGet/http-cache",
+        ".local/share/pnpm/store",
         ".local/share/containers/storage/tmp", ".config/gcloud/logs", ".vagrant.d/tmp",
         // Cache roots that may hold live build workers or dependency state.
         ".cache/bazel", ".cache/terraform", ".cache/gitlab-runner",
@@ -185,6 +185,25 @@ priv fn clean_inventory(base: str, protected_paths: Vec<str>, debug: bool, previ
         clean_folder(join(base, relative), keep, mut report)
     }
     for relative in developer_cache_leaves() { clean_folder(join(base, relative), keep, mut report) }
+    // Cache process results only within this inventory. Each move still
+    // calls cache_owner_idle again, including right before the rename.
+    let idle = Map.new<str, bool>()
+    let login = Directory.login_home(base) == 1
+    // Keep installed packages, plugin credentials, SDKs and Docker contexts.
+    for relative in [".local/share/NuGet/http-cache", ".local/share/NuGet/v3-cache",
+                     "Library/Arduino15/staging/packages", "Library/Arduino15/staging/libraries",
+                     ".dartServer/.analysis-driver", ".docker/buildx/cache"] {
+        let path = join(base, relative)
+        let present = Directory.probe(path)
+        if present == 0 { continue }
+        if present == 1 && login {
+            let owner = cache_owner(base, path)
+            if owner.is_empty() || !cache_unlocked(base, path, owner) { continue }
+            if idle.lookup(owner).is_none() { idle.insert(owner.clone(), cache_processes_idle(owner)) }
+            if !(idle.lookup(owner) ?? false) { continue }
+        }
+        clean_folder(path, keep, mut report)
+    }
     xcode_preview(base, keep, mut report)
     for app in editor_names() {
         let support = join(base, "Library/Application Support/${app}")
@@ -198,6 +217,12 @@ priv fn clean_inventory(base: str, protected_paths: Vec<str>, debug: bool, previ
                      "Microsoft/Teams/Cache", "Microsoft/Teams/Application Cache", "Microsoft/Teams/Code Cache",
                      "Microsoft/Teams/GPUCache", "Microsoft/Teams/logs", "Microsoft/Teams/tmp"] {
         clean_folder(join(support, relative), keep, mut report)
+    }
+    let postman = join(support, "Postman")
+    let partitions = join(postman, "Partitions")
+    if Directory.probe(partitions) == 1 && Directory.probe(join(postman, "SingletonLock")) == 0 &&
+       (!login || cache_processes_idle("Postman")) {
+        profile_caches(partitions, ["Cache", "Code Cache"], .All, keep, mut report)
     }
     profile_caches(join(support, "Firefox/Profiles"), ["cache2"], .All, keep, mut report)
     profile_caches(join(support, "Figma/DesktopProfile"),
@@ -338,6 +363,16 @@ priv fn profile_caches(path: str, leaves: Vec<str>, scope: ProfileScope, keep: V
         for leaf in leaves {
             clean_folder(join(root, leaf), keep, mut report)
         }
+    }
+}
+
+priv fn clean_debug(base: str, report: Report, preview: bool) needs { Directory, std.sys.Stdio } {
+    let home = Directory.open(0, base)
+    if home != 0 {
+        defer Directory.close(home)
+        if Directory.debug_log(home, report.items.len(), report.bytes, report.errors, if preview { 1 } else { 0 }) == 1 {
+            std.sys.Stdio.eprintln("Debug session log saved to ~/Library/Logs/mole/mole_debug_session.log")
+        } else { std.sys.Stdio.eprintln("sweep: private debug log unavailable or full") }
     }
 }
 

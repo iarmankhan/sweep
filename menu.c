@@ -90,7 +90,7 @@ extern uint64_t sweep_clock_ms(void);
 // the shortcut handler. Ignore multiline, overlong and control-only input.
 static int read_paste(uint8_t *text, size_t cap) {
     size_t n = 0;
-    int valid = 1;
+    int valid = text != NULL;
     uint64_t start = sweep_clock_ms();
     for (; start && n < 65536 && sweep_clock_ms() - start < 1000; n++) {
         int c = read_byte(200);
@@ -124,7 +124,7 @@ static int32_t read_key(int browser, int ticks, uint8_t *paste, size_t cap) {
     if (sigprocmask(SIG_BLOCK, &signals, &previous)) return -1;
     int key = -1;
     if (!tcsetattr(STDIN_FILENO, TCSANOW, &input)) {
-        if (paste) (void)write(STDOUT_FILENO, "\033[?2004h", 8);
+        if (!ticks) (void)write(STDOUT_FILENO, "\033[?2004h", 8);
         while (!(key = read_byte(100))) {
             if (sigpending(&pending)) { key = -1; break; }
             for (size_t i = 0; i < sizeof stop / sizeof *stop; i++)
@@ -135,17 +135,18 @@ static int32_t read_key(int browser, int ticks, uint8_t *paste, size_t cap) {
             int prefix = read_byte(70);
             if (prefix == '[' || prefix == 'O') {
                 int arrow = read_byte(70);
-                if (!browser) key = arrow == 'A' ? 'k' : arrow == 'B' ? 'j' : 0;
+                // Consume an entire paste even in shortcut-only menus.
+                if (!ticks && arrow == '2' && read_byte(70) == '0' &&
+                    read_byte(70) == '0' && read_byte(70) == '~') key = read_paste(paste, cap);
+                else if (!browser) key = arrow == 'A' ? 'k' : arrow == 'B' ? 'j' : 0;
                 else if (arrow >= 'A' && arrow <= 'D') key = 256 + arrow - 'A';
-                else if (paste && arrow == '2' && read_byte(70) == '0' &&
-                         read_byte(70) == '0' && read_byte(70) == '~') key = read_paste(paste, cap);
                 else if (arrow == '3' && read_byte(70) == '~') key = 262;
                 else if ((arrow == '5' || arrow == '6') && read_byte(70) == '~')
                     key = arrow == '5' ? 260 : 261;
                 else key = 0;
             }
         }
-        if (paste) (void)write(STDOUT_FILENO, "\033[?2004l", 8);
+        if (!ticks) (void)write(STDOUT_FILENO, "\033[?2004l", 8);
         // A numeric shortcut launches immediately. Do not pass its queued
         // Enter or type-ahead to the action's first confirmation prompt.
         if (!browser && key >= '1' && key <= '5') tcflush(STDIN_FILENO, TCIFLUSH);

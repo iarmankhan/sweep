@@ -61,7 +61,13 @@ jobs:
           python3 verify_status.py
           cc -Wall -Wextra -Werror scripts/verify-touchid.c -o "$RUNNER_TEMP/verify-touchid"
           "$RUNNER_TEMP/verify-touchid"
+          cwd_flags=()
+          if [[ "$RUNNER_OS" == macOS ]]; then cwd_flags=(-framework CoreFoundation); fi
+          cc -Wall -Wextra -Werror scripts/verify-cwd.c "${cwd_flags[@]}" -o "$RUNNER_TEMP/verify-cwd"
+          "$RUNNER_TEMP/verify-cwd"
           if [[ "$RUNNER_OS" == macOS ]]; then
+            cc -Wall -Wextra -Werror scripts/verify-editor.c -o "$RUNNER_TEMP/verify-editor"
+            "$RUNNER_TEMP/verify-editor"
             cc -Wall -Wextra -Werror scripts/verify-spotlight.c -framework CoreFoundation -framework CoreServices -o "$RUNNER_TEMP/verify-spotlight"
             "$RUNNER_TEMP/verify-spotlight"
           fi

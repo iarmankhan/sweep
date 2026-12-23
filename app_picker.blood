@@ -6,8 +6,15 @@ namespace sweep
 priv fn pick_apps(report: Report, apps: Vec<AppListing>, chosen: Vec<u64>, base: str) -> Option<Vec<u64>>
     needs { Directory, std.sys.Stdio } fails { std.sys.IoError } {
     let labels = Report { mode: "uninstall" }
+    let now = if Directory.login_home(base) == 1 { Directory.app_now() } else { 0u64 }
+    let deadline = Directory.clock_ms()+250
     for i in chosen {
         let app = apps[i]
+        let tick = Directory.clock_ms()
+        let epoch = if now > 0 && tick > 0 && tick < deadline {
+            Directory.app_last_used(app.path, deadline-tick)
+        } else { 0u64 }
+        labels.app_dates.push(app_date(epoch, now))
         let path = browse_display(app.path, base)
         let block = uninstall_block(app)
         let prefix = if block.is_empty() { "" } else { "${block}  " }
@@ -23,7 +30,19 @@ priv fn pick_apps(report: Report, apps: Vec<AppListing>, chosen: Vec<u64>, base:
     .Some(move result)
 }
 
-priv struct AppOrder { order: str = "input", reverse: bool = false }
+priv struct AppOrder { order: str = "input", reverse: bool = false, dates: bool = false }
+priv struct AppDate { epoch: u64 = 0, label: str = "Unknown" }
+
+// Mole's relative_time and compact selector labels use elapsed whole days.
+// Modification time may only reflect an update. Leave absent usage unknown.
+priv fn app_date(epoch: u64, now: u64) -> AppDate {
+    if epoch < 978307200 || now == 0 { return AppDate {} }
+    let days = delta(now, epoch)/86400
+    let label = if days == 0 { "Today" } else if days == 1 { "Yesterday" }
+        else if days < 7 { "${days}d ago" } else if days < 30 { "${days/7}w ago" }
+        else if days < 365 { "${days/30}m ago" } else { "${days/365}y ago" }
+    AppDate { epoch: epoch, label: move label }
+}
 
 priv fn reorder_apps(report: Report, sort: AppOrder, mut view: BrowseView) {
     let order = sort.order
@@ -32,6 +51,10 @@ priv fn reorder_apps(report: Report, sort: AppOrder, mut view: BrowseView) {
         let i = if reverse { b } else { a }
         let j = if reverse { a } else { b }
         if order == "input" { i.cmp(j) }
+        else if order == "date" {
+            if report.app_dates[i].epoch == report.app_dates[j].epoch { a.cmp(b) }
+            else { report.app_dates[i].epoch.cmp(report.app_dates[j].epoch) }
+        }
         else if order == "size" && report.items[i].bytes != report.items[j].bytes {
             report.items[j].bytes.cmp(report.items[i].bytes)
         } else { folded(report.items[i].path).cmp(folded(report.items[j].path)) }
@@ -54,10 +77,28 @@ priv fn app_view_key(key: i32, paste: std.bytes.Bytes, report: Report, mut sort:
     }
     if key == '/' { view.editing = true; return true }
     if key == 's' || key == 'S' || key == 'o' || key == 'O' {
-        if key == 's' || key == 'S' { sort.order = if sort.order == "name" { "size" } else { "name" } }
-        else { sort.reverse = !sort.reverse }
+        if key == 's' || key == 'S' {
+            sort.order = if sort.order == "name" { "size" } else if sort.order == "size" && sort.dates { "date" } else { "name" }
+        } else { sort.reverse = !sort.reverse }
         reorder_apps(report, sort, mut view)
         return true
     }
     false
+}
+
+test "Mole app usage shows unknown dates, elapsed day boundaries and reversible date order" {
+    let now = 1800000000u64
+    let expected = ["Today", "Yesterday", "2d ago", "6d ago", "1w ago", "4w ago", "1m ago", "12m ago", "1y ago", "2y ago"]
+    let days: Vec<u64> = [0, 1, 2, 6, 7, 29, 30, 364, 365, 730]
+    for i in 0..days.len() { assert app_date(now-days[i]*86400, now).label == expected[i] }
+    assert app_date(now+1, now).label == "Today"
+    assert app_date(978307199, now).label == "Unknown"
+    let report = Report { mode: "uninstall", app_dates: [app_date(now, now), app_date(0, now), app_date(now-86400, now)] }
+    let view = BrowseView { rows: [0,1,2] }
+    let order = AppOrder { order: "date", dates: true }
+    reorder_apps(report, order, mut view)
+    assert view.rows[0] == 1 && view.rows[1] == 2 && view.rows[2] == 0
+    order.reverse = true
+    reorder_apps(report, order, mut view)
+    assert view.rows[0] == 0 && view.rows[1] == 2 && view.rows[2] == 1
 }

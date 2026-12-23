@@ -68,14 +68,29 @@ priv fn touch_command(opts: Options) -> u8 needs { Directory, std.sys.Env, std.s
     let enable = op == "enable" || (op.is_empty() && !active)
     let action = if enable { "enable" } else { "disable" }
     if opts.preview { std.sys.Stdio.write_out("DRY RUN MODE  No files changed.\n")? }
+    if op.is_empty() {
+        if Directory.terminal() == 0 { return refuse("an interactive terminal is required") }
+        let choice = if opts.preview { "preview" } else { "show instructions" }
+        std.sys.Stdio.write_out("Press Enter to ${choice} (${action}), Q to quit > ")?
+        let key = Directory.menu_key()
+        if Directory.browse_prepare() != 1 { return refuse("cannot clear pending input") }
+        std.sys.Stdio.write_out("\n")?
+        if key == 'q' || key == 'Q' || key == 27 { return 0 }
+        if key != 10 && key != 13 { return refuse("cancelled") }
+    }
     if active == enable { return 0 }
     let .Some(next) = pam_plan(policy, local, enable) else {
         if opts.preview { std.sys.Stdio.write_out("Custom or legacy PAM configuration. Manual review required.\n")?; return 0 }
         return refuse("custom or legacy PAM configuration. No changes made")
     }
     if opts.preview { std.sys.Stdio.write_out("Would ${action} Touch ID for sudo.\n")?; return 0 }
+    if op.is_empty() {
+        std.sys.Stdio.write_out("To ${action} Touch ID, run sudo sweep touchid ${action} and confirm the local policy edit.\n")?
+        return 0
+    }
     if fixture || Directory.terminal() == 0 { return refuse("an interactive macOS terminal is required") }
     if Directory.pam_admin() != 1 { return refuse("requires administrator privileges. Run sudo sweep touchid ${action} to confirm") }
+    if Directory.browse_prepare() != 1 { return refuse("confirmation unavailable") }
     if answer("Edit /etc/pam.d/sudo_local to ${action} Touch ID? Type yes > ")? != "yes" { return 0 }
     if Directory.pam_save(policy, local, next) != 1 { return refuse("cannot safely update sudo_local. Check permissions and policy") }
     std.sys.Stdio.write_out("Updated /etc/pam.d/sudo_local\n")?

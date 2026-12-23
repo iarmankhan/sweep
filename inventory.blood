@@ -38,6 +38,15 @@ priv fn installer(name: str) -> bool {
 // Only these application/leaf pairs may move. Discovery also lists other
 // rebuildable paths for review, including browser caches.
 priv fn cache_owner(home: str, path: str) -> str {
+    let base = join(home, "")
+    if !path.starts_with(base) { return "" }
+    match path[base.len()..] {
+        ".dartServer/.analysis-driver" => { return "dart" },
+        ".local/share/NuGet/http-cache" | ".local/share/NuGet/v3-cache" => { return "dotnet" },
+        "Library/Arduino15/staging/packages" | "Library/Arduino15/staging/libraries" => { return "Arduino" },
+        ".docker/buildx/cache" => { return "docker" },
+        _ => {},
+    }
     let support = join(home, "Library/Application Support/")
     if !path.starts_with(support) { return "" }
     let relative = path[support.len()..].clone()
@@ -54,6 +63,9 @@ priv fn cache_owner(home: str, path: str) -> str {
         _ => {},
     }
     let parts = relative.split("/")
+    if parts.len() == 4 && parts[0] == "Postman" && parts[1] == "Partitions" &&
+       !parts[2].is_empty() && !parts[2].starts_with(".") && !protected(parts[2], true) &&
+       (parts[3] == "Cache" || parts[3] == "Code Cache") { return "Postman" }
     if parts.len() != 2 { return "" }
     match parts[0] {
         "Code" => match parts[1] {
@@ -73,13 +85,32 @@ priv fn cache_owner(home: str, path: str) -> str {
     }
 }
 
+priv fn cache_processes_idle(owner: str) -> bool needs { Directory } {
+    // A restore, download or build may own the cache between file opens.
+    let helpers: Vec<str> = match owner {
+        "dart" => ["dartvm", "dartaotruntime", "dart_aot_runtime", "analysis_server"],
+        "dotnet" => ["msbuild", "mono"],
+        "Arduino" => ["Arduino IDE", "arduino-cli"],
+        "docker" => ["docker-buildx", "buildkitd", "buildctl"],
+        "Postman" => ["Postman Helper"],
+        _ => [],
+    }
+    helpers.push(owner.clone())
+    Directory.editor_idle(std.text.join(helpers, "\n")) == 1
+}
+
 priv fn cache_owner_idle(home: str, path: str) -> bool needs { Directory } {
     let owner = cache_owner(home, path)
-    if owner.is_empty() { return true }
+    if owner.is_empty() || !std.os.macos() { return true }
+    cache_unlocked(home, path, owner) && cache_processes_idle(owner)
+}
+
+priv fn cache_unlocked(home: str, path: str, owner: str) -> bool needs { Directory } {
+    if owner == "Postman" && Directory.probe(join(home, "Library/Application Support/Postman/SingletonLock")) != 0 { return false }
     let root = picker_parent(path)
     if Directory.probe(join(root, "SingletonLock")) != 0 { return false }
     if owner == "Vesktop" && Directory.probe(join(picker_parent(root), "SingletonLock")) != 0 { return false }
-    Directory.editor_idle(owner) == 1
+    true
 }
 
 // Only named cache directories, never their owner roots (which can hold
@@ -122,6 +153,7 @@ pub fn cache_path(home: str, path: str) -> bool {
         "Library/Caches/pypoetry/artifacts" | "Library/Caches/pypoetry/cache" |
         "Library/Caches/pdm/http" | "Library/Caches/pdm/hashes" | "Library/Caches/pdm/wheels" |
         "Library/Caches/pdm/metadata" | ".cache/poetry/artifacts" | ".cache/poetry/cache" |
+        "Library/Caches/composer" | ".pytest_cache" | ".gem/specs" | ".android/cache" | ".parcel-cache" |
         ".pyenv/cache" | ".rbenv/cache" | ".turbo/cache" | ".vite/cache" |
         ".kube/cache/discovery" | ".kube/cache/http" | ".android/build-cache" |
         ".expo/expo-go" | ".expo/android-apk-cache" | ".expo/ios-simulator-app-cache" |

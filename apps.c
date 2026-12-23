@@ -65,7 +65,66 @@ int64_t sweep_app_link(uint64_t dir, const uint8_t *name, size_t n, uint8_t *buf
 
 #ifdef __APPLE__
 #include <CoreServices/CoreServices.h>
+#include <dispatch/dispatch.h>
+#include <time.h>
+
+struct app_date {
+    CFURLRef url;
+    uint64_t epoch;
+};
+
+static void read_app_date(void *context) {
+    struct app_date *job = context;
+    MDItemRef item = MDItemCreateWithURL(NULL, job->url);
+    CFRelease(job->url);
+    if (!item) return;
+    CFTypeRef value = MDItemCopyAttribute(item, kMDItemLastUsedDate);
+    CFRelease(item);
+    if (!value) return;
+    if (CFGetTypeID(value) == CFDateGetTypeID()) {
+        double seconds = CFDateGetAbsoluteTime(value) + kCFAbsoluteTimeIntervalSince1970;
+        if (seconds >= 978307200.0 && seconds < 253402300800.0) job->epoch = (uint64_t)seconds;
+    }
+    CFRelease(value);
+}
 #endif
+
+uint64_t sweep_app_now(void) {
+#ifdef __APPLE__
+    time_t now = time(NULL);
+    return now > 0 ? (uint64_t)now : 0;
+#else
+    return 0;
+#endif
+}
+
+// Spotlight can stall. The caller shares one deadline across all apps.
+// Only the worker touches the URL, even if the picker stops waiting early.
+uint64_t sweep_app_last_used(const uint8_t *path, size_t n, uint64_t wait_ms) {
+#ifdef __APPLE__
+    if (!n || n >= PATH_MAX || path[0] != '/' || memchr(path, 0, n) || !wait_ms || wait_ms > 250) return 0;
+    struct app_date *job = calloc(1, sizeof *job);
+    if (!job) return 0;
+    job->url = CFURLCreateFromFileSystemRepresentation(NULL, path, n, true);
+    if (!job->url) { free(job); return 0; }
+    dispatch_queue_t queue = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
+    dispatch_group_t group = dispatch_group_create();
+    dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, wait_ms * NSEC_PER_MSEC);
+    dispatch_group_async_f(group, queue, job, read_app_date);
+    uint64_t epoch = 0;
+    if (dispatch_group_wait(group, deadline)) {
+        dispatch_group_notify_f(group, queue, job, free);
+    } else {
+        epoch = job->epoch;
+        free(job);
+    }
+    dispatch_release(group);
+    return epoch;
+#else
+    (void)path; (void)n; (void)wait_ms;
+    return 0;
+#endif
+}
 
 // Check registered applications too, including bundles outside /Applications.
 // A missing registration is expected for a newly copied or synthetic app.

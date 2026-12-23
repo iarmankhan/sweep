@@ -21,6 +21,21 @@ uint64_t sweep_external_device(uint64_t dir) {
     return (uint64_t)s.st_dev;
 }
 
+#ifdef __APPLE__
+// A disk image can be local, non-internal and mounted from /dev/disk*.
+// Require a known hardware transport, never a network or virtual protocol.
+static int physical_bus(CFStringRef bus) {
+    if (!bus || CFGetTypeID(bus) != CFStringGetTypeID()) return 0;
+    const CFStringRef allowed[] = {
+        CFSTR("USB"), CFSTR("Thunderbolt"), CFSTR("FireWire"), CFSTR("Secure Digital"),
+        CFSTR("SD"), CFSTR("PCI-Express"), CFSTR("SATA"), CFSTR("SAS"), CFSTR("ATA")
+    };
+    for (size_t i = 0; i < sizeof allowed / sizeof allowed[0]; i++)
+        if (CFStringCompare(bus, allowed[i], kCFCompareCaseInsensitive) == kCFCompareEqualTo) return 1;
+    return 0;
+}
+#endif
+
 static int inspect_external(uint64_t dir, uint8_t *uuid) {
 #ifdef __APPLE__
     int fd = dirfd((DIR *)(uintptr_t)dir);
@@ -32,6 +47,11 @@ static int inspect_external(uint64_t dir, uint8_t *uuid) {
         lstat(fs.f_mntonname, &root) || root.st_dev != opened.st_dev ||
         root.st_ino != opened.st_ino || !S_ISDIR(root.st_mode)) return 0;
 
+    // A UUID authorizes a reversible move only on a writable volume
+    // with ownership enabled. Discovery may still inspect read-only disks.
+    if (uuid && (!geteuid() || geteuid() != getuid() ||
+                 (fs.f_flags & (MNT_RDONLY | MNT_IGNORE_OWNERSHIP)))) return 0;
+
     // A secondary internal disk can also mount directly under /Volumes.
     // Ask Disk Arbitration for typed hardware properties of this device.
     DASessionRef session = DASessionCreate(NULL);
@@ -42,8 +62,9 @@ static int inspect_external(uint64_t dir, uint8_t *uuid) {
     if (props) {
         CFTypeRef internal = CFDictionaryGetValue(props, kDADiskDescriptionDeviceInternalKey);
         CFStringRef bus = CFDictionaryGetValue(props, kDADiskDescriptionDeviceProtocolKey);
-        external = internal == kCFBooleanFalse && bus &&
-            CFGetTypeID(bus) == CFStringGetTypeID() && CFStringGetLength(bus) > 0;
+        const char *bsd = DADiskGetBSDName(disk);
+        external = bsd && !strcmp(bsd, fs.f_mntfromname + 5) &&
+            internal == kCFBooleanFalse && physical_bus(bus);
         if (external && uuid) {
             CFUUIDRef id = CFDictionaryGetValue(props, kDADiskDescriptionVolumeUUIDKey);
             external = 0;
@@ -76,20 +97,6 @@ int32_t sweep_external_mounted(uint64_t dir) {
 
 int32_t sweep_external_uuid(uint64_t dir, uint8_t *out, size_t cap) {
     return cap == 32 && inspect_external(dir, out);
-}
-
-// A reversible move requires a writable filesystem that enforces ownership.
-// Never use the fixture override, a shared root, or an elevated account.
-int32_t sweep_external_writable(uint64_t dir) {
-#ifdef __APPLE__
-    struct statfs fs;
-    return geteuid() && geteuid() == getuid() && sweep_external_mounted(dir) &&
-        !fstatfs(dirfd((DIR *)(uintptr_t)dir), &fs) &&
-        !(fs.f_flags & (MNT_RDONLY | MNT_IGNORE_OWNERSHIP));
-#else
-    (void)dir;
-    return 0;
-#endif
 }
 
 // Only the test harness may resolve an alias for its synthetic /Volumes.

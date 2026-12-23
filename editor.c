@@ -16,9 +16,21 @@
 // Match its main executable and helpers inside the bundle without reading argv.
 int32_t sweep_editor_idle(const uint8_t *owner, size_t len) {
 #ifdef __APPLE__
-    if (!owner || !len || len > 64 || !geteuid() || geteuid() != getuid()) return 0;
-    char bundle[80];
-    snprintf(bundle, sizeof bundle, "/%.*s.app/", (int)len, (const char *)owner);
+    // A group of executable names shares one process list. Keep the
+    // original exact basename and case-insensitive bundle comparisons.
+    enum { max_names = 8, max_length = 64 };
+    if (!owner || !len || len > max_names * (max_length + 1) || !geteuid() ||
+        geteuid() != getuid() || memchr(owner, 0, len)) return 0;
+    char bundle[max_names][max_length + sizeof "/.app/"];
+    size_t lengths[max_names], count = 0;
+    for (size_t start = 0, i = 0; i <= len; ++i) {
+        if (i < len && owner[i] != '\n') continue;
+        size_t n = i - start;
+        if (!n || n > max_length || count == max_names || memchr(owner + start, '/', n)) return 0;
+        snprintf(bundle[count], sizeof bundle[count], "/%.*s.app/", (int)n, (const char *)owner + start);
+        lengths[count++] = n;
+        start = i + 1;
+    }
     int bytes = proc_listpids(PROC_UID_ONLY, geteuid(), NULL, 0);
     if (bytes <= 0 || bytes > 1024 * 1024) return 0;
     int capacity = bytes + 128 * sizeof(pid_t);
@@ -36,8 +48,12 @@ int32_t sweep_editor_idle(const uint8_t *owner, size_t len) {
             goto blocked;
         }
         const char *name = strrchr(exe, '/');
-        if (!name || strcasestr(exe, bundle) ||
-            (strlen(name + 1) == len && !strncasecmp(name + 1, (const char *)owner, len))) goto blocked;
+        if (!name) goto blocked;
+        size_t n = strlen(++name);
+        for (size_t j = 0; j < count; ++j) {
+            if (strcasestr(exe, bundle[j]) ||
+                (n == lengths[j] && !strncasecmp(name, bundle[j] + 1, n))) goto blocked;
+        }
     }
     free(pids);
     return seen_self;

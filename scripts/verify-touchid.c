@@ -17,6 +17,12 @@ int main(void) {
     assert(write(fd, policy, sizeof policy - 1) == sizeof policy - 1);
     assert(!close(fd));
     assert(install_local(dir, policy, sizeof policy - 1, NULL, 0, rule, sizeof rule - 1));
+    struct stat mode;
+    assert(!fstatat(dir, "sudo_local", &mode, AT_SYMLINK_NOFOLLOW) && (mode.st_mode & 07777) == 0444);
+    assert(!fchmodat(dir, "sudo", 0444, 0));
+    assert(!fchmodat(dir, "sudo_local", 0664, 0));
+    assert(!install_local(dir, policy, sizeof policy - 1, rule, sizeof rule - 1, off, sizeof off - 1));
+    assert(!fchmodat(dir, "sudo_local", 0444, 0));
     assert(!install_local(dir, policy, sizeof policy - 1, NULL, 0, off, sizeof off - 1));
     assert(unchanged(dir, "sudo_local", rule, sizeof rule - 1, 0));
     assert(install_local(dir, policy, sizeof policy - 1, rule, sizeof rule - 1, off, sizeof off - 1));

@@ -69,9 +69,24 @@ priv fn release_target() -> str needs { Directory } {
 priv fn available_upgrade() -> Option<Upgrade> needs { Directory, std.sys.Process } {
     let target = release_target()
     if target.is_empty() { return .None }
-    let .Some(text) = invoke(["/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "LC_ALL=C",
-        "/usr/bin/curl", "-q", "--proto", "=https", "-fsS", "--max-time", "20",
-        "--max-filesize", "4194304", "https://api.github.com/repos/iarmankhan/sweep/releases?per_page=100"]) else { return .None }
+    let args: Vec<str> = ["/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "LC_ALL=C",
+        "/usr/bin/curl", "-q", "--proto", "=https", "-fsS", "--connect-timeout", "5", "--max-time", "10",
+        "--max-filesize", "4194304", "https://api.github.com/repos/iarmankhan/sweep/releases?per_page=100"]
+    // Never concatenate bytes from a partial response with the next one.
+    let text = for attempt in 0..3 {
+        if attempt > 0 && Directory.pause_ms(1000) != 0 { return .None }
+        let cmd = std.sys.command(args[0])
+        for i in 1..args.len() { std.sys.arg(mut cmd, args[i]) }
+        let result = try { std.sys.Process.run_status(cmd)? } catch {
+            std.sys.IoError { .. } => { return .None },
+        }
+        let .Code { code } = result.status else { return .None }
+        match code {
+            0 => { break result.stdout.trim() },
+            6 | 7 | 18 | 28 | 35 | 52 | 55 | 56 => {},
+            _ => { return .None },
+        }
+    } else { return .None }
     let releases = try { std.json.decode<Vec<SweepRelease>>(text)? } catch { std.json.Bad { .. } => { return .None }, }
     select_release(releases, SWEEP_VERSION, target)
 }
@@ -102,6 +117,7 @@ priv fn standalone_update(path: str, root: u64, compat: u64, id: Vec<u64>, alias
     }
     if Directory.terminal() == 0 { return refuse("interactive confirmation required. Use --dry-run to preview") }
     if (std.os.current_euid() ?? 0u32) == 0 { return refuse("update requires a non-root account") }
+    std.sys.Stdio.write_out("Checking for updates...\n")?
     let .Some(release) = available_upgrade() else { return refuse("cannot verify GitHub release information for this platform") }
     let latest = release_rank(release.version)
     let current = release_rank(SWEEP_VERSION)
@@ -120,6 +136,7 @@ priv fn standalone_update(path: str, root: u64, compat: u64, id: Vec<u64>, alias
         return 0
     }
     std.sys.Stdio.write_out("Install Sweep ${release.version} over ${SWEEP_VERSION} at ${terminal_path(join(path, "sweep"))}. The previous executable will be kept for rollback.\n")?
+    if Directory.browse_prepare() != 1 { return refuse("confirmation unavailable") }
     if answer("Type yes to continue > ")? != "yes" { return 0 }
     if !pinned(path, id, 0) || !pinned(join(path, "compat"), aliases, 0) {
         return refuse("standalone directory changed. No update installed")

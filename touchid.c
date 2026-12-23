@@ -27,7 +27,8 @@ static int unchanged(int dir, const char *name, const uint8_t *expected, size_t 
     if (fd < 0) return optional && !len && errno == ENOENT;
     struct stat st;
     int ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
-        st.st_nlink == 1 && (st.st_mode & 07777) == 0644 && st.st_size == (off_t)len;
+        st.st_nlink == 1 && ((st.st_mode & 07777) == 0444 || (st.st_mode & 07777) == 0644) &&
+        st.st_size == (off_t)len;
     uint8_t buf[4096];
     while (ok && len) {
         ssize_t n = read(fd, buf, len > sizeof buf ? sizeof buf : len);
@@ -48,7 +49,7 @@ static int install_local(int dir, const uint8_t *policy, size_t plen,
     snprintf(tmp, sizeof tmp, ".sweep-local-%ld", (long)getpid());
     int fd = openat(dir, tmp, O_WRONLY | O_CLOEXEC | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
     if (fd < 0) return 0;
-    int ready = write(fd, data, size) == (ssize_t)size && !fchmod(fd, 0644) && !fsync(fd);
+    int ready = write(fd, data, size) == (ssize_t)size && !fchmod(fd, 0444) && !fsync(fd);
     if (!close(fd) && ready && unchanged(dir, "sudo", policy, plen, 0) &&
         unchanged(dir, "sudo_local", old, olen, 1) && !renameat(dir, tmp, dir, "sudo_local")) return 1;
     unlinkat(dir, tmp, 0);

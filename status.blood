@@ -120,10 +120,8 @@ priv fn dashboard(m: Metrics, screen: i32, partial: bool, prefs: DashboardPrefs,
         "\nBattery ${b.percent}%  ${b.status}${wear}${temp}"
     }
     let pressure = if m.memory.pressure.is_empty() { "" } else { "   ${m.memory.pressure}" }
-    let traffic = if m.network.is_empty() { "" } else {
-        let rx = display_size((m.network_history.rx_history[m.network_history.rx_history.len()-1] * 1048576.0).to_u64())
-        let tx = display_size((m.network_history.tx_history[m.network_history.tx_history.len()-1] * 1048576.0).to_u64())
-        "\nNetwork ${rx}/s down   ${tx}/s up"
+    let traffic = if m.network.is_empty() { "\nNetwork Collecting..." } else {
+        traffic_card(m.network_history, m.proxy, rows >= 22)
     }
     let cpu = gauge(m.cpu.usage.to_u64(), color)
     let mem = gauge(m.memory.used_percent.to_u64(), color)
@@ -279,7 +277,7 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
     let refresh_extra = Directory.clock_ms() + 5000
     let refresh_volume = Directory.clock_ms() + 120000
     let history = TrafficHistory {}
-    let proxy = proxy_status()
+    let configured = proxy_status()
     let trash = trash_sample(Directory.clock_ms())
     let before = sample_slots()
     if Directory.metrics(mut before.items.slice_mut(0, 1064), mut text.slice_mut(0, 960)) != 0 {
@@ -316,6 +314,7 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
         let disk = percent(disk_used, sizes[0])
         let pressure = match v[22] { 1 => "normal", 2 => "warn", 4 => "critical", _ => "", }
         let current_links = links()
+        let proxy = if std.os.macos() { network_proxy(configured, current_links) } else { configured.clone() }
         let network = traffic_rows(current_links, previous_links, elapsed, mut history)
         remember_links(mut current_links, previous_links, elapsed)
         previous_links = move current_links
@@ -374,7 +373,7 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
                 adapter_power: v[30].to_f64(), system_power: v[31].to_f64()/1000.0,
                 battery_power: (v[32].to_f64() - v[33].to_f64())/1000.0 },
             trash_size: trash.bytes, trash_approx: trash.approx,
-            bluetooth: devices.clone(), proxy: proxy.clone(), batteries: move batteries, disk_io: move io, network: move network, network_history: history.clone(),
+            bluetooth: devices.clone(), proxy: move proxy, batteries: move batteries, disk_io: move io, network: move network, network_history: history.clone(),
         }
         if interactive {
             let screen = Directory.menu_screen()
@@ -461,4 +460,10 @@ test "dashboard prioritizes failing SMART and attributes load only from current 
     assert status_diagnosis(m, false) == "Chrome memory pressure"
     m.memory.pressure = "normal"
     assert status_diagnosis(m, false) == "All clear"
+    m.proxy = ProxyStatus { enabled: true, type: "TUN", host: "utun4" }
+    m.network.push(Traffic { name: "en0", ip: "192.0.2.10", rx_rate_mbs: 3.0, tx_rate_mbs: 0.0 })
+    m.network_history = TrafficHistory { rx_history: [1.0, 2.0, 3.0], tx_history: [0.0] }
+    let full = dashboard(m, 3, false, DashboardPrefs {}, 24, false)
+    assert full.contains("Tunnel") && !full.contains("Proxy") && full.contains("▁▁▃▅█")
+    assert !full.contains("utun4")
 }

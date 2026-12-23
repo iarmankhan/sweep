@@ -80,3 +80,35 @@ test "dashboard shows busiest cores with original numbers and respects window he
     assert busiest_cores(values, 0, 2, false) == two
     assert busiest_cores(values, 0, 8, false).contains("\nCore1")
 }
+
+// Mole scales each direction independently with a 0.1 MiB/s floor.
+// Only the visible samples set the range, so old spikes roll off screen.
+priv fn traffic_graph(values: Vec<f64>, width: u64) -> str {
+    let start = delta(values.len(), width)
+    let peak = 0.1
+    for i in start..values.len() { if values[i] > peak { peak = values[i] } }
+    let graph = ""
+    for _ in 0..delta(width, values.len()) { graph.push("▁") }
+    for i in start..values.len() {
+        let index = (values[i] / peak * 7.0).to_u64() * 3
+        graph.push("▁▂▃▄▅▆▇█"[index..index+3])
+    }
+    graph
+}
+
+priv fn traffic_card(history: TrafficHistory, proxy: ProxyStatus, expanded: bool) -> str {
+    let rx = history.rx_history
+    let tx = history.tx_history
+    if rx.is_empty() || tx.is_empty() { return "\nNetwork Collecting..." }
+    let down = display_size((rx[rx.len()-1] * 1048576.0).to_u64())
+    let up = display_size((tx[tx.len()-1] * 1048576.0).to_u64())
+    let kind = if !proxy.enabled { "" } else if proxy.type == "TUN" { "   Tunnel" } else { "   Proxy ${proxy.type}" }
+    if !expanded { return "\nNetwork ${down}/s down   ${up}/s up${kind}" }
+    "\nDown    ${traffic_graph(rx, 16)}  ${down}/s${kind}\nUp      ${traffic_graph(tx, 16)}  ${up}/s"
+}
+
+test "network history scales the newest visible window and pads missing samples" {
+    assert traffic_graph([], 5) == "▁▁▁▁▁"
+    assert traffic_graph([100.0, 6.0, 7.0, 8.0, 9.0, 10.0], 5) == "▅▅▆▇█"
+    assert traffic_graph([0.01, 0.02, 0.05, 0.1], 5) == "▁▁▂▄█"
+}

@@ -65,12 +65,22 @@ def check_clean(home):
     }
     package_caches = {home / ".npm/_prebuilds", home / ".tnpm/_cacache", home / ".tnpm/_logs",
                       caches / "pnpm/metadata", caches / "pnpm/metadata-v1.3"}
-    expected.update(dict.fromkeys(package_caches, 34))
+    package_caches.update({caches / "composer", home / ".gem/specs", home / ".pytest_cache",
+                           home / ".parcel-cache", home / ".android/cache", home / ".local/share/NuGet/http-cache"})
+    partitions = support / "Postman/Partitions"
+    guarded_caches = {home / ".local/share/NuGet/v3-cache", home / ".dartServer/.analysis-driver",
+                      home / "Library/Arduino15/staging/packages", home / "Library/Arduino15/staging/libraries",
+                      home / ".docker/buildx/cache", partitions / "dev/Cache", partitions / "test/Code Cache"}
+    expected.update(dict.fromkeys(package_caches | guarded_caches, 34))
     for path, size in expected.items():
         put(path if path.suffix == ".ips" or path in (sandbox / "cache.bin", group / "nested/payload") else path / "sample", b"x" * size)
     put(home / ".sonar/cache/nested/empty")
 
     for path in [
+        partitions / "dev/IndexedDB/data", partitions / "test/Service Worker/CacheStorage/data",
+        partitions / "keep/Cache/private", home / ".docker/buildx/instances/current",
+        home / ".dartServer/plugins/code", home / "Library/Arduino15/packages/installed",
+        home / ".nuget/packages/installed", home / ".local/share/NuGet/plugin-cache/token",
         caches / "SiriEntityCache/entities.db", caches / "com.apple.mediaanalysisd/ocr.index",
         sandbox / "com.apple.e5rt.e5bundlecache/model", group / "session.db-wal",
         group / "Cookies/index", sandbox / "data.sqlite/store",
@@ -101,6 +111,7 @@ def check_clean(home):
         home / ".kube/config", home / ".kube/cache/oidc-login/token", caches / "pdm/packages/env/bin/python",
         home / ".cache/poetry/virtualenvs/env/bin/python",
         home / ".expo/state.json", home / ".android/debug.keystore",
+        home / "Library/Logs/com.openai.codex/session.log",
         caches / "Codex/Default/Local Storage/db", caches / "Codex/Default/Cookies",
         support / "t3code-v2/Partitions/t3code-preview-demo/IndexedDB/db",
         support / "t3code-v2/Partitions/not-a-preview/Cache/db",
@@ -120,6 +131,7 @@ def check_clean(home):
     (support / "Firefox/Profiles/linked").symlink_to(home / "unrelated")
     whitelist = home / ".config/mole/whitelist"
     put(whitelist, b"# mole_whitelist_format=2\nDS_STORE\nFINDER_METADATA\n"
+                   b"~/Library/Application Support/Postman/Partitions/keep/Cache/private\n"
                    b"~/Library/Caches/Keep/private\n$HOME/.npm/_cacache/*\n"
                    b"~/Library/Application Support/Dia/User Data/Profile 2/GPUCache/kept\n"
                    b"${HOME}/Library/Caches/KeepPrefix*\n~/.hex/cache/keep\n")
@@ -151,11 +163,14 @@ def check_clean(home):
                home / ".sonar/cache", home / ".cache/zig"}
     checked.update(package_caches)
     if sys.platform == "darwin":
-        checked.update(editors)
+        checked.update(editors | guarded_caches)
         checked.update({support / "Slack/Cache", support / "obsidian/Cache",
                         support / "vesktop/sessionData/Code Cache", support / "Microsoft/Teams/GPUCache"})
     assert eligible == checked, eligible
-    for target in [support / "Slack/Local Storage", caches / "BrowserOS/Default/Cache", support / "Dia/User Data/GPUPersistentCache",
+    for target in [partitions / "dev/IndexedDB", partitions / "test/Service Worker/CacheStorage",
+                   partitions / "keep/Cache", home / ".docker/buildx/instances", home / ".dartServer/plugins",
+                   home / "Library/Arduino15/packages", home / ".nuget/packages", home / ".local/share/NuGet/plugin-cache",
+                   support / "Slack/Local Storage", caches / "BrowserOS/Default/Cache", support / "Dia/User Data/GPUPersistentCache",
                    caches / "pnpm/dlx", caches / "pnpm/metadata-v1.3-copy", home / ".tnpm/_npx",
                    home / ".sonar", home / ".sonar/ssl", home / ".github/cache", home / ".hex/cache",
                    caches / "Codex/Default/Cache", support / "t3code-v2/Partitions/t3code-preview-demo/Cache",
@@ -202,6 +217,11 @@ def check_clean(home):
     browser.unlink()
     if sys.platform == "darwin":
         subprocess.run(["git", "init", "-q", home], env=env, check=True)
+        lock = support / "Postman/SingletonLock"
+        lock.symlink_to("missing")
+        refused = subprocess.run([BIN, "quarantine", partitions / "dev/Cache", "--apply"], env=env, capture_output=True)
+        assert refused.returncode and b"profile lock" in refused.stderr
+        lock.unlink()
         # A dangling parent lock also protects a nested Electron session cache.
         lock = support / "vesktop/SingletonLock"
         lock.symlink_to("missing")

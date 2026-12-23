@@ -95,7 +95,7 @@ int64_t sweep_slim_size(int32_t fd) {
     return fstat(fd, &st) ? -1 : st.st_size;
 }
 
-// A slim operation is synchronous and targets one application per invocation.
+// Each synchronous transaction covers one app in the selected batch.
 // Keep both parents pinned until the single atomic exchange. The stage lives
 // in private Trash, so a failed copy can never become the installed app.
 #if defined(__APPLE__) && defined(__arm64__)
@@ -120,7 +120,7 @@ struct slim_swap {
     DIR *parent, *stage;
     struct stat original, clone;
     struct file_stamp *snapshot;
-    size_t count, capacity, cursor;
+    size_t count, capacity, cursor, original_count;
     int verified;
 };
 static struct slim_swap tx;
@@ -251,6 +251,18 @@ static int owned_tree(int fd, dev_t device, unsigned depth, int compare) {
     return ok;
 }
 
+// Keep the two trees in one bounded snapshot. The boundary prevents a
+// missing original entry from being matched against the staged copy.
+static int bundle_tree(DIR *parent, const char *name, const struct stat *expected, int compare) {
+    int fd = openat(dirfd(parent), name, O_NOFOLLOW | O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    struct stat st;
+    int stable = !fstat(fd, &st) && st.st_dev == expected->st_dev && st.st_ino == expected->st_ino &&
+        owned_tree(fd, expected->st_dev, 0, compare);
+    close(fd);
+    return stable;
+}
+
 static int unchanged(int parent, const char *path, const struct stat *expected) {
     struct stat st, seen;
     const char *name = strrchr(path, '/') + 1;
@@ -261,6 +273,17 @@ static int unchanged(int parent, const char *path, const struct stat *expected) 
         st.st_ctimespec.tv_nsec == expected->st_ctimespec.tv_nsec;
 }
 #endif
+
+// A batch must never carry a signing team, bundle identity or traversal
+// cursor into the next app. Staged bundles always remain in Trash.
+void sweep_slim_reset(void) {
+#if defined(__APPLE__) && defined(__arm64__)
+    if (tx.stage) closedir(tx.stage);
+    if (tx.parent) closedir(tx.parent);
+    free(tx.snapshot);
+    tx = (struct slim_swap){0};
+#endif
+}
 
 int64_t sweep_slim_stage(const uint8_t *app, size_t n, const uint8_t *home, size_t nh,
                          const uint8_t *id, size_t ni, uint8_t *out, size_t cap) {
@@ -273,11 +296,8 @@ int64_t sweep_slim_stage(const uint8_t *app, size_t n, const uint8_t *home, size
     tx.parent = (DIR *)(uintptr_t)sweep_open(0, app, name - tx.app - 1);
     if (!tx.parent || fstatat(dirfd(tx.parent), name, &tx.original, AT_SYMLINK_NOFOLLOW) ||
         !S_ISDIR(tx.original.st_mode) || tx.original.st_uid != geteuid() || (tx.original.st_mode & 0022)) return -1;
-    int source = openat(dirfd(tx.parent), name, O_NOFOLLOW | O_DIRECTORY | O_RDONLY | O_CLOEXEC);
-    if (source < 0) return -1;
-    int ok = owned_tree(source, tx.original.st_dev, 0, 0) && rosetta_clear() && trusted(tx.app);
-    close(source);
-    if (!ok) return -1;
+    if (!bundle_tree(tx.parent, name, &tx.original, 0) || !rosetta_clear() || !trusted(tx.app)) return -1;
+    tx.original_count = tx.count;
     char root[PATH_MAX];
     if (snprintf(root, sizeof root, "%s/.Trash/Sweep-XXXXXX", tx.home) >= (int)sizeof root ||
         !mkdtemp(root)) return -1;
@@ -339,20 +359,19 @@ int32_t sweep_slim_finish(const uint8_t *app, size_t n, const uint8_t *copy, siz
     if (!tx.stage || n != strlen(tx.app) || memcmp(app, tx.app, n) ||
         nc != strlen(tx.copy) || memcmp(copy, tx.copy, nc) ||
         ni != strlen(tx.id) || memcmp(id, tx.id, ni)) return 0;
+    const char *name = strrchr(tx.app, '/') + 1;
     if (!commit) {
-        tx.verified = sweep_q_idle(app, n) && rosetta_clear() && trusted(tx.app);
+        // Signature and policy checks can take minutes. Capture both trees
+        // first and finish those checks before the final live-state probes.
+        tx.verified = tx.count == tx.original_count && bundle_tree(tx.stage, name, &tx.clone, 0) &&
+            sweep_q_idle(app, n) && rosetta_clear() && trusted(tx.app) && trusted(tx.copy);
         return tx.verified;
     }
     if (!tx.verified) return 0;
-    char *name = strrchr(tx.app, '/') + 1;
-    int source = openat(dirfd(tx.parent), name, O_NOFOLLOW | O_DIRECTORY | O_RDONLY | O_CLOEXEC);
-    if (source < 0) return 0;
-    int stable = owned_tree(source, tx.original.st_dev, 0, 1) && tx.cursor == tx.count;
-    close(source);
-    free(tx.snapshot);
-    tx.snapshot = NULL;
     tx.verified = 0;
-    if (!stable || !trusted(tx.copy) ||
+    if (!rosetta_clear() || !sweep_q_idle(app, n) ||
+        !bundle_tree(tx.parent, name, &tx.original, 1) || tx.cursor != tx.original_count ||
+        !bundle_tree(tx.stage, name, &tx.clone, 1) || tx.cursor != tx.count ||
         !unchanged(dirfd(tx.parent), tx.app, &tx.original) ||
         !unchanged(dirfd(tx.stage), tx.copy, &tx.clone)) return 0;
     return !renameatx_np(dirfd(tx.parent), name, dirfd(tx.stage), name, RENAME_SWAP);

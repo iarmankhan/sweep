@@ -150,7 +150,7 @@ Restore refuses to overwrite a replacement directory. On macOS, `./sweep trash "
 
 ### Safeguards and limits
 
-- Only selected names from the original project rules and exact [cache paths](inventory.blood) are eligible. The project list is `node_modules`, `target`, `.venv`, `venv`, `.next`, `.nuxt`, `.turbo`, `.parcel-cache`, `.pytest_cache`, `.mypy_cache`, and `.ruff_cache`. Explicit quarantine cannot move app bundles, installers, arbitrary large files or whole projects. Interactive macOS app and installer selection uses a separate guarded Trash path.
+- Only selected names from the original project rules and exact [cache paths](inventory.blood) are eligible. The project list is `node_modules`, `target`, `.venv`, `venv`, `.next`, `.nuxt`, `.turbo`, `.parcel-cache`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.zig-cache`, `zig-out`, `.svelte-kit`, `.astro` and `.output` with `nitro.json`. Explicit quarantine cannot move app bundles, installers, arbitrary large files or whole projects. Interactive macOS app and installer selection uses a separate guarded Trash path.
 - Moves require absolute paths, checked ownership and permissions, same-volume atomic rename without replacement, and checks for tracked files, open handles, nested Git metadata, project manifests and deployment keys. Ineligible moves fail closed.
 - The checks cannot prove a directory is disposable. Git and lsof only see what their environment permits. Local edits in ignored files, processes that reopen files, and changes deep in a tree during the scan can go undetected. Keep a backup. Receipt checks detect selected changes and do not authenticate against someone controlling your account.
 - See the [command map](docs/compatibility.md) for rule differences, the seven-day unattended guard, platform restrictions and preview-only actions.
@@ -197,6 +197,8 @@ python3 benchmark.py --mole reference --history > history.csv
 python3 benchmark.py --mole reference --operations > operations.csv
 # On macOS with the Go toolchain requested by reference/go.mod
 if [ "$(uname)" = Darwin ]; then
+  cc -Wall -Wextra -Werror scripts/verify-editor.c -o .blood/verify-editor && .blood/verify-editor
+  cc -Wall -Wextra -Werror scripts/verify-spotlight.c -framework CoreFoundation -framework CoreServices -o .blood/verify-spotlight && .blood/verify-spotlight
   (cd reference && go build -mod=readonly -o ../.blood/analyze-go ./cmd/analyze)
   python3 verify.py .blood/analyze-go
   python3 benchmark.py --mole reference --analyzer .blood/analyze-go > comparison.csv

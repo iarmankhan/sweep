@@ -264,20 +264,27 @@ int64_t sweep_next(uint64_t dir, uint8_t *name, size_t cap, uint64_t *meta, size
             time_t now = time(NULL);
             meta[9] = st.st_mtime > 0 && st.st_mtime < now ? (uint64_t)(now - st.st_mtime) : 0;
         }
-        if (count == 10) meta[9] = st.st_uid == geteuid() && !(st.st_mode & 07022) &&
-            (S_ISDIR(st.st_mode) || (S_ISREG(st.st_mode) && st.st_nlink == 1));
         // Bind installer selections to the scanned file, including edits that
         // leave its length unchanged. Never open a cloud placeholder.
-        if (count == 14) {
+        if (count == 14 || count == 15) {
+            // External staging moves every descendant. Never silently omit
+            // a cloud placeholder from its manifest or open it to recurse.
+            int local = 1;
 #ifdef __APPLE__
-            if (st.st_flags & SF_DATALESS) continue;
+            local = !(st.st_flags & SF_DATALESS);
+            if (!local && count == 14) continue;
             struct timespec m = st.st_mtimespec, c = st.st_ctimespec;
 #else
             struct timespec m = st.st_mtim, c = st.st_ctim;
 #endif
             meta[9] = m.tv_sec; meta[10] = m.tv_nsec;
             meta[11] = c.tv_sec; meta[12] = c.tv_nsec;
-            meta[13] = st.st_uid == geteuid() && !(st.st_mode & 07022) && st.st_nlink == 1;
+            int owned = st.st_uid == geteuid() && !(st.st_mode & 07022);
+            meta[13] = owned && st.st_nlink == 1;
+            if (count == 15) {
+                meta[13] = owned && (S_ISDIR(st.st_mode) || (S_ISREG(st.st_mode) && st.st_nlink == 1));
+                meta[14] = local;
+            }
         }
         // Preserve subsecond precision when comparing installed packages
         // with their manager's install record. Unknown times fail closed.

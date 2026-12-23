@@ -154,3 +154,32 @@ priv fn proxy_status() -> ProxyStatus needs { std.sys.Env, Directory } {
         else { proxy_endpoint(sample_text(buf, 0, 4096)) }
     ProxyStatus { enabled: !kind.is_empty(), type: kind.clone(), host: move host }
 }
+
+// Match Mole's macOS fallback without another interface query. Use only
+// current counters, never stale baselines retained for rate calculations.
+priv fn network_proxy(configured: ProxyStatus, links: Vec<LinkStats>) -> ProxyStatus {
+    if configured.enabled { return configured.clone() }
+    let first = ""
+    let more = false
+    for link in links {
+        if link.rx == 0 && link.tx == 0 { continue }
+        let name = folded(link.name)
+        if !name.starts_with("utun") && !name.starts_with("tun") { continue }
+        if !first.is_empty() { more = true }
+        if first.is_empty() || link.name.cmp(first) == .Less { first = link.name.clone() }
+    }
+    if first.is_empty() { return configured.clone() }
+    ProxyStatus { enabled: true, type: "TUN", host: if more { "${first}+" } else { first.clone() } }
+}
+
+test "active tunnels retain the Mole proxy JSON shape and never override explicit proxies" {
+    let none = ProxyStatus { enabled: false, type: "", host: "" }
+    let links: Vec<LinkStats> = [LinkStats { name: "utun4", ip: "", rx: 0, tx: 0, routed: false }]
+    assert !network_proxy(none, links).enabled
+    links[0].tx = 30
+    assert std.json.encode(network_proxy(none, links)) == "{\"enabled\":true,\"type\":\"TUN\",\"host\":\"utun4\"}"
+    links.push(LinkStats { name: "utun2", ip: "", rx: 600, tx: 0, routed: false })
+    assert network_proxy(none, links).host == "utun2+"
+    let proxy = ProxyStatus { enabled: true, type: "HTTP", host: "proxy.invalid" }
+    assert network_proxy(proxy, links).type == "HTTP"
+}

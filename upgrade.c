@@ -23,7 +23,7 @@ extern void sweep_close(uint64_t);
 
 // Run only fixed tools with sanitized environments and bounded output.
 // All work is relative to the private stage, including the version probe.
-static int run(int stage, char **args, int in, int out, rlim_t limit) {
+static int run_once(int stage, char **args, int in, int out, rlim_t limit, int *code) {
     if (in >= 0 && lseek(in, 0, SEEK_SET) < 0) return 0;
     if (out >= 0 && (ftruncate(out, 0) || lseek(out, 0, SEEK_SET) < 0)) return 0;
     uint64_t start = sweep_clock_ms();
@@ -44,7 +44,11 @@ static int run(int stage, char **args, int in, int out, rlim_t limit) {
     for (;;) {
         int status;
         pid_t rc = waitpid(pid, &status, WNOHANG);
-        if (rc == pid) return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+        if (rc == pid) {
+            if (!WIFEXITED(status)) return 0;
+            *code = WEXITSTATUS(status);
+            return *code == 0;
+        }
         if (rc < 0 && errno != EINTR) return 0;
         if (sweep_clock_ms() - start > 65000) {
             kill(-pid, SIGKILL);
@@ -53,6 +57,22 @@ static int run(int stage, char **args, int in, int out, rlim_t limit) {
             return 0;
         }
         usleep(10000);
+    }
+}
+
+// Only retry transient curl failures, as in Mole's curl_download_with_retry.
+// Each run truncates and rewinds the same private archive descriptor.
+static int run(int stage, char **args, int in, int out, rlim_t limit) {
+    for (int attempt = 0; ; ++attempt) {
+        int code = -1;
+        if (run_once(stage, args, in, out, limit, &code)) return 1;
+        if (attempt >= 2 || strcmp(args[0], "/usr/bin/curl")) return 0;
+        switch (code) {
+        case 6: case 7: case 18: case 28: case 35: case 52: case 55: case 56:
+            if (sleep(1)) return 0;
+            break;
+        default: return 0;
+        }
     }
 }
 
@@ -95,7 +115,7 @@ static int unchanged(int dir, const struct stat *expected) {
 static int prepare(int stage, int archive, int output, char *url, char *member,
                    const char *digest, const char *version, struct stat *candidate) {
     char *fetch[] = {"/usr/bin/curl", "-q", "--proto", "=https", "--proto-redir", "=https",
-        "-fsSL", "--max-time", "60", "--max-filesize", "33554432", url, NULL};
+        "-fsSL", "--connect-timeout", "10", "--max-time", "60", "--max-filesize", "33554432", url, NULL};
     char *hash[] = {"/usr/bin/shasum", "-a", "256", NULL};
     char *extract[] = {"/usr/bin/tar", "-xOzf", "-", member, NULL};
     if (!run(stage, fetch, -1, archive, 33554432) ||

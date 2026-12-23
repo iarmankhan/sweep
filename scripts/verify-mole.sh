@@ -12,12 +12,12 @@ git -C "$reference" archive "$revision" tests/cli.bats tests/installer.bats test
 mkdir "$work/bin"
 cp ./sweep "$work/mole"
 ln -s mole "$work/mo"
-for command in status analyze optimize touchid completion installer clean; do
+for command in status analyze optimize touchid completion installer clean slim; do
     printf '#!/bin/sh\nexec "$(dirname "$0")/../mole" %s "$@"\n' "$command" > "$work/bin/$command.sh"
     chmod +x "$work/bin/$command.sh"
 done
 export MOLE_TEST_ANALYZE_BIN="$work/bin/analyze.sh" MOLE_TEST_STATUS_BIN="$work/bin/status.sh"
-unset OPERATIONS_LOG_FILE MOLE_DELETE_LOG EDITOR VISUAL
+unset OPERATIONS_LOG_FILE MOLE_DELETE_LOG MOLE_DELETE_MODE EDITOR VISUAL
 # Only run contract tests with temporary fixture paths. In particular do not
 # scan the host's /tmp, modify system services or invoke admin commands.
 filter='^(mole invoked through a (cross-directory|Homebrew-style)|mo clean --debug |mo clean without debug |touchid status reflects|touchid enable --dry-run|touchid menu cancels|mo clean --help includes external|mo uninstall --help directs|mo clean --external accepts|mole --help |mole still answers version and help probes|mole --version does not hang|mole refuses a deleted cwd|mole unknown command |every subcommand sends|every command answers |mole (check|doctor) is not |mole optimize --check |optimize accepts -n |mole uninstall --whitelist |mo analyze --json with multiple paths|mo status --(json|watch) )'
@@ -46,13 +46,14 @@ SH
 fi
 
 # Select only history tests that invoke the CLI on isolated fixture logs.
-# Other tests source Mole's Bash internals or invoke its log writers.
-history_filter='^(dry-run sessions are named|operation history keeps overlapping|new child invocations own|condensed operation runs|uninstall help and rejected flags|mo history (text|summarizes|--json|preserves|keeps|reads each|retains|attributes|orders|still|closes|adds rows|JSON repairs|--limit|handles empty|tolerates|marks|load time|early dispatch keeps|does not create logs|rejects)|rotated legacy session times)'
+# The writer fixtures exercise Sweep as a reader of real Mole log records.
+# The backslash test creates and removes files inside Bats' temporary HOME.
+history_filter='^(operation log writers keep control characters|audit logs keep backslash names|ending a session with logging disabled|dry-run sessions are named|operation history keeps overlapping|new child invocations own|condensed operation runs|uninstall help and rejected flags|mo history (text|summarizes|--json|preserves|keeps|reads each|retains|attributes|orders|still|closes|adds rows|JSON repairs|--limit|handles empty|tolerates|marks|load time|early dispatch keeps|does not create logs|rejects)|rotated legacy session times)'
 bats --formatter tap --filter "$history_filter" "$work/tests/history.bats"
 
 bats --formatter tap --filter '^(MOLE_DRY_RUN enables the complete clean preview|mo clean --dry-run (reports stale login item|reports user cache|writes no probe|keeps the terminal|does not export duplicate|keeps container totals|never previews a live)|mo clean protects mediaanalysisd|mo clean rejects removed cleanup selection flags|mo clean honors whitelist entries)' "$work/tests/clean_core.bats"
 
-bats --formatter tap --filter '^mo slim is routed and listed in help' "$work/tests/slim.bats"
+bats --formatter tap --filter '^(slim\.sh rejects unknown options|mo slim is routed and listed in help)' "$work/tests/slim.bats"
 bats --formatter tap --filter '^(clean, purge and optimize refuse|whitelist entrypoints refuse)' "$work/tests/manage_whitelist.bats"
 bats --formatter tap --filter '^(purge paths preserves a single custom path|purge paths preserves custom paths when|purge refuses unreadable custom paths|purge refuses a config path)' "$work/tests/purge_config_paths.bats"
 bats --formatter tap "$work/tests/purge_editor.bats"

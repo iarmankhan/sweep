@@ -19,7 +19,7 @@ def select_in_trash(home, env, *args, confirm=True):
     interact(home, env, args, [(b"by number", b"1\n"), (b"Type yes", b"yes\n" if confirm else b"no\n")])
 
 
-def interact(home, env, args, prompts, expected=0, binary=None):
+def interact(home, env, args, prompts, expected=0, binary=None, *, prompt_timeout=20, exit_timeout=30):
     # Isolated terminal and fixture HOME. Never send input to a user's TTY.
     master, slave = pty.openpty()
     try:
@@ -28,10 +28,18 @@ def interact(home, env, args, prompts, expected=0, binary=None):
             for marker, response in prompts:
                 output = b""
                 while marker not in output:
-                    assert select.select([master], [], [], 20)[0], output
+                    assert select.select([master], [], [], prompt_timeout)[0], output
                     output += os.read(master, 8192)
                 os.write(master, response() if callable(response) else response)
-            assert proc.wait(timeout=30) == expected
+            # A picker can repaint several times after the last key. Drain
+            # those frames so a full PTY cannot block the child on exit.
+            deadline = time.monotonic() + exit_timeout
+            while proc.poll() is None:
+                if time.monotonic() >= deadline:
+                    raise subprocess.TimeoutExpired(proc.args, exit_timeout)
+                if select.select([master], [], [], 0.02)[0]:
+                    os.read(master, 8192)
+            assert proc.returncode == expected, (args, proc.returncode)
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -58,7 +66,7 @@ def verify_project_picker(home):
         (b"X skip project", b"a"), (b"2 selected", b"/"),
         (b"Find project/artifact", b"missing-target-42\n"), (b"No match", b"x/"),
         (b"Find project/artifact", b"frontend\n"), (b"X skip project", b"x"),
-        (b"1 selected", b"\n"), (b"other/target", b"no\n"),
+        (b"1 selected", b"\n"), (b'other/target" to private quarantine?', b"no\n"),
     ])
     assert len(list(home.glob("dev/*/target/data"))) == 3 and not (home / ".sweep-quarantine").exists()
 
@@ -315,6 +323,33 @@ def verify(home):
     assert all(row["items"] == 1 and row["actions"]["removed"] == 0 for row in moves)
     audit = home / "Library/Logs/sweep/operations.log"
     assert b"target" not in audit.read_bytes() and b"bin/app" not in audit.read_bytes()
+    for parent in [".claude/skills", ".Codex/Sessions", ".gemini/tmp", ".grok/sessions",
+                   "Library/Application Support/Codex", "Library/Logs/com.openai.codex", ".claude/worktrees"]:
+        output = home / "dev" / parent / "tool/.astro"
+        output.mkdir(parents=True)
+        (output.parent / "package.json").touch()
+        (output / "unit").write_bytes(b"fixture")
+        if parent != ".claude/worktrees":
+            cli("quarantine", output, "--apply", ok=False)
+            assert (output / "unit").exists()
+    assert [row["path"] for row in json.loads(cli("purge", "-n", "--json"))["items"]] == [str(output)]
+    for folder, marker in [(".zig-cache", "build.zig"), ("zig-out", "build.zig"),
+                           (".svelte-kit", "package.json"), (".astro", "package.json"),
+                           (".output", "package.json")]:
+        generated = home / "dev" / ("project-" + folder.strip(".")) / folder
+        generated.mkdir(parents=True)
+        payload = generated / "unit"
+        payload.write_bytes(b"fixture")
+        cli("quarantine", generated, "--apply", ok=False)
+        (generated.parent / marker).touch()
+        if folder == ".output":
+            cli("quarantine", generated, "--apply", ok=False)
+            (generated / "nitro.json").write_text("{}")
+        cli("quarantine", generated, "--apply")
+        assert not generated.exists()
+        [receipt] = history()
+        cli("restore", receipt["receipt"], "--apply")
+        assert payload.read_bytes() == b"fixture"
     store.rename(home / "previous-receipts")
     project = home / 'Rust "one"'
     target = project / "target"
@@ -584,6 +619,31 @@ def verify_permanent_purge(home, binary, reversible=False):
     if not reversible:
         run("--yes", expected=1)  # Not ignored by Git.
     (project / ".gitignore").write_text("/target/\n")
+    if binary != BINARY and not reversible:
+        # A server can close its source and still need lazily loaded assets.
+        # This process names the path without opening it or entering the tree.
+        proc = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.buffer.read(1)",
+                                 "--entry=" + str(data)], stdin=subprocess.PIPE, cwd=home, env=env)
+        try:
+            run("--yes", expected=1)
+            assert proc.poll() is None and data.read_bytes() == b"fixture" and not list(trash.iterdir())
+        finally:
+            proc.communicate(input=b"q", timeout=5)
+    if binary == BINARY:
+        # A relative entry point leaves no project path in argv. A sibling
+        # cwd still belongs to the project even outside the build output.
+        source = project / "src"
+        source.mkdir()
+        with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.buffer.read(1)"],
+                              stdin=subprocess.PIPE, cwd=source, env=env) as worker:
+            try:
+                run("--yes", expected=1)
+                interact(home, dict(env, TERM="dumb"), ["purge"],
+                         [(b"by number", b"1\n"), (b"Type yes", b"yes\n"),
+                          (b"project runtime active", b"")], expected=1, binary=binary)
+                assert worker.poll() is None and data.read_bytes() == b"fixture" and not list(trash.iterdir())
+            finally:
+                worker.communicate(input=b"q", timeout=5)
     if reversible:
         # Even a wrapper overriding argv[0] must not turn a direct invocation
         # of sweep into a permanent purge.
@@ -621,6 +681,21 @@ def verify_permanent_purge(home, binary, reversible=False):
     assert entry["command"] == "purge" and entry["actions"]["removed"] == 1
     assert entry["size"] == "7B" and entry["items"] == 1
     assert not (home / ".sweep-quarantine").exists() and (project / "Cargo.toml").exists()
+
+    if binary != BINARY and binary.name == "mo":
+        # Identical ignored output in agent storage must survive the alias.
+        (project / ".gitignore").write_text(".output/\n")
+        private = project / ".claude/skills/tool"
+        for root in (project, private):
+            out = root / ".output"
+            out.mkdir(parents=True)
+            (root / "package.json").write_text("{}")
+            (out / "nitro.json").write_text("{}")
+            for item in (out / "nitro.json", out):
+                os.utime(item, (old, old))
+        assert b"Permanently removed" in run("--yes")
+        assert not (project / ".output").exists()
+        assert (private / ".output/nitro.json").read_text() == "{}"
 
 
 def verify_home_trash(home):

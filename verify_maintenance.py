@@ -61,6 +61,20 @@ def verify_retention(home):
             assert conn.execute("PRAGMA integrity_check").fetchone() == ("ok",)
 
 
+def verify_touchid(home):
+    home.mkdir(mode=0o700)
+    env = dict(HOME=str(home), PATH="/usr/bin:/bin")
+    policy = home / "sudo"
+    overlay = home / "sudo_local"
+    policy.write_text("auth include sudo_local\n")
+    overlay.write_text("auth sufficient pam_tid.so\n")
+    overlay.chmod(0o444)
+    pam = dict(env, MOLE_TEST_MODE="1", MOLE_PAM_SUDO_FILE=str(policy), MOLE_PAM_SUDO_LOCAL_FILE=str(overlay))
+    verify_quarantine.interact(home, pam, ("touchid",), [(b"show instructions (disable)", b"q")])
+    verify_quarantine.interact(home, pam, ("touchid", "-n"), [(b"preview (disable)", b"\r"), (b"Would disable Touch ID", b"")])
+    assert overlay.read_text() == "auth sufficient pam_tid.so\n"
+
+
 def verify_databases(home):
     home.mkdir(mode=0o700)
     env = dict(HOME=str(home), PATH="/usr/bin:/bin", MOLE_ASSUME_VPN_ACTIVE="1")
@@ -287,7 +301,8 @@ def verify_standalone(home):
     notice.unlink()
     target.rename(notice)
     verify_quarantine.interact(home, dict(env, MOLE_DRY_RUN="1"), [],
-                               [(b"U Update", b"u"), (b"Standalone update:", b"")], binary=mo)
+                               [(b"U Update", b"\x1b[200~v\x1b[201~"), (b"U Update", b"u"),
+                                (b"Standalone update:", b"")], binary=mo)
 
     def expire_notice():
         notice.unlink()
@@ -360,7 +375,7 @@ def verify_standalone_download(home):
 
         verify_quarantine.interact(home, env, ["update", "--force"],
                                     [(b"Type yes", b"yes\n"), (b"Staging in", move_during_download)],
-                                    int(change != "unchanged"), binary)
+                                    int(change != "unchanged"), binary, prompt_timeout=45, exit_timeout=240)
         if change == "unchanged":
             assert binary.stat().st_ino != previous
             rollback, = root.glob("*/sweep")
@@ -541,5 +556,6 @@ if __name__ == "__main__":
             verify_standalone_download(Path(tmp).resolve())
         verify_repairs(Path(tmp).resolve() / "repairs")
         verify_retention(Path(tmp).resolve() / "retention")
+        verify_touchid(Path(tmp).resolve() / "pam")
         verify_databases(Path(tmp).resolve() / "databases")
     print("Maintenance protections, dry runs and confirmed Homebrew commands passed")

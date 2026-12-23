@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 namespace sweep
 
-priv const SWEEP_VERSION: str = "0.3.0-rc.23"
+priv const SWEEP_VERSION: str = "0.3.0-rc.24"
 priv const NAMES: str = "clean purge analyze analyse status installer apps uninstall history scan browse large quarantine restore trash completion help version slim optimize optimise touchid update remove"
 
 
@@ -113,6 +113,7 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, Direc
         else if command == "uninstall" && arg == "--list" { opts.list = true }
         else if command == "history" && arg.starts_with("-") { return diagnostic("Unknown option for mo history", arg) }
         else if command == "installer" && arg.starts_with("-") { return diagnostic("Unknown option for mo installer", arg) }
+        else if command == "slim" && arg.starts_with("-") { return diagnostic("Unknown option", arg) }
         else if arg.starts_with("-") { return diagnostic("Unknown ${command} option", arg) }
         else { opts.words.push(arg.clone()) }
     }
@@ -185,7 +186,7 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, Direc
         if count > 0 || opts.whitelist { return usage_error("use --external PATH on its own") }
         let .Some(base) = home_path() else { return usage_error("invalid HOME") }
         let .Some(rules) = configured_paths(base, true) else { return refuse("cannot verify protection rules") }
-        return external_cleanup(opts.external, base, rules, opts.preview, opts.json)?
+        return external_cleanup(base, rules, opts)?
     }
     if opts.whitelist && count > 0 { return usage_error("--whitelist reads the current user configuration") }
     if opts.paths && (count > 0 || opts.include_empty) { return usage_error("--paths lists configured roots only") }

@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+// Mirrors Mole's agent-store exclusions in app_protection.sh. Worktrees
+// remain discoverable even when other children contain private state.
+priv fn agent_store(path: str) -> bool {
+    let lower = folded(path)
+    if lower.contains("/library/application support/codex/") || lower.ends_with("/library/application support/codex") ||
+       lower.contains("/library/logs/com.openai.codex/") || lower.ends_with("/library/logs/com.openai.codex") { return true }
+    if !lower.contains("/.") && !lower.starts_with(".") { return false }
+    let parts = lower.split("/")
+    for i in 1..parts.len() {
+        let leaf = parts[i]
+        match parts[i-1] {
+            ".claude" => {
+                match leaf {
+                    "projects" | "file-history" | "history.jsonl" | "plans" | "tasks" | "plugins" |
+                    "skills" | "backups" | "paste-cache" => { return true },
+                    _ => {},
+                }
+            },
+            ".codex" => {
+                match leaf {
+                    "sessions" | "archived_sessions" | "sqlite" | "memories" | "attachments" |
+                    "generated_images" | "computer-use" | "plugins" | "skills" | "cache" => { return true },
+                    _ => {},
+                }
+            },
+            ".grok" => { if leaf == "sessions" { return true } },
+            ".gemini" => { if leaf == "antigravity" || leaf == "tmp" { return true } },
+            _ => {},
+        }
+    }
+    false
+}

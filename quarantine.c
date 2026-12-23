@@ -2,6 +2,8 @@
 // OS operations for reversible, descriptor-relative moves. No unlink fallback.
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE 1
+#include <CoreFoundation/CoreFoundation.h>
+#include <strings.h>
 #include <libproc.h>
 #include <mach-o/dyld.h>
 #else
@@ -115,18 +117,17 @@ static int64_t millis(void) {
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-// Fixed executable paths and a clean environment. Match output exactly. lsof +D may exit 1 if some files are not open.
-// An empty result or failure without our own PID always blocks the move.
-static int probe(char *const argv[], const char *expected) {
+// Keep output in memory only. Overflow, timeout and signals block the move.
+static int capture(char *const argv[], char *result, size_t cap, size_t *length, int timeout, int from_root) {
     int64_t start = millis();
-    if (start < 0) return 0;
+    if (start < 0) return -1;
     int pipefd[2];
-    if (pipe(pipefd)) return 0;
+    if (pipe(pipefd)) return -1;
     pid_t pid = fork();
     if (pid == 0) {
         char *const env[] = {"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL=C",
             "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_OPTIONAL_LOCKS=0", NULL};
-        if (setpgid(0, 0)) _exit(127);
+        if (setpgid(0, 0) || (from_root && chdir("/"))) _exit(127);
         close(pipefd[0]);
         if (dup2(pipefd[1], STDOUT_FILENO) < 0 || dup2(pipefd[1], STDERR_FILENO) < 0) _exit(127);
         close(pipefd[1]);
@@ -134,46 +135,186 @@ static int probe(char *const argv[], const char *expected) {
         _exit(127);
     }
     close(pipefd[1]);
-    if (pid < 0) { close(pipefd[0]); return 0; }
-    char result[64];
+    if (pid < 0) { close(pipefd[0]); return -1; }
     size_t used = 0;
-    while (used < sizeof result) {
+    while (used < cap) {
         struct pollfd input = { .fd = pipefd[0], .events = POLLIN };
         int64_t now = millis();
-        if (now < start || now - start >= 15000) break;
-        int ready = poll(&input, 1, (int)(15000 - (now - start)));
+        if (now < start || now - start >= timeout) break;
+        int ready = poll(&input, 1, (int)(timeout - (now - start)));
         if (ready < 0 && errno == EINTR) continue;
         if (ready <= 0) break;
-        ssize_t got = read(pipefd[0], result + used, sizeof result - used);
+        ssize_t got = read(pipefd[0], result + used, cap - used);
         if (got < 0 && errno == EINTR) continue;
-        if (got < 0) { used = sizeof result; break; }
+        if (got < 0) { used = cap; break; }
         if (!got) goto finished;
         used += (size_t)got;
     }
-    // More than one short response or a deadline failure is a refusal.
+    // Overflow or a deadline failure is a refusal.
     // Stop only our child and descendants in its private process group.
     kill(-pid, SIGKILL);
     kill(pid, SIGKILL);
     close(pipefd[0]);
     while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
-    return 0;
+    return -1;
 finished:
     close(pipefd[0]);
     int status;
     for (;;) {
         pid_t rc = waitpid(pid, &status, WNOHANG);
         if (rc == pid) break;
-        if (rc < 0 && errno != EINTR) return 0;
+        if (rc < 0 && errno != EINTR) return -1;
         int64_t now = millis();
-        if (now < start || now - start >= 15000) {
+        if (now < start || now - start >= timeout) {
             kill(pid, SIGKILL);
             while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
-            return 0;
+            return -1;
         }
         usleep(1000);
     }
-    return WIFEXITED(status) && (WEXITSTATUS(status) == 0 || (*expected && WEXITSTATUS(status) == 1)) &&
+    *length = used;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static int probe(char *const argv[], const char *expected) {
+    char result[64];
+    size_t used = 0;
+    int status = capture(argv, result, sizeof result, &used, expected ? 15000 : 1000, 0);
+    if (!expected) return status == 1 && used == 0;
+    // lsof +D may exit 1 if some files are not open. Require our own PID.
+    return (status == 0 || (*expected && status == 1)) &&
         used == strlen(expected) && !memcmp(result, expected, used);
+}
+
+struct cwd_entry { pid_t pid, parent; int shell, inside; };
+
+// Parse only cwd records. Ignore Sweep and its uninterrupted chain of
+// launching shells, never sibling shells or non-shell ancestors.
+static int cwd_clear(char *data, const char *path) {
+    struct cwd_entry rows[8192];
+    size_t count = 0, len = strlen(path);
+    int seen = 0;
+    char *rest = data;
+    while (*rest) {
+        if (count == sizeof rows / sizeof *rows) return 0;
+        char *pid = strsep(&rest, "\n");
+        // Process fields are tagged, not ordered. Older lsof versions
+        // also emit an f field even when it was not requested.
+        char *parent = NULL, *cmd = NULL;
+        for (int i = 0; i < 2; i++) {
+            char *field = strsep(&rest, "\n");
+            if (!field || !*field || !field[1]) return 0;
+            if (*field == 'R' && !parent) parent = field;
+            else if (*field == 'c' && !cmd) cmd = field;
+            else return 0;
+        }
+        char *cwd = strsep(&rest, "\n");
+        if (cwd && !strcmp(cwd, "fcwd")) cwd = strsep(&rest, "\n");
+        if (!rest || *pid != 'p' || *cwd != 'n' || cwd[1] != '/') return 0;
+        char *end;
+        long id = strtol(pid+1, &end, 10);
+        if (*end || id <= 0 || id > INT_MAX) return 0;
+        long ppid = strtol(parent+1, &end, 10);
+        if (*end || !parent[1] || ppid < 0 || ppid > INT_MAX) return 0;
+        int shell = 0;
+        const char *names[] = {"bash","zsh","sh","dash","ksh","fish","tcsh","csh"};
+        for (size_t j = 0; j < sizeof names / sizeof *names; j++)
+            if (!strcmp(cmd + 1, names[j])) shell = 1;
+        if (id == getpid()) { seen = 1; continue; }
+        ++cwd;
+        rows[count++] = (struct cwd_entry){(pid_t)id, (pid_t)ppid, shell,
+            !strncmp(cwd, path, len) && (!cwd[len] || cwd[len] == '/')};
+    }
+    pid_t ancestor = getppid();
+    for (int depth = 0; depth < 64 && ancestor > 1; depth++) {
+        size_t i = 0;
+        while (i < count && rows[i].pid != ancestor) i++;
+        if (i == count || !rows[i].shell) break;
+        rows[i].inside = 0;
+        ancestor = rows[i].parent;
+    }
+    for (size_t i = 0; i < count; i++) if (rows[i].inside) return 0;
+    return seen;
+}
+
+static int project_idle(char *path, char *user) {
+    char actual[PATH_MAX], encoded[4 * PATH_MAX];
+    if (!realpath(path, actual)) return 0;
+    // lsof escapes non-ASCII bytes and backslashes in the C locale.
+    char *out = encoded;
+    for (unsigned char *p = (unsigned char *)actual; *p; ++p) {
+        if (*p < 32 || *p == 127) return 0;
+        if (*p >= 128) out += snprintf(out, 5, "\\x%02x", *p);
+        else { if (*p == '\\') *out++ = '\\'; *out++ = *p; }
+    }
+    *out = 0;
+#ifdef __APPLE__
+    char *program = "/usr/sbin/lsof";
+#else
+    char *program = "/usr/bin/lsof";
+#endif
+    char *argv[] = {program, "-nP", "-a", "-u", user, "-d", "cwd", "-FpcRn", NULL};
+    size_t cap = 2 * 1024 * 1024, n = 0;
+    char *data = malloc(cap);
+    if (!data) return 0;
+    int ok = capture(argv, data, cap, &n, 3000, 1) == 0 && n && !memchr(data, 0, n);
+    data[n] = 0;
+    if (ok) ok = cwd_clear(data, encoded);
+    free(data);
+    return ok;
+}
+
+// pgrep emits only PIDs. Never collect command lines, read the environment
+// of another process or pass project names through a shell.
+static char *pattern_path(char *dst, const char *path) {
+    for (; *path; path++) {
+        if (strchr(".^$*+?()[]{}|\\", *path)) *dst++ = '\\';
+        *dst++ = *path;
+    }
+    return dst;
+}
+
+int32_t sweep_q_runtime_idle(const uint8_t *raw, size_t n, int32_t project) {
+    if (!geteuid() || geteuid() != getuid() || n < 2 || n >= PATH_MAX || raw[0] != '/') return 0;
+    for (size_t i = 0; i < n; i++) if (raw[i] < 32 || raw[i] == 127) return 0;
+    char path[PATH_MAX], pattern[6 * PATH_MAX + 64], user[32];
+    memcpy(path, raw, n);
+    path[n] = 0;
+    const char *name = path;
+#ifdef __APPLE__
+    // An unanchored /var/... also matches its /private/var/... spelling.
+    if (!strncasecmp(path, "/private/var/", 13) || !strncasecmp(path, "/private/tmp/", 13) ||
+        !strncasecmp(path, "/private/etc/", 13)) name += 8;
+#endif
+    pattern[0] = '(';
+    char *end = pattern_path(pattern + 1, name);
+#ifdef __APPLE__
+    // Command-line and directory names may differ in Unicode composition.
+    int ascii = 1;
+    for (size_t i = 0; i < n; i++) if (raw[i] >= 128) ascii = 0;
+    if (!ascii) {
+        CFMutableStringRef text = CFStringCreateMutable(NULL, 0);
+        if (!text) return 0;
+        CFStringAppendCString(text, name, kCFStringEncodingUTF8);
+        char form[PATH_MAX];
+        for (int i = 0; i < 2; i++) {
+            CFStringNormalize(text, i ? kCFStringNormalizationFormC : kCFStringNormalizationFormD);
+            if (!CFStringGetCString(text, form, sizeof form, kCFStringEncodingUTF8) || !form[0]) {
+                CFRelease(text);
+                return 0;
+            }
+            if (strcmp(form, name)) {
+                *end++ = '|';
+                end = pattern_path(end, form);
+            }
+        }
+        CFRelease(text);
+    }
+#endif
+    strcpy(end, ")([^[:alnum:]._-]|$)");
+    snprintf(user, sizeof user, "%lu", (unsigned long)geteuid());
+    char *argv[] = {"/usr/bin/pgrep", "-if", "-u", user, pattern, NULL};
+    return (!project || project_idle(path, user)) && probe(argv, NULL);
 }
 
 int32_t sweep_q_idle(const uint8_t *path, size_t n) {
