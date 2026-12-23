@@ -82,20 +82,38 @@ def check(root):
     assert report(dev, "analyze") == sizes
     output = subprocess.check_output([BIN, "analyse", "--json", dev, dev / "web"])
     parent, child = map(json.loads, output.splitlines())
-    assert parent["total_size"] == sum(sizes.values()) and child["total_size"] == sizes[dev / "web"]
+    # Mole charges a hardlinked file once. Existing Sweep totals count both names.
+    assert parent["bytes"] == sum(sizes.values())
+    assert parent["total_size"] == parent["bytes"] - sizes[dev / "copy"]
+    assert child["total_size"] == sizes[dev / "web"]
+    assert next(e for e in child["entries"] if e["name"] == "node_modules")["cleanable"]
     chosen = json.loads(subprocess.check_output([BIN, "analyze", "--json", "missing", "."], cwd=dev,
                                                 env=dict(HOME=str(root), MO_ANALYZE_PATH="web")))
     assert chosen["path"] == str(dev / "web") and not chosen["overview"]
-    mixed = subprocess.run([BIN, "analyze", "--json", "missing", "web"], cwd=dev,
+    mixed = subprocess.run([BIN, "analyze", "--json", "missing", "note", "web"], cwd=dev,
                            env=dict(HOME=str(root)), capture_output=True)
-    error, valid = map(json.loads, mixed.stdout.splitlines())
-    assert mixed.returncode == 1 and error["error"] and valid["path"] == str(dev / "web")
+    error, regular, valid = map(json.loads, mixed.stdout.splitlines())
+    assert mixed.returncode == 1 and not mixed.stderr and valid["path"] == str(dev / "web")
+    assert error == {"path": str(dev / "missing"), "error": f"stat {dev / 'missing'}: no such file or directory"}
+    assert regular == {"path": str(dev / "note"), "error": f"open {dev / 'note'}: not a directory"}
+    single = subprocess.run([BIN, "analyze", "--json", dev / "missing"], capture_output=True)
+    assert single.returncode == 1 and not single.stdout and single.stderr.startswith(b"failed to scan directory:")
     assert child["path"] == str(dev / "web") and child["total_files"] > 0
     assert any(e["name"] == "web" and e["is_dir"] for e in parent["entries"])
     for args in (["clean", dev, "--apply"], ["scan", dev, "--delete"], ["scan", dev / "link"],
                  ["analyze", dev / "loop/web"], ["scan", dev / "missing"]):
         assert subprocess.run([BIN, *args], capture_output=True).returncode != 0, args
     assert snapshot(root) == before
+
+    # Same fixture shape as Mole's JSON analyzer metadata and large-file cases.
+    archive = root / "analysis/old.bin"
+    put(archive, b"x" * (2 << 20))
+    os.utime(archive, (1700000000, 1700000100))
+    put(archive.parent / "code.JS", b"x" * (1 << 20))
+    put(archive.parent / "nested/second.bin", b"y" * (1 << 20))
+    result = json.loads(subprocess.check_output([BIN, "analyze", archive.parent, "--json"]))
+    assert [f["name"] for f in result["large_files"]] == ["old.bin", "second.bin"]
+    assert next(e for e in result["entries"] if e["name"] == "old.bin")["last_access"] == "2023-11-14T22:13:20Z"
 
     # A lossy argv conversion would silently scan the wrong directory.
     replacement = root / "\ufffd"
@@ -181,9 +199,41 @@ def slim(root):
     assert snapshot(folder) == before
 
 
+def compare_analyzer(reference, home):
+    """Run the pinned Darwin analyzer and Sweep on the same JSONL targets."""
+    root = home / "project with spaces"
+    put(root / "notes", b"sample")
+    put(root / "sources/data", os.urandom(2 << 20))
+    missing = home / "missing"
+    before = snapshot(root)
+
+    def scan(command):
+        proc = subprocess.run([*command, "--json", root, missing, root / "sources"],
+                              env=dict(HOME=str(home), PATH="/usr/bin:/bin"),
+                              capture_output=True, timeout=30)
+        assert proc.returncode == 1, (command, proc.stderr)
+        first, error, last = map(json.loads, proc.stdout.splitlines())
+        assert error["path"] == str(missing) and error["error"], error
+        assert snapshot(root) == before and not missing.exists()
+        # Ignore timings, optional fields and enumeration order.
+        return [(row["path"], row["overview"], row["scan_status"], row["total_size"],
+                 row["total_files"], sorted((e["path"], e["is_dir"], e["size"], e["scan_status"])
+                                            for e in row["entries"]),
+                 sorted((f["path"], f["size"]) for f in row["large_files"]))
+                for row in (first, last)]
+
+    expected = scan([reference])
+    actual = scan([BIN, "analyze"])
+    assert actual == expected, (actual, expected)
+    print("Mole and Sweep agree on analyzer paths, sizes, counts, large files and mixed errors")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         physical = Path(tmp).resolve()
+        if len(sys.argv) > 1:
+            compare_analyzer(Path(sys.argv[1]).resolve(), physical)
+            sys.exit(0)
         if str(physical).startswith(("/private/var/", "/private/tmp/")):
             alias = Path(str(physical)[len("/private"):])
             assert report(alias) == {}

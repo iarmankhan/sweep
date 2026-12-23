@@ -2,12 +2,16 @@
 namespace sweep
 
 @derive(std.Json)
-priv struct Entry { name: str, path: str, size: u64, is_dir: bool, scan_status: str, insight: bool = false }
+priv struct Entry { name: str, path: str, size: u64, is_dir: bool, scan_status: str, insight: bool = false,
+    cleanable: bool = false, last_access: str = "" }
+
+@derive(std.Json)
+priv struct FileEntry { name: str, path: str, size: u64 }
 
 @derive(std.Json)
 priv struct Analysis {
     path: str, overview: bool, entries: Vec<Entry>, total_size: u64, total_files: u64,
-    duration_ms: u64, scan_status: str,
+    duration_ms: u64, scan_status: str, large_files: Vec<FileEntry> = [],
     // Preserve the original Sweep report fields for existing scripts.
     mode: str, bytes: u64, items: Vec<Item>, errors: u64,
 }
@@ -20,9 +24,11 @@ priv fn basename(path: str) -> str {
 @derive(std.Json)
 priv struct ScanFailure { path: str, error: str }
 
-priv struct Overview {
+priv struct AnalysisScan {
     home: str, deadline: u64, remaining: u64 = 1000000,
-    insights: Vec<Entry> = [],
+    entries: Vec<Entry> = [],
+    explicit: bool = false, measured: u64 = 0,
+    seen: Set<str> = Set.new<str>(), large: Vec<FileEntry> = [],
 }
 
 priv fn insight_name(relative: str) -> str {
@@ -54,49 +60,136 @@ priv fn overview_skip(home: str, path: str, name: str) -> bool {
     false
 }
 
+// These are display hints from Mole's analyzer. They do not authorize a move.
+priv fn cleanable_entry(dir: u64, path: str, name: str) -> bool needs { Directory } {
+    for excluded in ["/Library/Caches/", "/Library/Logs/", "/Library/Saved Application State/", "/.Trash/", "/Library/DiagnosticReports/"] {
+        if path.contains(excluded) { return false }
+    }
+    match name {
+        "node_modules" | "bower_components" | ".yarn" | ".pnpm-store" | "venv" | ".venv" | "virtualenv" |
+        "__pycache__" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache" | ".tox" | ".eggs" | "htmlcov" |
+        ".ipynb_checkpoints" | "vendor" | ".bundle" | ".gradle" | "out" | "build" | "dist" | "target" |
+        ".next" | ".nuxt" | ".output" | ".parcel-cache" | ".turbo" | ".vite" | ".nx" | "coverage" |
+        ".coverage" | ".nyc_output" | ".angular" | ".svelte-kit" | ".astro" | ".docusaurus" | "DerivedData" |
+        "Pods" | ".build" | "Carthage" | ".dart_tool" | ".terraform" => { return true },
+        _ => {},
+    }
+    let fd = Directory.slim_open(dir, "CACHEDIR.TAG")
+    if fd < 0 { return false }
+    defer Directory.slim_close(fd)
+    let buf = std.bytes.Bytes.zeroed(1024)
+    let n = Directory.slim_read(fd, 0, mut buf.slice_mut(0, 1024))
+    if n <= 0 { return false }
+    let text = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch { std.Malformed { .. } => { return false }, }
+    text.starts_with("Signature: 8a477f597d28d172789f06886806bc55") &&
+        (text.contains("created by cargo") || text.contains("Swift Package Manager"))
+}
+
+priv fn access_time(seconds: u64) -> str {
+    if seconds > 9223372036 { return "" }
+    std.time.format_rfc3339(std.time.Timestamp { ns: seconds.to_i64() * 1000000000 })
+}
+
+priv fn record_large(path: str, name: str, size: u64, mut files: Vec<FileEntry>) {
+    if size < 1048576 || (files.len() == 20 && files[19].size > size) { return }
+    for extension in [".go", ".js", ".ts", ".tsx", ".jsx", ".json", ".md", ".txt", ".yml", ".yaml", ".xml",
+        ".html", ".css", ".scss", ".sass", ".less", ".py", ".rb", ".java", ".kt", ".rs", ".swift", ".m",
+        ".mm", ".c", ".cpp", ".h", ".hpp", ".cs", ".sql", ".db", ".lock", ".gradle", ".mjs", ".cjs",
+        ".coffee", ".dart", ".svelte", ".vue", ".nim", ".hx"] {
+        if suffix_matches(name, extension) { return }
+    }
+    files.push(FileEntry { name: name.clone(), path: join(path, name), size: size })
+    files.sort_by { (a: FileEntry, b: FileEntry) -> Ordering => if a.size == b.size { a.path.cmp(b.path) } else { b.size.cmp(a.size) } }
+    if files.len() > 20 { let _ = files.pop() ?? { return } }
+}
+
+priv fn skip_analysis_dir(path: str, name: str) -> bool {
+    match name {
+        "nfs" | "PHD" | "Permissions" | "OrbStack" | "Colima" | "VMware Fusion" | "VirtualBox VMs" |
+        "Rancher Desktop" | ".lima" | ".colima" | ".orbstack" => true,
+        "dev" | "tmp" | "private" | "cores" | "net" | "home" | "System" | "sbin" | "bin" | "etc" |
+        "var" | "Volumes" | "Network" | ".vol" | ".Spotlight-V100" | ".fseventsd" |
+        ".DocumentRevisions-V100" | ".TemporaryItems" | ".MobileBackups" => path == "/",
+        _ => false,
+    }
+}
+
 // The overview only descends into local trees on the same device. Measure
 // nested insight rows during that walk, without counting their bytes twice.
-priv fn overview_walk(dir: u64, path: str, device: u64, depth: u64, mut scan: Overview, mut report: Report) -> u64 needs { Directory } {
+priv fn analysis_walk(dir: u64, path: str, device: u64, depth: u64, mut scan: AnalysisScan, mut report: Report) -> u64 needs { Directory } {
     let buf = std.bytes.Bytes.zeroed(1024)
-    let meta: Vec<u64> = [0,0]
+    let meta: Vec<u64> = [0,0,0,0,0,0,0,0,0]
+    let fields = if scan.explicit { 9u64 } else { 2u64 }
     let total = 0u64
     loop {
-        if scan.remaining == 0 || Directory.clock_ms() >= scan.deadline {
+        if !scan.explicit && (scan.remaining == 0 || Directory.clock_ms() >= scan.deadline) {
             report.errors += 1
             break
         }
-        let n = Directory.next(dir, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, 2))
+        let n = Directory.next(dir, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, fields))
         if n == 0 { break }
-        scan.remaining -= 1
+        if !scan.explicit { scan.remaining -= 1 }
         if n < 0 { report.errors += 1; if n == -2 { break }; continue }
         if meta[0] == 0 { continue }
         let name = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
             std.Malformed { .. } => { report.errors += 1; continue },
         }
+        // Keep logical Sweep sizes separate from Mole’s allocated, deduplicated bytes.
+        let before = scan.measured
+        let errors = report.errors
+        let cleanable = false
         let size = meta[1]
         if meta[0] == 2 {
-            if (path == scan.home && name == "Library") || overview_skip(scan.home, path, name) { continue }
+            if scan.explicit && skip_analysis_dir(path, name) { continue }
+            if !scan.explicit && ((path == scan.home && name == "Library") || overview_skip(scan.home, path, name)) { continue }
             if depth >= 128 { report.errors += 1; continue }
             let child = Directory.open(dir, name)
-            if child == 0 { report.errors += 1; continue }
+            if child == 0 {
+                report.errors += 1
+                if scan.explicit && depth == 0 {
+                    scan.entries.push(Entry { name: name.clone(), path: join(path, name), size: 0,
+                        is_dir: true, scan_status: "unavailable" })
+                }
+                continue
+            }
             defer Directory.close(child)
             let child_device = Directory.device(child)
             if child_device == 0 { report.errors += 1; continue }
-            if child_device != device { continue }
+            if child_device != device {
+                if scan.explicit && depth == 0 {
+                    scan.entries.push(Entry { name: name.clone(), path: join(path, name), size: 0,
+                        is_dir: true, scan_status: "complete" })
+                }
+                continue
+            }
             let target = join(path, name)
-            let errors = report.errors
-            size = overview_walk(child, target, device, depth+1, mut scan, mut report)
-            if report.mode == "analyze" && size > 0 && target.starts_with(join(scan.home, "")) {
+            if scan.explicit && depth == 0 { cleanable = cleanable_entry(child, target, name) }
+            size = analysis_walk(child, target, device, depth+1, mut scan, mut report)
+            if !scan.explicit && report.mode == "analyze" && size > 0 && target.starts_with(join(scan.home, "")) {
                 let title = insight_name(target[scan.home.len()+1..])
                 if !title.is_empty() {
-                    scan.insights.push(Entry { name: title, path: target.clone(), size: size, is_dir: true, insight: true,
+                    scan.entries.push(Entry { name: title, path: target.clone(), size: size, is_dir: true, insight: true,
                         scan_status: if errors == report.errors { "complete" } else { "partial" } })
                 }
             }
-        } else { report.files += 1 }
+        } else {
+            report.files += 1
+            if scan.explicit && (meta[6] <= 1 || scan.seen.insert("${meta[8]}:${meta[7]}")) {
+                let actual = if meta[5] < size { meta[5] } else { size }
+                if scan.measured > 18446744073709551615u64 - actual { report.errors += 1; break }
+                scan.measured += actual
+                record_large(path, name, actual, mut scan.large)
+            }
+        }
         if total > 18446744073709551615u64 - size { report.errors += 1; break }
-        if depth == 0 && report.mode == "browse" {
-            report.items.push(Item { path: join(path, name), bytes: size, is_dir: meta[0] == 2 })
+        if depth == 0 && (scan.explicit || report.mode == "browse") {
+            let partial = errors != report.errors
+            report.items.push(Item { path: join(path, name), bytes: size, is_dir: meta[0] == 2, partial: partial })
+            if scan.explicit {
+                scan.entries.push(Entry { name: name.clone(), path: join(path, name), size: scan.measured - before,
+                    is_dir: meta[0] == 2, scan_status: if partial { "partial" } else { "complete" },
+                    cleanable: cleanable && !partial, last_access: if meta[0] == 1 { access_time(meta[4]) } else { "" } })
+            }
         }
         total += size
     }
@@ -115,8 +208,8 @@ priv fn overview_browse(base: str, top: Report) -> u8 needs { Directory, std.sys
             defer Directory.close(dir)
             let device = Directory.device(dir)
             if device == 0 || Directory.local(dir) != 1 { return refuse("cannot verify a local volume") }
-            let scan = Overview { home: base.clone(), deadline: Directory.clock_ms()+15000 }
-            report.bytes = overview_walk(dir, path, device, 0, mut scan, mut report)
+            let scan = AnalysisScan { home: base.clone(), deadline: Directory.clock_ms()+15000 }
+            report.bytes = analysis_walk(dir, path, device, 0, mut scan, mut report)
             rank(mut report)
         }
         output(report, false, true)?
@@ -142,7 +235,7 @@ priv fn overview_name(path: str, home: str) -> str {
 priv fn analyze_overview(json: bool, debug: bool) -> u8 needs { Directory, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     let .Some(base) = home_path() else { return usage_error("invalid HOME") }
     let start = Directory.clock_ms()
-    let scan = Overview { home: base.clone(), deadline: start + 15000 }
+    let scan = AnalysisScan { home: base.clone(), deadline: start + 15000 }
     let report = Report { mode: "analyze" }
     let paths: Vec<str> = [base.clone(), join(base, "Library")]
     if std.os.macos() {
@@ -162,14 +255,14 @@ priv fn analyze_overview(json: bool, debug: bool) -> u8 needs { Directory, std.s
         let device = Directory.device(dir)
         if device == 0 || Directory.local(dir) != 1 { problem(path, mut report); continue }
         let errors = report.errors
-        let size = overview_walk(dir, path, device, 0, mut scan, mut report)
+        let size = analysis_walk(dir, path, device, 0, mut scan, mut report)
         if size == 0 && errors == report.errors { continue }
         if size > 18446744073709551615u64 - report.bytes { problem(path, mut report); continue }
         report.bytes += size
         report.items.push(Item { path: path.clone(), is_dir: true, bytes: size, partial: errors != report.errors })
     }
     rank(mut report)
-    let entries = scan.insights
+    let entries = scan.entries
     for item in report.items {
         entries.push(Entry { name: overview_name(item.path, base), path: item.path.clone(), size: item.bytes,
             is_dir: true, scan_status: if item.partial { "partial" } else { "complete" } })
@@ -193,6 +286,17 @@ priv fn analyze_overview(json: bool, debug: bool) -> u8 needs { Directory, std.s
     if report.errors == 0 { 0 } else { 1 }
 }
 
+priv fn target_error(raw: str, root: str) -> str needs { Directory } {
+    if Directory.probe(raw) == 0 { return "stat ${root}: no such file or directory" }
+    let leaf = basename(root)
+    let parent = Directory.open(0, root[..root.len()-leaf.len()])
+    if parent != 0 {
+        defer Directory.close(parent)
+        if Directory.file(parent, leaf) == 1 { return "open ${root}: not a directory" }
+    }
+    "open ${root}: inaccessible or unsafe directory"
+}
+
 priv fn analyze(words: Vec<str>, json: bool, debug: bool) -> u8 needs { Directory, std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     let override = if std.os.env_bytes("MO_ANALYZE_PATH") is .Some(bytes) {
         try { bytes.to_str()? } catch { std.Malformed { .. } => { return usage_error("invalid MO_ANALYZE_PATH") }, }
@@ -204,27 +308,33 @@ priv fn analyze(words: Vec<str>, json: bool, debug: bool) -> u8 needs { Director
     let code: u8 = 0
     for raw in roots {
         let root = std.path.normalize(if raw.starts_with("/") { raw.clone() } else { join(std.sys.Fs.resolve(".")?, raw) })
-        if Directory.probe(raw) != 1 {
-            if !json || roots.len() == 1 { return refuse("cannot scan ${terminal_path(root)}") }
-            let failure = ScanFailure { path: root.clone(), error: "cannot open directory" }
+        let dir = Directory.open(0, raw)
+        if dir == 0 {
+            let error = target_error(raw, root)
+            if !json || roots.len() == 1 {
+                std.sys.Stdio.eprintln("failed to scan directory: ${terminal_path(error)}")
+                return 1
+            }
+            let failure = ScanFailure { path: root.clone(), error: error.clone() }
             std.sys.Stdio.write_out("${std.json.encode(failure)}\n")?
             code = 1
             continue
         }
+        defer Directory.close(dir)
         if debug { std.sys.Stdio.eprintln("sweep: checking ${terminal_path(root)}") }
         let start = Directory.clock_ms()
-        let result = collect(root, "analyze", Task.Analyze)
+        let result = Report { mode: "analyze" }
+        let scan = AnalysisScan { home: "", deadline: 0, explicit: true }
+        let device = Directory.device(dir)
+        if device == 0 { result.errors += 1 }
+        else { result.bytes = analysis_walk(dir, root, device, 0, mut scan, mut result) }
         rank(mut result)
         if result.errors != 0 { code = 1 }
         if !json { output(result, false, false)?; continue }
-        let entries: Vec<Entry> = []
-        for item in result.items {
-            entries.push(Entry { name: basename(item.path), path: item.path.clone(), size: item.bytes,
-                is_dir: item.is_dir, scan_status: if item.partial { "partial" } else { "complete" } })
-        }
-        let state = if result.errors == 0 { "complete" } else if entries.is_empty() { "unavailable" } else { "partial" }
-        let record = Analysis { path: root.clone(), overview: false, entries: move entries, total_size: result.bytes,
-            total_files: result.files, duration_ms: Directory.clock_ms() - start, scan_status: state,
+        scan.entries.sort_by { (a: Entry, b: Entry) -> Ordering => if a.size == b.size { a.path.cmp(b.path) } else { b.size.cmp(a.size) } }
+        let state = if result.errors == 0 { "complete" } else if scan.entries.is_empty() { "unavailable" } else { "partial" }
+        let record = Analysis { path: root.clone(), overview: false, entries: move scan.entries, total_size: scan.measured,
+            total_files: result.files, duration_ms: Directory.clock_ms() - start, scan_status: state, large_files: move scan.large,
             mode: "analyze", bytes: result.bytes, errors: result.errors, items: move result.items }
         std.sys.Stdio.write_out("${std.json.encode(record)}\n")?
     }

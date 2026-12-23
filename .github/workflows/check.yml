@@ -63,6 +63,11 @@ jobs:
           persist-credentials: false
       - name: Run upstream CLI tests against Sweep
         run: PATH="$PWD/bats/bin:$PATH" scripts/verify-mole.sh reference
+      - name: Compare analyzer JSON against the pinned Mole binary
+        if: runner.os == 'macOS'
+        run: |
+          (cd reference && go build -mod=readonly -o "$RUNNER_TEMP/analyze-go" ./cmd/analyze)
+          python3 verify.py "$RUNNER_TEMP/analyze-go"
       - name: Compare paths with upstream and record timings
         run: python3 benchmark.py --mole reference > samples.csv
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

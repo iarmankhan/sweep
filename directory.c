@@ -92,6 +92,11 @@ int64_t sweep_next(uint64_t dir, uint8_t *name, size_t cap, uint64_t *meta, size
         memcpy(name, s, n);
         if (count >= 3) meta[2] = inactive(st.st_mtime);
         if (count >= 4) meta[3] = st.st_mtime > 0 && time(NULL) - st.st_mtime >= 2592000;
+        if (count >= 5) meta[4] = st.st_atime > 0 ? (uint64_t)st.st_atime : 0;
+        if (count >= 6) meta[5] = st.st_blocks > 0 ? (uint64_t)st.st_blocks * 512 : 0;
+        if (count >= 7) meta[6] = st.st_nlink;
+        if (count >= 8) meta[7] = st.st_ino;
+        if (count >= 9) meta[8] = st.st_dev;
         meta[0] = S_ISREG(st.st_mode) ? 1 : S_ISDIR(st.st_mode) ? 2 : 0;
         meta[1] = S_ISREG(st.st_mode) && st.st_size > 0 ? (uint64_t)st.st_size : 0;
         return (int64_t)n;
