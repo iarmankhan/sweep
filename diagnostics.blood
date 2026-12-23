@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+// CPU values are tenths of a percent. Keep only the three known families,
+// never raw process names in reports or in the second sampling interval.
+priv fn add_family_cpu(name: str, tenths: u64, mut totals: Vec<u64>) {
+    let lower = folded(name)
+    if lower.contains("cloudshell") || lower.contains("alientsafe") || lower.contains("aliedr") {
+        totals[0] += tenths
+    } else if lower == "syspolicyd" {
+        totals[1] += tenths
+    } else if lower == "mds" || lower.contains("mdworker") || lower.contains("mds_stores") || lower.contains("mdbulkimport") {
+        totals[2] += tenths
+    }
+}
+
+priv fn family_sample() -> Option<Vec<u64>> needs { Directory } {
+    let data: Vec<u64> = []
+    for _ in 0..20480 { data.push(0) }
+    let text = std.bytes.Bytes.zeroed(131072)
+    let count = Directory.processes(mut data.items.slice_mut(0, 20480), mut text.slice_mut(0, 131072))
+    if count <= 0 { return .None }
+    let totals: Vec<u64> = [0,0,0]
+    for i in 0..count.to_u64() {
+        let cpu = data[i*5+3]
+        if cpu > 0 { add_family_cpu(sample_text(text, i*32, 32), cpu, mut totals) }
+    }
+    .Some(move totals)
+}
+
+priv fn sustained_cpu(first: Vec<u64>, second: Vec<u64>) -> str {
+    let names = ["CloudShell / AliEntSafe", "syspolicyd", "Spotlight indexing"]
+    let advice = [
+        "Check enterprise agent policies with your administrator.",
+        "Gatekeeper is assessing code signatures.",
+        "Metadata indexing or import work is consuming CPU.",
+    ]
+    let primary = 0u64
+    let peak = 0u64
+    let averages: Vec<u64> = [0,0,0]
+    for i in 0..3 {
+        if first[i] < 250 || second[i] < 250 { continue }
+        let avg = (first[i] + second[i] + 1) / 2
+        averages[i] = avg
+        if avg > peak { primary = i; peak = avg }
+    }
+    if peak == 0 { return "" }
+    let result = "  Likely bottleneck: ${names[primary]} · ~${peak/10}.${peak%10}% CPU\n  ${advice[primary]}\n"
+    for i in 0..3 {
+        let avg = averages[i]
+        if avg > 0 && i != primary {
+            result.push("  Additional sustained pressure: ${names[i]} · ~${avg/10}.${avg%10}% CPU\n")
+        }
+    }
+    result
+}
+
+priv fn resource_warnings(level: u64, available: f64, used: f64, free: u64) -> str {
+    let result = ""
+    // macOS may keep swap allocated long after pressure subsides.
+    if level == 2 || level == 4 || available < 15.0 { result.push("  Memory is tight\n") }
+    if used >= 90.0 && free < 30000000000 { result.push("  Disk almost full · ${display_size(free)} available\n") }
+    result
+}
+
+priv fn optimize_diagnostics(base: str) needs { Directory, std.sys.Stdio } fails { std.sys.IoError } {
+    let dir = Directory.open(0, base)
+    if dir == 0 { return }
+    defer Directory.close(dir)
+    let v = sample_slots()
+    let text = std.bytes.Bytes.zeroed(960)
+    let sizes: Vec<u64> = [0,0]
+    if Directory.metrics(mut v.items.slice_mut(0, 1064), mut text.slice_mut(0, 960)) != 0 ||
+       Directory.space(dir, mut sizes.items.slice_mut(0, 2)) != 0 { return }
+    let disk = delta(sizes[0], sizes[1])
+    let swap = if v[20] == 0 { "" } else { " | ${display_size(v[19])}/${display_size(v[20])} Swap" }
+    std.sys.Stdio.write_out("System  ${display_size(delta(v[3], v[4]))}/${display_size(v[3])} RAM | ${display_size(disk)}/${display_size(sizes[0])} Disk | Uptime ${v[5]/86400}d${swap}\n")?
+    std.sys.Stdio.write_out(resource_warnings(v[22], percent(v[4], v[3]), percent(disk, sizes[0]), sizes[1]))?
+    if !std.os.macos() || Directory.login_home(base) != 1 { return }
+    let .Some(first) = family_sample() else { return }
+    // A second reading cannot produce a sustained warning if the first
+    // reading had no family at the threshold.
+    if first[0] < 250 && first[1] < 250 && first[2] < 250 { return }
+    if Directory.pause_ms(1000) != 0 { return }
+    let .Some(second) = family_sample() else { return }
+    std.sys.Stdio.write_out(sustained_cpu(first, second))?
+}
+
+test "optimize requires two sustained family readings and omits unrelated processes" {
+    let first: Vec<u64> = [0,0,0]
+    add_family_cpu("mdworker", 100, mut first)
+    add_family_cpu("mds", 150, mut first)
+    add_family_cpu("syspolicyd", 249, mut first)
+    add_family_cpu("AliEDR", 290, mut first)
+    add_family_cpu("unknown", 1000, mut first)
+    let message = sustained_cpu(first, [250,350,251])
+    assert message.starts_with("  Likely bottleneck: CloudShell / AliEntSafe · ~27.0% CPU")
+    assert message.contains("Spotlight indexing") && !message.contains("syspolicyd")
+    assert sustained_cpu(first, [249,500,0]).is_empty()
+}
+
+test "optimize honors kernel pressure and the memory and disk boundaries" {
+    assert resource_warnings(1, 15.0, 90.0, 30000000000).is_empty()
+    assert resource_warnings(1, 14.0, 89.0, 1000).contains("Memory is tight")
+    assert resource_warnings(2, 65.0, 10.0, 1000).contains("Memory is tight")
+    let critical = resource_warnings(4, 80.0, 90.0, 29999999999)
+    assert critical.contains("Memory is tight") && critical.contains("Disk almost full")
+}

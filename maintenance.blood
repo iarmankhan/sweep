@@ -62,6 +62,8 @@ priv fn finder_caches() -> Vec<str> {
 
 priv fn maintenance_plan(disk: bool) -> Vec<Action> {
     let plan: Vec<Action> = [
+        Action { key: "spotlight_index_optimize", title: "Rebuild a slow Spotlight index (may take hours, requires cached administrator access)",
+            command: ["/usr/bin/sudo", "-n", "--", "/usr/bin/mdutil", "-E", "/"] },
         Action { key: "network_optimization", title: "Flush directory service caches (requires cached administrator access)", command: ["/usr/bin/sudo", "-n", "--", "/usr/bin/dscacheutil", "-flushcache"] },
         Action { key: "cache_refresh", title: "Reset Quick Look thumbnail cache", command: ["/usr/bin/qlmanage", "-r", "cache"] },
         Action { key: "cache_refresh", title: "Reload Quick Look generators", command: ["/usr/bin/qlmanage", "-r"] },
@@ -86,6 +88,11 @@ priv fn maintenance_plan(disk: bool) -> Vec<Action> {
 
 priv fn action_state(action: Action, rules: Vec<str>, protected_paths: Vec<str>, base: str) -> str needs { Directory, std.sys.Process, std.sys.Env } {
     if disabled(rules, action.key) { return "protected" }
+    if action.key == "spotlight_index_optimize" {
+        if !std.os.macos() { return "macOS only" }
+        if !protected_paths.is_empty() { return "protected" }
+        return spotlight_state(base)
+    }
     // A service reset cannot exclude individual entries, so protecting
     // any covered path blocks the service-wide refresh as well.
     if action.key == "cache_refresh" {
@@ -224,6 +231,11 @@ priv fn inspect_preferences(dir: u64, path: str, lists: bool, depth: u64, device
 
 priv fn inspect_repairs(base: str, rules: Vec<str>, protections: Vec<str>) -> RepairScan needs { Directory } {
     let scan = RepairScan { deadline: Directory.clock_ms() + 15000 }
+    if !disabled(rules, "saved_state_cleanup") {
+        for path in orphan_review(base, protections) {
+            scan.items.push(Repair { path: path.clone(), key: "saved_state_cleanup", kind: 2 })
+        }
+    }
     if !disabled(rules, "cache_refresh") {
         let path = join(base, "Library/Caches")
         let dir = Directory.open(0, path)
@@ -268,33 +280,38 @@ priv fn repair_one(base: str, item: Repair, protections: Vec<str>) -> i32 needs 
     let .Some(review) = trash_entry(item.path, false, trash, target[0], protections) else { return -1 }
     if item.kind != review.kind { return -1 }
     let leaf = basename(item.path)
-    let parent = item.path[..item.path.len()-leaf.len()-1]
+    let parent = item.path[..item.path.len()-leaf.len()-1].clone()
     let source = Directory.open(0, parent)
     if source == 0 { return -1 }
     defer Directory.close(source)
-    if item.key != "cache_refresh" && Directory.lint_plist(source, leaf) != 1 { return -1 }
-    if answer("Move ${terminal_path(item.path)} to Trash? Type yes to move, Enter to keep > ")? != "yes" { return 0 }
+    let .Some(origin) = snapshot(source, 0) else { return -1 }
+    if item.kind == 1 && item.key != "cache_refresh" && Directory.lint_plist(source, leaf) != 1 { return -1 }
+    if item.key == "saved_state_cleanup" {
+        let id = state_identifier(leaf)
+        if id.is_empty() || Directory.app_absent(id) != 1 { return -1 }
+        if answer("Saved state may contain unsaved work. Move ${terminal_path(item.path)} to Trash? Type ${id} to move > ")? != id { return 0 }
+    } else if answer("Move ${terminal_path(item.path)} to Trash? Type yes to move, Enter to keep > ")? != "yes" { return 0 }
     let .Some(current) = optimization_rules(base) else { return -1 }
     let .Some(paths) = configured_paths(base, true) else { return -1 }
     if disabled(current, item.key) { return -1 }
     let .Some(check) = trash_entry(item.path, false, trash, target[0], paths) else { return -1 }
     if check.kind != review.kind || check.stamp != review.stamp || !pinned(trash_path, target, 1) { return -1 }
-    if item.key != "cache_refresh" && Directory.lint_plist(source, leaf) != 1 { return -1 }
-    if Quarantine.relocate(source, leaf, trash, review.destination, review.stamp) != 1 { return -1 }
+    if item.kind == 1 && item.key != "cache_refresh" && Directory.lint_plist(source, leaf) != 1 { return -1 }
+    if item.key == "saved_state_cleanup" {
+        if !orphan_review(base, paths).contains(item.path) || Directory.app_absent(state_identifier(leaf)) != 1 { return -1 }
+        let state = Directory.open(source, leaf)
+        if state == 0 { return -1 }
+        defer Directory.close(state)
+        let budget = ReviewBudget {}
+        if !same(state, review.stamp, 0) || Quarantine.idle(item.path) != 1 ||
+           !stale_state(source, leaf, 0, mut budget) || Directory.app_absent(state_identifier(leaf)) != 1 { return -1 }
+    }
+    let .Some(latest) = configured_paths(base, true) else { return -1 }
+    let .Some(latest_actions) = optimization_rules(base) else { return -1 }
+    if disabled(latest_actions, item.key) || excluded(item.path, latest) || !pinned(trash_path, target, 1) ||
+       !pinned(parent, origin, 0) || Quarantine.relocate(source, leaf, trash, review.destination, review.stamp) != 1 { return -1 }
     std.sys.Stdio.write_out("Moved to Trash as ${terminal_path(review.destination)}\n")?
     1
-}
-
-priv fn maintenance_health(base: str) needs { Directory, std.sys.Stdio } fails { std.sys.IoError } {
-    let dir = Directory.open(0, base)
-    if dir == 0 { return }
-    defer Directory.close(dir)
-    let v: Vec<u64> = [0,0,0,0,0,0,0,0,0,0,0,0,0]
-    let text = std.bytes.Bytes.zeroed(320)
-    let sizes: Vec<u64> = [0,0]
-    if Directory.metrics(mut v.items.slice_mut(0, 13), mut text.slice_mut(0, 320)) != 0 ||
-       Directory.space(dir, mut sizes.items.slice_mut(0, 2)) != 0 { return }
-    std.sys.Stdio.write_out("System  ${display_size(delta(v[3], v[4]))}/${display_size(v[3])} RAM | ${display_size(delta(sizes[0], sizes[1]))}/${display_size(sizes[0])} Disk | Uptime ${v[5]/86400}d\n")?
 }
 
 priv fn maintenance(command: str, opts: Options) -> u8 needs { std.sys.Env, std.sys.Stdio, Directory, Quarantine, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
@@ -315,23 +332,21 @@ priv fn maintenance(command: str, opts: Options) -> u8 needs { std.sys.Env, std.
     if !rules.is_empty() && rules.len() <= 3 {
         std.sys.Stdio.write_out("Active Whitelist: ${terminal_path(std.text.join(rules, ", "))}\n")?
     }
-    maintenance_health(base)?
+    optimize_diagnostics(base)?
+    let databases = database_plan(base, rules, protections)?
     let repairs = inspect_repairs(base, rules, protections)
     for repair in repairs.items {
         let title = match repair.key {
+            "saved_state_cleanup" => "Inactive saved state (may contain unsaved work)",
             "cache_refresh" => "Finder cache", "shared_file_list_repair" => "Damaged shared file list",
             _ => "Damaged preference file",
         }
         std.sys.Stdio.write_out("  [review] ${title}  ${terminal_path(repair.path)}\n")?
     }
     if repairs.incomplete { std.sys.Stdio.write_out("  [incomplete] Unverified preference files and shared lists will be kept.\n")? }
-    if !disabled(rules, "saved_state_cleanup") { show_orphan_review(orphan_review(base, protections))? }
     if std.os.macos() {
         if !disabled(rules, "launch_agents_cleanup") { inspect_agents(base, protections)? }
-        if !disabled(rules, "spotlight_index_optimize") {
-            let state = invoke(["/usr/bin/mdutil", "-s", "/"]) ?? "unavailable"
-            std.sys.Stdio.write_out("  [status] Spotlight ${terminal_path(state)}\n")?
-        }
+        if !disabled(rules, "disk_permissions_repair") { permission_audit(base)? }
     }
     let ready: Vec<u64> = []
     for i in 0..plan.len() {
@@ -345,6 +360,11 @@ priv fn maintenance(command: str, opts: Options) -> u8 needs { std.sys.Env, std.
     if Directory.terminal() == 0 { return refuse("interactive confirmation required. Use --dry-run to preview") }
     let completed = 0u64
     let failed = 0u64
+    for db in databases {
+        let result = compact_database(base, db)?
+        if result == 1 { completed += 1 }
+        else if result < 0 { failed += 1 }
+    }
     for item in repairs.items {
         let result = repair_one(base, item, protections)?
         if result == 1 { completed += 1 }
@@ -359,12 +379,51 @@ priv fn maintenance(command: str, opts: Options) -> u8 needs { std.sys.Env, std.
         let .Some(current) = optimization_rules(base) else { return refuse("cannot verify optimization rules") }
         let .Some(paths) = configured_paths(base, true) else { return refuse("cannot verify path protections") }
         if action_state(action, current, paths, base) != "ready" { continue }
+        if action.key == "spotlight_index_optimize" {
+            if Directory.spotlight_probe(1) != 1 || Directory.spotlight_probe(2) != 1 { continue }
+            let .Some(latest) = optimization_rules(base) else { return refuse("cannot verify optimization rules") }
+            let .Some(protected) = configured_paths(base, true) else { return refuse("cannot verify path protections") }
+            if disabled(latest, action.key) || !protected.is_empty() { continue }
+        }
         if opts.debug { std.sys.Stdio.eprintln("sweep: running ${action.command[0]}") }
         if invoke(action.command).is_none() {
             failed += 1
             std.sys.Stdio.eprintln("sweep: ${action.title} failed")
         } else { completed += 1 }
     }
-    std.sys.Stdio.write_out("Completed ${completed}, skipped or unchanged ${plan.len()+repairs.items.len()-completed-failed}, failed ${failed}\n")?
+    std.sys.Stdio.write_out("Completed ${completed}, skipped or unchanged ${plan.len()+repairs.items.len()+databases.len()-completed-failed}, failed ${failed}\n")?
     if failed == 0 { 0 } else { 1 }
+}
+
+priv fn permission_audit(base: str) needs { Directory, std.sys.Stdio } fails { std.sys.IoError } {
+    for path in [base.clone(), join(base, "Library"), join(base, "Library/Preferences")] {
+        let dir = Directory.open(0, path)
+        if dir == 0 {
+            if Directory.probe(path) < 0 { std.sys.Stdio.write_out("  [unavailable] Cannot inspect permissions for ${terminal_path(path)}\n")? }
+            continue
+        }
+        defer Directory.close(dir)
+        let issue = Directory.permission_issue(dir)
+        if issue < 0 { std.sys.Stdio.write_out("  [unavailable] Cannot inspect permissions for ${terminal_path(path)}\n")? }
+        if issue == 1 {
+            std.sys.Stdio.write_out("  [review] Check ownership and write permissions for ${terminal_path(path)}\n")?
+        }
+    }
+}
+
+priv fn spotlight_state(base: str) -> str needs { Directory, std.sys.Env } {
+    if Directory.login_home(base) != 1 || (std.sys.Env.var("MOLE_TEST_NO_AUTH") ?? "") == "1" { return "skipped" }
+    let state = Directory.spotlight_probe(1)
+    if state < 0 { return "unavailable" }
+    if state == 0 { return "disabled" }
+    if Directory.spotlight_probe(2) != 1 { return "on battery or unknown power" }
+    let setting = std.sys.Env.var("MOLE_OPTIMIZE_SPOTLIGHT_SLOW_SEC") ?? "3"
+    let seconds = decimal_field(setting) ?? 3
+    for attempt in 0..2 {
+        if attempt == 1 && Directory.pause_ms(1000) != 0 { return "skipped" }
+        let duration = Directory.spotlight_probe(0)
+        if duration < 0 { return "probe failed" }
+        if duration < 5000 && duration.to_u64()/1000 <= seconds { return "unchanged" }
+    }
+    "ready"
 }

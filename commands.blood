@@ -90,7 +90,7 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, Direc
         else if (command == "clean" || command == "optimize") && arg == "--whitelist" { opts.whitelist = true }
         else if command == "purge" && arg == "--paths" { opts.paths = true }
         else if command == "purge" && arg == "--include-empty" { opts.include_empty = true }
-        else if command == "uninstall" && arg == "--permanent" { opts.permanent = true }
+        else if (command == "uninstall" || command == "purge") && arg == "--permanent" { opts.permanent = true }
         else if command == "uninstall" && arg == "--keep-data" { opts.keep_data = true }
         else if command == "uninstall" && arg == "--with-data" { opts.with_data = true }
         else if command == "history" && arg == "--receipts" { opts.receipts = true }
@@ -111,6 +111,9 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, Direc
     }
     if command.is_empty() { return 0 }
     if command == "help" { return help("")? }
+    if command == "purge" && opts.permanent && (!opts.yes || opts.paths || !opts.words.is_empty() || opts.json) {
+        return usage_error("purge --permanent requires --yes and default or configured roots. Omit --json and --paths")
+    }
     if opts.permanent && opts.with_data { return usage_error("permanent removal is bundle-only. Omit --with-data") }
     if opts.with_data && (opts.keep_data || opts.list) {
         return usage_error("--with-data conflicts with --keep-data or --list")
@@ -127,7 +130,7 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, Direc
     if command == "version" {
         if count > 0 || opts.preview || opts.json { return usage_error("unexpected version argument") }
         let install = if brew_prefix().is_none() { "Manual" } else { "Homebrew" }
-        std.sys.Stdio.write_out("sweep 0.3.0-rc.6\nMole version target: 1.78.0 (partial compatibility)\nInstall: ${install}\n")?
+        std.sys.Stdio.write_out("sweep 0.3.0-rc.7\nMole version target: 1.78.0 (partial compatibility)\nInstall: ${install}\n")?
         return 0
     }
     if Directory.cwd_valid() == 0 { return refuse("Cannot access the current directory. Run cd ~ and retry") }

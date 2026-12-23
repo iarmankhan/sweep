@@ -111,6 +111,8 @@ def verify(home):
     assert row["source"] == "Homebrew" and row["uninstall_name"] == "fixture-stable", row
     [other] = invoke("--list", sibling)
     assert other["name"] == "Fíxture Beta" and other["bundle_id"] == "org.demo.fixture.beta", other
+    assert invoke("--list", app, "~/Applications/Fixture Beta.app/", app) == [row, other]
+    assert invoke("--list", apps / "Missing.app", "Fixture Beta") == [other]
     [kept] = invoke("-n", app, "--json", "--keep-data")
     assert kept["disposable"] == [str(cache)] and not kept["personal"] and kept["review_only"] == [str(data / "Caches/fixture_&_co")], kept
     [full] = invoke(app, "--with-data", "--dry-run", "--json")
@@ -129,6 +131,33 @@ def verify(home):
     subprocess.run(["git", "init", "-q", home], check=True, env=env)
     trash = home / ".Trash"
     trash.mkdir(mode=0o700)
+    # All choices must be reviewed before the first Trash move. A late
+    # cancellation or a changed identity must preserve the whole batch.
+    pair = [apps / "First.app", apps / "Second.app"]
+    for item in pair:
+        (item / "Contents").mkdir(parents=True)
+        (item / "Contents/Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": f"org.demo.{item.stem}"}))
+    batch = ("uninstall", *pair, "--keep-data")
+    begin = [(b"by number", b"1,2,1\n"), (b"Type yes", b"yes\n")]
+    interact(home, env, batch, begin + [(b"Type yes", b"\n")])
+    assert all(item.is_dir() for item in pair) and not list(trash.iterdir())
+    first_id = pair[0] / "Contents/Info.plist"
+    saved_id = first_id.read_bytes()
+
+    def change_first_id():
+        first_id.write_bytes(plistlib.dumps({"CFBundleIdentifier": "com.apple.replaced"}))
+        return b"yes\n"
+
+    interact(home, env, batch, begin + [(b"Type yes", change_first_id)], expected=1)
+    assert all(item.is_dir() for item in pair) and not list(trash.iterdir())
+    first_id.write_bytes(saved_id)
+    interact(home, env, ("uninstall", *pair, "--permanent"), begin[:1], expected=2)
+    assert all(item.is_dir() for item in pair) and not list(trash.iterdir())
+    interact(home, env, batch, begin + [(b"Type yes", b"yes\n")])
+    for item in pair:
+        assert not item.exists() and (trash / item.name / "Contents/Info.plist").is_file()
+        (trash / item.name).rename(item)
+
     prompts = [(b"by number", b"1\n"), (b"Type yes", b"yes\n")]
     protected = data / "Logs/org.demo.fixture"
     protected.mkdir(parents=True)

@@ -17,6 +17,7 @@
 
 #ifdef __APPLE__
 #include <sys/attr.h>
+#include <pwd.h>
 
 // Extended attributes are returned in forkattr order, with 4-byte alignment.
 // Check the file ID as well so a concurrent replacement cannot supply a clone
@@ -38,6 +39,21 @@ static uint64_t shared_clone(int parent, const char *name, const struct stat *st
     return result.clone_id;
 }
 #endif
+
+// Do not expand a synthetic HOME scan to the host's system directories.
+int32_t sweep_login_home(const uint8_t *home, size_t len) {
+#ifdef __APPLE__
+    uid_t uid = getuid();
+    if (!uid || uid != geteuid() || len <= 1 || home[0] != '/') return 0;
+    struct passwd *account = getpwuid(uid);
+    return account && account->pw_dir && strlen(account->pw_dir) == len &&
+           !memcmp(home, account->pw_dir, len);
+#else
+    (void)home;
+    (void)len;
+    return 0;
+#endif
+}
 
 static int inactive(time_t modified) {
     time_t now = time(NULL);
@@ -137,6 +153,17 @@ int64_t sweep_next(uint64_t dir, uint8_t *name, size_t cap, uint64_t *meta, size
         meta[1] = S_ISREG(st.st_mode) && st.st_size > 0 ? (uint64_t)st.st_size : 0;
         if (count == 10) meta[9] = st.st_uid == geteuid() && !(st.st_mode & 07022) &&
             (S_ISDIR(st.st_mode) || (S_ISREG(st.st_mode) && st.st_nlink == 1));
+        // Preserve subsecond precision when comparing installed packages
+        // with their manager's install record. Unknown times fail closed.
+        if (count == 12) {
+#ifdef __APPLE__
+            struct timespec t = st.st_mtimespec;
+#else
+            struct timespec t = st.st_mtim;
+#endif
+            meta[11] = t.tv_sec < 0 || (uint64_t)t.tv_sec > (UINT64_MAX - t.tv_nsec) / 1000000000
+                ? UINT64_MAX : (uint64_t)t.tv_sec * 1000000000 + (uint64_t)t.tv_nsec;
+        }
         if (count == 11) {
             meta[10] = 0;
             if (S_ISLNK(st.st_mode)) {

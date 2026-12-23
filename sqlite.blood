@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+priv struct Database { folder: str, name: str, path: str, stamp: Vec<u64> }
+
+priv fn database_folder(base: str, folder: str) -> u64 needs { Directory, Quarantine } {
+    let home = Directory.open(0, base)
+    if home == 0 { return 0 }
+    defer Directory.close(home)
+    let .Some(owner) = snapshot(home, 0) else { return 0 }
+    if Directory.local(home) != 1 { return 0 }
+    let library = Directory.open(home, "Library")
+    if library == 0 { return 0 }
+    defer Directory.close(library)
+    if Directory.device(library) != owner[0] || snapshot(library, 0).is_none() { return 0 }
+    let dir = Directory.open(library, folder)
+    if dir == 0 { return 0 }
+    if Directory.device(dir) != owner[0] || snapshot(dir, 0).is_none() {
+        Directory.close(dir)
+        return 0
+    }
+    dir
+}
+
+priv fn databases_idle() -> bool needs { Directory } {
+    for app in ["Mail", "Safari", "Messages"] {
+        if Directory.editor_idle(app) != 1 { return false }
+    }
+    true
+}
+
+priv fn database_plan(base: str, rules: Vec<str>, protections: Vec<str>) -> Vec<Database>
+    needs { Directory, Quarantine, std.sys.Stdio } fails { std.sys.IoError } {
+    let items: Vec<Database> = []
+    if disabled(rules, "sqlite_vacuum") { return items }
+    // Mole lists Mail's Envelope Index but its global protection policy
+    // excludes the entire Library/Mail tree before any SQLite inspection.
+    for name in ["chat.db", "History.db", "TopSites.db"] {
+        let folder = if name == "chat.db" { "Messages" } else { "Safari" }
+        let path = join(base, "Library/${folder}/${name}")
+        if excluded(path, protections) { continue }
+        let dir = database_folder(base, folder)
+        if dir == 0 { continue }
+        defer Directory.close(dir)
+        let info: Vec<u64> = [0,0,0,0,0,0,0,0,0]
+        let result = Directory.database(dir, path, mut info.items.slice_mut(0, 9), 0)
+        if result == 0 { continue }
+        let status = match result {
+            1 => {
+                let free = display_size(info[7])
+                items.push(Database { folder: folder.clone(), name: name.clone(), path: path.clone(), stamp: move info })
+                "review, ${free} in free pages"
+            },
+            2 => "already compact",
+            3 => "skipped, over 100 MiB",
+            _ => "skipped, unsafe, active journal or unsupported format",
+        }
+        std.sys.Stdio.write_out("  [${status}] SQLite ${folder}/${name}\n")?
+    }
+    if !items.is_empty() && std.os.macos() && !databases_idle() {
+        std.sys.Stdio.write_out("  [skipped] Close Mail, Safari and Messages before database optimization.\n")?
+        return []
+    }
+    items
+}
+
+priv fn compact_database(base: str, item: Database) -> i32
+    needs { Directory, Quarantine, std.sys.Stdio } fails { std.sys.IoError } {
+    if !std.os.macos() || Directory.terminal() == 0 { return -1 }
+    if answer("Compact SQLite ${item.folder}/${item.name} in place? Type yes to run, Enter to skip > ")? != "yes" { return 0 }
+    let dir = database_folder(base, item.folder)
+    if dir == 0 { return -1 }
+    defer Directory.close(dir)
+    let current: Vec<u64> = [0,0,0,0,0,0]
+    let stamp = item.stamp.clone()
+    if Quarantine.candidate(dir, item.name, item.path, 0, mut current.items.slice_mut(0, 6)) != 1 { return -1 }
+    for i in 0..6 { if current[i] != stamp[i] { return -1 } }
+    let .Some(rules) = optimization_rules(base) else { return -1 }
+    let .Some(paths) = configured_paths(base, true) else { return -1 }
+    if disabled(rules, "sqlite_vacuum") || excluded(item.path, paths) || !databases_idle() { return -1 }
+    let result = Directory.database(dir, item.path, mut stamp.items.slice_mut(0, 9), 1)
+    if result != 1 { std.sys.Stdio.eprintln("sweep: unable to verify or compact ${item.folder}/${item.name}") }
+    result
+}

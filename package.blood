@@ -1,10 +1,10 @@
 Package {
     name: "sweep"
-    version: "0.3.0-rc.6"
+    version: "0.3.0-rc.7"
     entry: "sweep.main"
     ffi: Ffi {
-        symbols: ["sweep_editor_idle", "sweep_volume_info", "sweep_lint_plist", "sweep_completion_install", "sweep_debug_log", "sweep_pam_*", "sweep_external_*", "sweep_app_*", "sweep_open", "sweep_close", "sweep_next", "sweep_file", "sweep_space", "sweep_cwd_valid", "sweep_flush_allowed", "sweep_clock_ms", "sweep_terminal", "sweep_inactive", "sweep_modified", "sweep_probe", "sweep_paths", "sweep_settings_save", "sweep_q_*", "sweep_slim_*", "sweep_menu_*", "sweep_ipv6", "sweep_proxy", "sweep_interfaces", "sweep_metrics", "sweep_pause_ms"]
-        macos: Link { frameworks: ["SystemConfiguration", "DiskArbitration", "IOKit", "CoreFoundation", "CoreServices"] }
-        common: Link { c_sources: ["editor.c", "maintenance.c", "touchid.c", "external.c", "apps.c", "directory.c", "settings.c", "quarantine.c", "menu.c", "status.c", "slim.c"] }
+        symbols: ["sweep_database", "sweep_login_home", "sweep_editor_idle", "sweep_volume_info", "sweep_spotlight_probe", "sweep_permission_issue", "sweep_agent_xml", "sweep_lint_plist", "sweep_completion_install", "sweep_debug_log", "sweep_pam_*", "sweep_external_*", "sweep_app_*", "sweep_open", "sweep_close", "sweep_next", "sweep_file", "sweep_space", "sweep_cwd_valid", "sweep_flush_allowed", "sweep_clock_ms", "sweep_terminal", "sweep_inactive", "sweep_modified", "sweep_probe", "sweep_paths", "sweep_settings_save", "sweep_q_*", "sweep_slim_*", "sweep_menu_*", "sweep_ipv6", "sweep_proxy", "sweep_interfaces", "sweep_processes", "sweep_metrics", "sweep_pause_ms"]
+        macos: Link { libs: ["sqlite3"], frameworks: ["SystemConfiguration", "DiskArbitration", "IOKit", "CoreFoundation", "CoreServices"] }
+        common: Link { c_sources: ["database.c", "editor.c", "maintenance.c", "touchid.c", "external.c", "apps.c", "directory.c", "settings.c", "quarantine.c", "menu.c", "status.c", "slim.c"] }
     }
 }

@@ -73,6 +73,15 @@ priv fn agent_clear(dir: u64, name: str, project: str, size: u64) -> bool needs 
     defer Directory.slim_close(fd)
     let bytes = std.bytes.Bytes.zeroed(size)
     if Directory.slim_read(fd, 0, mut bytes.slice_mut(0, size)) != size.to_i64() || Directory.slim_size(fd) != size.to_i64() { return false }
+    if size >= 40 && std.bytes.load_u64_be(bytes, 0) == 0x62706c6973743030 {
+        let out = std.bytes.Bytes.zeroed(65536)
+        let n = Directory.agent_xml(bytes.view_of(), mut out.slice_mut(0, 65536))
+        if n <= 0 { return false }
+        let text = try { std.text.from_utf8_slice(out.view_range(0, n.to_u64()))? } catch {
+            std.Malformed { .. } => { return false },
+        }
+        return simple_agent(text, project)
+    }
     let xml = try { bytes.to_str()? } catch { std.Malformed { .. } => { return false }, }
     simple_agent(xml, project)
 }

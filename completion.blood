@@ -17,7 +17,7 @@ priv fn completion(shell: str, install: bool, preview: bool) -> u8 needs { std.s
         "            clean) choices='--dry-run -n --external --whitelist --debug --help -h --json' ;;",
         "            analyze|analyse) choices='--json --help -h --debug' ;;",
         "            history) choices='--json --limit --help -h --receipts' ;;",
-        "            purge) choices='--paths --dry-run -n --yes --include-empty --debug --help -h --json' ;;",
+        "            purge) choices='--paths --dry-run -n --yes --include-empty --debug --help -h --json --permanent' ;;",
         "            status) choices='--json --watch --ndjson --interval --help' ;;",
         "            uninstall) choices='--list --with-data --keep-data --permanent --dry-run -n --json --help' ;;",
         "            optimize|optimise) choices='--whitelist --dry-run -n --debug --help' ;;",
@@ -68,7 +68,7 @@ priv fn completion(shell: str, install: bool, preview: bool) -> u8 needs { std.s
         "    done",
         "    case $$words[2] in",
         "        clean) _arguments '--external[Mounted volume]:directory:_files -/' '--whitelist[Edit protected paths]' '--dry-run[Preview]' '--json[JSON]' ;;",
-        "        purge) _arguments '--paths[Review roots]' '--dry-run[Preview]' '--yes[Confirm unattended cleanup of eligible artifacts]' '--include-empty[Include empty directories]' '*:root:_files -/' ;;",
+        "        purge) _arguments '--paths[Review roots]' '--dry-run[Preview]' '--yes[Confirm unattended cleanup of eligible artifacts]' '--permanent[Irreversibly remove eligible ignored outputs with --yes]' '--include-empty[Include empty directories]' '*:root:_files -/' ;;",
         "        analyze|analyse) _arguments '--json[JSON lines]' '*:path:_files -/' ;;",
         "        history) _arguments '--json[JSON]' '--limit[Maximum rows]:count:' '--receipts[Recovery receipts]' ;;",
         "        completion) _values shell bash zsh fish ;;",
@@ -133,7 +133,7 @@ priv fn fish_completion() -> Vec<str> {
     let lines: Vec<str> = ["function __fish_mole_no_subcommand", "    __fish_use_subcommand", "end"]
     for cmd in ["mole", "mo", "sweep"] {
         lines.push("complete -f -c ${cmd} -n '__fish_mole_no_subcommand' -a '${NAMES}'")
-        for group in ["clean:dry-run,external,whitelist,debug", "purge:paths,include-empty,yes,dry-run", "history:limit,json,receipts",
+        for group in ["clean:dry-run,external,whitelist,debug", "purge:paths,include-empty,yes,permanent,dry-run", "history:limit,json,receipts",
                       "analyze analyse:json", "uninstall:list,with-data,keep-data,permanent,dry-run", "status:json,interval,watch,ndjson"] {
             let pair = group.split(":")
             for flag in pair[1].split(",") {

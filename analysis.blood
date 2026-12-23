@@ -259,10 +259,7 @@ priv fn overview_name(path: str, home: str) -> str {
     "User Library"
 }
 
-priv fn analyze_overview(json: bool, debug: bool) -> u8 needs { Directory, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
-    let .Some(base) = home_path() else { return usage_error("invalid HOME") }
-    let start = Directory.clock_ms()
-    let scan = AnalysisScan { home: base.clone(), deadline: start + 15000 }
+priv fn overview_scan(base: str, debug: bool, mut scan: AnalysisScan) -> Report needs { Directory, std.sys.Stdio } {
     let report = Report { mode: "analyze" }
     let paths: Vec<str> = [base.clone(), join(base, "Library")]
     if std.os.macos() {
@@ -289,6 +286,14 @@ priv fn analyze_overview(json: bool, debug: bool) -> u8 needs { Directory, std.s
         report.items.push(Item { path: path.clone(), is_dir: true, bytes: size, partial: errors != report.errors })
     }
     rank(mut report)
+    report
+}
+
+priv fn analyze_overview(json: bool, debug: bool) -> u8 needs { Directory, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let .Some(base) = home_path() else { return usage_error("invalid HOME") }
+    let start = Directory.clock_ms()
+    let scan = AnalysisScan { home: base.clone(), deadline: start + 15000 }
+    let report = overview_scan(base, debug, mut scan)
     let entries = scan.entries
     for item in report.items {
         entries.push(Entry { name: overview_name(item.path, base), path: item.path.clone(), size: item.bytes,
@@ -303,7 +308,10 @@ priv fn analyze_overview(json: bool, debug: bool) -> u8 needs { Directory, std.s
         std.sys.Stdio.write_out("${std.json.encode_pretty(result)}\n")?
     } else {
         std.sys.Stdio.write_out("Disk overview   ${display_size(report.bytes)}   Local folders only\n")?
-        if Directory.terminal() == 1 { return overview_browse(base, report)? }
+        if Directory.terminal() == 1 {
+            if Directory.menu_screen() == 0 { return overview_browse(base, report)? }
+            return browser("", base, report)?
+        }
         for e in entries {
             let marker = if e.insight { " (included in total)" } else { "" }
             std.sys.Stdio.write_out("${display_size(e.size)}  ${e.name}${marker}  ${terminal_path(e.path)}\n")?

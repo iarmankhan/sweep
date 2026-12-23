@@ -160,6 +160,7 @@ priv fn clean_inventory(base: str, protected_paths: Vec<str>, debug: bool) -> Re
     profile_caches(join(support, "Figma/DesktopProfile"),
                    ["Cache", "Code Cache", "GPUCache", "DawnGraphiteCache", "DawnWebGPUCache"], false, keep, mut report)
     browser_caches(base, keep, mut report)
+    system_preview(base, keep, mut report)
     report.review_only = orphan_review(base, keep)
     rank(mut report)
     report

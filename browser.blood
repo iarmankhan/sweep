@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+// Keep only the navigation history. Entry lists are rebuilt on a new scan,
+// never on a cursor movement, and the highlight follows its path across sorts.
+priv struct BrowseLevel { path: str, focus: str = "" }
+priv struct BrowseView {
+    rows: Vec<u64> = [], cursor: u64 = 0, page: u64 = 1,
+    by_name: bool = false, hidden: bool = true, editing: bool = false,
+    filter: Vec<u8> = [], number: str = "", notice: str = "",
+}
+
+priv fn browse_query(view: BrowseView) -> str {
+    try { std.text.from_utf8_slice(view.filter.items.slice(0, view.filter.len()))? } catch { std.Malformed { .. } => "…", }
+}
+
+priv fn browse_rows(report: Report, focus: str, mut view: BrowseView) {
+    let query = folded(browse_query(view))
+    view.rows = []
+    view.cursor = 0
+    for i in 0..report.items.len() {
+        let path = report.items[i].path
+        let name = basename(path)
+        if !view.hidden && name.starts_with(".") { continue }
+        if !query.is_empty() && !folded(name).contains(query) && !folded(path).contains(query) { continue }
+        view.rows.push(i)
+    }
+    if view.by_name {
+        view.rows.sort_by { (a: u64, b: u64) -> Ordering => report.items[a].path.cmp(report.items[b].path) }
+    }
+    if !focus.is_empty() {
+        for i in 0..view.rows.len() {
+            if report.items[view.rows[i]].path == focus { view.cursor = i; break }
+        }
+    }
+}
+
+// terminal_path escapes controls and non-ASCII bytes, so each byte in these
+// clipped strings occupies exactly one terminal column.
+priv fn browse_label(path: str, width: u64) -> str {
+    let safe = terminal_path(path)
+    if safe.len() <= width { return safe }
+    if width < 4 { return safe[..width].clone() }
+    "...${safe[safe.len()-width+3..]}"
+}
+
+priv fn browse_draw(path: str, report: Report, mut view: BrowseView) needs { Directory, std.sys.Stdio } fails { std.sys.IoError } {
+    let screen = Directory.browse_size().to_u64()
+    let width = screen & 65535
+    let height = screen >> 16
+    let color = Directory.menu_screen() % 2 == 0
+    let accent = if color { "\x1b[1;38;5;203m" } else { "" }
+    let reset = if color { "\x1b[0m" } else { "" }
+    let out = "\x1b[H\x1b[2J"
+    let files = report.mode == "top files"
+    let title = if files { "Top files  /  1 MiB and larger" } else if path.is_empty() { "Disk overview" }
+        else { browse_label(path, if width > 10 { width-10 } else { 8 }) }
+    out.push("${accent}SWEEP${reset}  ${title}\n")
+    let order = if view.by_name { "name" } else { "size" }
+    let count = view.rows.len()
+    let hidden = if view.hidden { "" } else { "  dotfiles hidden" }
+    let status = if report.errors == 0 { "" } else { "  partial scan" }
+    out.push("${display_size(report.bytes)}  /  ${count} entries  /  ${order}${hidden}${status}\n\n")
+    view.page = if height > 7 { height-7 } else { 1 }
+    let start = view.cursor / view.page * view.page
+    let end = if start + view.page > count { count } else { start + view.page }
+    if count == 0 { out.push("  No matching entries\n") }
+    for i in start..end {
+        let item = report.items[view.rows[i]]
+        let size = display_size(item.bytes)
+        let marker = if i == view.cursor { "${accent}> " } else { "  " }
+        let lead = "${i+1}. ${"           "[size.len()..]}${size}  "
+        let label = if path.is_empty() { item.path.clone() }
+            else if files { item.path[join(path, "").len()..].clone() } else { basename(item.path) }
+        let room = if width > lead.len()+6 { width-lead.len()-6 } else { 8u64 }
+        let suffix = if item.is_dir { "/" } else { "" }
+        out.push("${marker}${lead}${browse_label(label, room)}${suffix}${reset}\n")
+    }
+    out.push("\n")
+    if view.editing || !view.filter.is_empty() {
+        out.push("Filter: ${browse_label(browse_query(view), if width > 12 { width-12 } else { 8 })}\n")
+    } else { out.push("${view.notice}\n") }
+    if view.editing { out.push("Enter apply  Esc clear") }
+    else if !view.number.is_empty() { out.push("Directory number: ${view.number}  Enter open") }
+    else if files { out.push("j/k move  t back  / filter  r refresh  q quit") }
+    else if width < 76 { out.push("j/k move  Enter open  b back  / filter  q quit") }
+    else {
+        let toggle = if path.is_empty() { "" } else { "  t top" }
+        out.push("j/k move  Enter open  b back  / filter  s sort  . hidden${toggle}  r scan  q quit")
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+priv fn edit_filter(key: i32, report: Report, mut view: BrowseView) {
+    if key == 10 || key == 13 { view.editing = false; return }
+    if key == 27 { view.editing = false; view.filter = [] }
+    else if key == 8 || key == 127 {
+        while !view.filter.is_empty() {
+            let b = view.filter.pop() ?? 0
+            if b < 128 || b >= 192 { break }
+        }
+    } else if key >= 32 && key <= 255 && view.filter.len() < 256 { view.filter.push(key.to_u8()) }
+    else { return }
+    browse_rows(report, "", mut view)
+}
+
+priv enum BrowseAction { Quit, Back, Refresh, Top, Enter(str) }
+
+priv fn browse_input(path: str, report: Report, mut view: BrowseView) -> BrowseAction needs { Directory, std.sys.Stdio } fails { std.sys.IoError } {
+    loop {
+        browse_draw(path, report, mut view)?
+        let key = Directory.browse_key()
+        if key < 0 || key == 3 || key == 4 { return .Quit }
+        if view.editing { edit_filter(key, report, mut view); continue }
+        if key == 'q' || key == 'Q' { return .Quit }
+        if key >= '0' && key <= '9' {
+            if view.number.len() < 10 { view.number.push("0123456789"[(key-'0').to_u64()..(key-'0'+1).to_u64()]) }
+            continue
+        }
+        let number = view.number.clone()
+        view.number = ""
+        view.notice = ""
+        let count = view.rows.len()
+        let current = if count == 0 { "" } else { report.items[view.rows[view.cursor]].path.clone() }
+        if key == 27 && !number.is_empty() { continue }
+        if key == 27 && !view.filter.is_empty() { view.filter = []; browse_rows(report, current, mut view); continue }
+        if key == 27 || key == 259 || key == 'b' || key == 'B' || key == 'h' || key == 'H' { return .Back }
+        if key == 'r' || key == 'R' { return .Refresh }
+        if (key == 't' || key == 'T') && !path.is_empty() { return .Top }
+        if key == '/' { view.editing = true; continue }
+        if key == '.' || key == 's' || key == 'S' {
+            if key == '.' { view.hidden = !view.hidden } else { view.by_name = !view.by_name }
+            browse_rows(report, current, mut view)
+            continue
+        }
+        if count == 0 { continue }
+        let half = if view.page > 1 { view.page/2 } else { 1u64 }
+        if key == 260 { view.cursor = if view.cursor > half { view.cursor-half } else { 0 } }
+        if key == 261 { view.cursor = if view.cursor+half < count { view.cursor+half } else { count-1 } }
+        if key == 'g' { view.cursor = 0 }
+        if key == 'G' { view.cursor = count-1 }
+        if (key == 256 || key == 'k' || key == 'K') && view.cursor > 0 { view.cursor -= 1 }
+        if (key == 257 || key == 'j' || key == 'J') && view.cursor + 1 < count { view.cursor += 1 }
+        if key == 10 || key == 13 || key == 258 || key == 'l' || key == 'L' {
+            if !number.is_empty() {
+                let n = positive(number)
+                if n == 0 || n > count { view.notice = "Choose a listed number"; continue }
+                view.cursor = n-1
+            }
+            let item = report.items[view.rows[view.cursor]]
+            if item.is_dir { return .Enter(item.path.clone()) }
+            view.notice = "Select a directory"
+        }
+    }
+}
+
+// The top-files view uses the same deduplicated, bounded suggestions as
+// analyzer JSON. Toggling it never starts a second filesystem scan.
+priv fn browse_directory(path: str, report: Report, large: Vec<FileEntry>, mut view: BrowseView) -> BrowseAction
+    needs { Directory, std.sys.Stdio } fails { std.sys.IoError } {
+    loop {
+        let action = browse_input(path, report, mut view)?
+        if action is .Top {
+            let top = Report { mode: "top files", errors: report.errors }
+            for file in large {
+                top.items.push(Item { path: file.path.clone(), bytes: file.size })
+                top.bytes += file.size
+            }
+            let files = BrowseView {}
+            browse_rows(top, "", mut files)
+            let response = browse_input(path, top, mut files)?
+            if response is .Back | .Top { continue }
+            return response
+        }
+        return action
+    }
+}
+
+priv fn browser(root: str, home: str, top: Report) -> u8 needs { Directory, std.sys.Stdio } fails { std.sys.IoError } {
+    let stack: Vec<BrowseLevel> = [BrowseLevel { path: root.clone() }]
+    let view = BrowseView {}
+    let first = true
+    loop {
+        let index = stack.len()-1
+        let path = stack[index].path.clone()
+        let report = Report { mode: "browse" }
+        let scan = AnalysisScan { home: home.clone(), deadline: Directory.clock_ms()+15000,
+            explicit: home.is_empty(), details: !path.is_empty() }
+        if path.is_empty() {
+            report = if first { top.clone() } else { overview_scan(home, false, mut scan) }
+        } else {
+            let dir = Directory.open(0, path)
+            if dir == 0 { return refuse("cannot open directory") }
+            defer Directory.close(dir)
+            let device = Directory.device(dir)
+            if device == 0 || (!home.is_empty() && Directory.local(dir) != 1) { return refuse("cannot verify volume") }
+            report.bytes = analysis_walk(dir, path, device, 0, true, mut scan, mut report)
+            rank(mut report)
+        }
+        first = false
+        browse_rows(report, stack[index].focus, mut view)
+        let action = browse_directory(path, report, scan.large, mut view)?
+        match action {
+            .Quit => { std.sys.Stdio.write_out("\n")?; return 0 },
+            .Refresh => {
+                if !view.rows.is_empty() { stack[index].focus = report.items[view.rows[view.cursor]].path.clone() }
+                continue
+            },
+            .Back | .Top => {
+                if index == 0 { std.sys.Stdio.write_out("\n")?; return 0 }
+                let _ = stack.pop() ?? BrowseLevel { path: "" }
+            },
+            .Enter(child) => {
+                stack[index].focus = child.clone()
+                stack.push(BrowseLevel { path: child.clone() })
+            },
+        }
+        view.filter = []
+        view.notice = ""
+    }
+}

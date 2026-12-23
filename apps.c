@@ -68,6 +68,25 @@ int64_t sweep_app_link(uint64_t dir, const uint8_t *name, size_t n, uint8_t *buf
 
 // Check registered applications too, including bundles outside /Applications.
 // A missing registration is expected for a newly copied or synthetic app.
+int32_t sweep_app_absent(const uint8_t *id, size_t len) {
+#ifdef __APPLE__
+    if (!len || len > 255) return 0;
+    CFStringRef key = CFStringCreateWithBytes(NULL, id, len, kCFStringEncodingUTF8, false);
+    if (!key) return 0;
+    CFErrorRef error = NULL;
+    CFArrayRef apps = LSCopyApplicationURLsForBundleIdentifier(key, &error);
+    CFRelease(key);
+    int absent = apps ? (!error && CFArrayGetCount(apps) == 0) :
+        (error && CFErrorGetCode(error) == kLSApplicationNotFoundErr);
+    if (error) CFRelease(error);
+    if (apps) CFRelease(apps);
+    return absent;
+#else
+    (void)id; (void)len;
+    return 0;
+#endif
+}
+
 int32_t sweep_app_unique(const uint8_t *path, size_t n, const uint8_t *id, size_t len) {
 #ifdef __APPLE__
     char selected[PATH_MAX];
@@ -188,7 +207,7 @@ static int record_node(struct app_plan *plan, struct app_node **head, int parent
         !(S_ISDIR(st.st_mode) ? (st.st_mode & 0700) == 0700 :
           (S_ISREG(st.st_mode) && st.st_nlink == 1))) return 0;
 #ifdef __APPLE__
-    if (st.st_flags & (UF_IMMUTABLE | UF_APPEND | SF_IMMUTABLE | SF_APPEND)) return 0;
+    if (st.st_flags & (SF_DATALESS | UF_IMMUTABLE | UF_APPEND | SF_IMMUTABLE | SF_APPEND)) return 0;
 #endif
     struct app_node *node = calloc(1, sizeof *node + strlen(dest) + 1);
     if (!node) return 0;

@@ -67,3 +67,120 @@ done:
     return -1;
 #endif
 }
+
+// Normalize only binary launchd dictionaries. The Blood policy applies the
+// same key, executable and argument restrictions as it does to XML plists.
+int64_t sweep_agent_xml(const uint8_t *input, size_t n, uint8_t *output, size_t cap) {
+#ifdef __APPLE__
+    if (n < 40 || n > 65536 || memcmp(input, "bplist00", 8)) return -1;
+    CFDataRef data = CFDataCreate(NULL, input, (CFIndex)n);
+    if (!data) return -1;
+    CFPropertyListRef plist = CFPropertyListCreateWithData(NULL, data, kCFPropertyListImmutable, NULL, NULL);
+    CFRelease(data);
+    if (!plist) return -1;
+    CFDataRef xml = NULL;
+    if (CFGetTypeID(plist) == CFDictionaryGetTypeID() && CFDictionaryGetCount(plist) <= 6) {
+        const void *values[6], *keys[6];
+        CFDictionaryGetKeysAndValues(plist, keys, values);
+        int valid = 1;
+        for (CFIndex i = 0; i < CFDictionaryGetCount(plist); ++i) {
+            CFTypeRef value = values[i];
+            if (CFGetTypeID(keys[i]) != CFStringGetTypeID() || CFStringGetLength(keys[i]) > 64) { valid = 0; break; }
+            if (CFGetTypeID(value) == CFBooleanGetTypeID()) continue;
+            if (CFGetTypeID(value) == CFArrayGetTypeID() && CFArrayGetCount(value) == 1)
+                value = CFArrayGetValueAtIndex(value, 0);
+            if (CFGetTypeID(value) != CFStringGetTypeID() || CFStringGetLength(value) > 1024) { valid = 0; break; }
+        }
+        if (valid) xml = CFPropertyListCreateData(NULL, plist, kCFPropertyListXMLFormat_v1_0, 0, NULL);
+    }
+    CFRelease(plist);
+    if (!xml) return -1;
+    CFIndex len = CFDataGetLength(xml);
+    if (len > 0 && (size_t)len <= cap) memcpy(output, CFDataGetBytePtr(xml), (size_t)len);
+    else len = -1;
+    CFRelease(xml);
+    return len;
+#else
+    (void)input; (void)n; (void)output; (void)cap;
+    return -1;
+#endif
+}
+
+#ifdef __APPLE__
+#include <signal.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <time.h>
+#endif
+
+// Keep the probes bounded and never forward search results to the caller.
+#ifdef __APPLE__
+static int32_t run_probe(int mode, int *out) {
+    char *query[] = {"/usr/bin/mdfind", "-count", "kMDItemFSName == 'Applications'", NULL};
+    char *indexing[] = {"/usr/bin/mdutil", "-s", "/", NULL};
+    char *power[] = {"/usr/bin/pmset", "-g", "batt", NULL};
+    char **args = mode == 1 ? indexing : mode == 2 ? power : query;
+    char *env[] = {"PATH=/usr/bin:/bin", "LC_ALL=C", NULL};
+    posix_spawn_file_actions_t actions;
+    if (posix_spawn_file_actions_init(&actions)) return -1;
+    pid_t pid;
+    int err = posix_spawn_file_actions_adddup2(&actions, out[1], STDOUT_FILENO) ||
+              posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) ||
+              posix_spawn(&pid, args[0], &actions, NULL, args, env);
+    posix_spawn_file_actions_destroy(&actions);
+    if (err) return -1;
+    uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    for (;;) {
+        int status;
+        pid_t rc = waitpid(pid, &status, WNOHANG);
+        uint64_t elapsed = (clock_gettime_nsec_np(CLOCK_MONOTONIC) - start) / 1000000;
+        if (rc == pid) return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? (int32_t)elapsed : -1;
+        if (rc < 0 && errno != EINTR) return -1;
+        if (elapsed >= 5000) {
+            kill(pid, SIGKILL);
+            while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+            return -1;
+        }
+        usleep(20000);
+    }
+}
+#endif
+
+int32_t sweep_spotlight_probe(int32_t mode) {
+#ifdef __APPLE__
+    int out[2];
+    if (pipe(out)) return -1;
+    int32_t result = run_probe(mode, out);
+    close(out[1]);
+    if (result >= 0 && mode) {
+        char buf[4096];
+        ssize_t n = fcntl(out[0], F_SETFL, O_NONBLOCK) == 0 ? read(out[0], buf, sizeof(buf)-1) : -1;
+        if (n <= 0 || n >= (ssize_t)sizeof(buf)-1) result = -1;
+        else {
+            buf[n] = 0;
+            result = mode == 1 ? strstr(buf, "Indexing enabled") && !strstr(buf, "disabled")
+                               : strstr(buf, "AC Power") != NULL;
+        }
+    }
+    close(out[0]);
+    return result;
+#else
+    (void)mode;
+    return -1;
+#endif
+}
+
+// Only diagnose through a pinned directory. No write probe or chmod.
+int32_t sweep_permission_issue(uint64_t dir) {
+#ifdef __APPLE__
+    int fd = dirfd((DIR *)(uintptr_t)dir);
+    struct stat st;
+    if (fstat(fd, &st)) return -1;
+    if (st.st_uid != geteuid()) return 1;
+    if (!faccessat(fd, ".", W_OK, 0)) return 0;
+    return errno == EACCES ? 1 : -1;
+#else
+    (void)dir;
+    return -1;
+#endif
+}

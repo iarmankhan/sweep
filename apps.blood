@@ -207,9 +207,12 @@ priv fn app_inventory(report: Report) -> Vec<AppListing> needs { Directory, std.
     apps
 }
 
-priv fn app_matches(apps: Vec<AppListing>, query: str, partial: bool) -> Vec<u64> {
+// A missing name and an ambiguous exact name must stay distinct. The latter
+// must never fall back to substrings of the individual words.
+priv fn app_matches(apps: Vec<AppListing>, query: str, partial: bool) -> Option<Vec<u64>> {
     let exact: Vec<u64> = []
     let fuzzy: Vec<u64> = []
+    let casks: Vec<u64> = []
     let term = folded(query)
     for i in 0..apps.len() {
         let app = apps[i]
@@ -219,30 +222,62 @@ priv fn app_matches(apps: Vec<AppListing>, query: str, partial: bool) -> Vec<u64
         }
         let name = folded(app.name)
         let file = folded(app_filename(app.path))
-        if term == name || term == file || term == folded(app.uninstall_name) || term == folded(basename(app.path)) {
+        if term == name || term == file || term == folded(basename(app.path)) {
             exact.push(i)
         } else if partial && (name.contains(term) || file.contains(term)) { fuzzy.push(i) }
+        else if app.source == "Homebrew" && term == folded(app.uninstall_name) { casks.push(i) }
     }
-    if exact.is_empty() { fuzzy } else if exact.len() == 1 { exact } else { [] }
+    if exact.len() > 1 { return .None }
+    if !exact.is_empty() { return .Some(move exact) }
+    if !fuzzy.is_empty() { return .Some(move fuzzy) }
+    if casks.len() > 1 { return .None }
+    .Some(move casks)
 }
 
-priv fn app_selection(apps: Vec<AppListing>, words: Vec<str>) -> Vec<u64> needs { std.sys.Stdio } {
+priv fn app_query(word: str) -> str needs { std.sys.Env, std.sys.Fs, Directory } {
+    let path = word.clone()
+    if word.starts_with("~/") {
+        let .Some(home) = home_path() else { return path }
+        path = join(home, word[2..])
+    } else if word.starts_with("./") || word.starts_with("../") {
+        let cwd = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => { return path }, }
+        path = join(cwd, word)
+        // Do not collapse "missing/.." or a symlink into an unrelated app.
+        let dir = Directory.open(0, path)
+        if dir != 0 { Directory.close(dir); path = std.path.normalize(path) }
+    }
+    if !path.starts_with("/") { return path }
+    while path.len() > 1 && path.ends_with("/") { path = path[..path.len()-1].clone() }
+    path
+}
+
+priv fn app_selection(apps: Vec<AppListing>, words: Vec<str>) -> Vec<u64> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, Directory } {
     let all: Vec<u64> = []
     if words.is_empty() {
         for i in 0..apps.len() { all.push(i) }
         return all
     }
-    if words.len() > 1 {
-        let separate = for term in words { if app_matches(apps, term, false).is_empty() { break false } } else { true }
+    let terms: Vec<str> = []
+    for word in words { if !word.trim().is_empty() { terms.push(app_query(word)) } }
+    if terms.len() > 1 {
+        let separate = for term in terms {
+            if app_matches(apps, term, false) is .Some(matches) { if matches.is_empty() { break false } }
+        } else { true }
         if !separate {
-            let joined = std.text.join(words, " ")
-            let matches = app_matches(apps, joined, true)
-            if !matches.is_empty() || joined.contains("/") { return matches }
+            let joined = std.text.join(terms, " ")
+            let .Some(matches) = app_matches(apps, joined, true) else { return [] }
+            if !matches.is_empty() { return matches }
+            // Never let trailing fragments of an unquoted missing path
+            // select another app. Complete bundle paths may be mixed with names.
+            if terms[0].starts_with("/") && !suffix_matches(terms[0], ".app") {
+                let more_paths = for i in 1..terms.len() { if terms[i].starts_with("/") { break true } } else { false }
+                if !more_paths { return [] }
+            }
         }
     }
-    for word in words {
-        let matches = app_matches(apps, word, true)
-        if matches.is_empty() { std.sys.Stdio.eprintln("sweep: missing or ambiguous application ${terminal_path(word)}. Try its exact path") }
+    for term in terms {
+        let matches = app_matches(apps, term, true) ?? []
+        if matches.is_empty() { std.sys.Stdio.eprintln("sweep: missing or ambiguous application ${terminal_path(term)}. Try its exact path") }
         for index in matches { if !all.contains(index) { all.push(index) } }
     }
     all
@@ -695,41 +730,93 @@ priv fn uninstall_selection(report: Report, apps: Vec<AppListing>, chosen: Vec<u
         std.sys.Stdio.write_out("${i+1}. ${terminal_path(app.name)}  ${terminal_path(app.path)}\n")?
     }
     let operation = if permanent { "Permanently remove" } else { "Move to Trash" }
-    let raw = answer("${operation} by number, or Enter to cancel > ")?
+    let hint = if permanent { "one app" } else { "comma-separated" }
+    let raw = answer("${operation} by number (${hint}), or Enter to cancel > ")?
     if raw.is_empty() || raw == "q" { return 0 }
-    let n = positive(raw)
-    if n == 0 || n > chosen.len() { return usage_error("invalid selection") }
-    let app = apps[chosen[n-1]]
-    let name = basename(app.path)
-    if vendor_protected(app.bundle_id, name) || vendor_protected(app.bundle_id, app.name) {
-        return refuse("protected application or missing identity. Check the vendor's uninstall instructions")
+    let indices: Vec<u64> = []
+    for value in raw.split(",") {
+        let n = positive(value.trim())
+        if n == 0 || n > chosen.len() { return usage_error("invalid selection") }
+        let index = chosen[n-1]
+        if !indices.contains(index) { indices.push(index) }
     }
-    let parent = app.path[..app.path.len()-name.len()-1]
-    if !suffix_matches(name, ".app") || (parent != join(base, "Applications") && parent != "/Applications") {
-        return refuse("only direct application bundles are eligible")
-    }
+    if permanent && indices.len() != 1 { return usage_error("permanent removal requires exactly one app") }
     let trash_path = join(base, ".Trash")
     let trash = Directory.open(0, trash_path)
     if trash == 0 { return refuse("private Trash unavailable") }
     defer Directory.close(trash)
     let .Some(target) = snapshot(trash, 1) else { return refuse("unsafe Trash") }
     let .Some(rules) = configured_paths(base, true) else { return refuse("cannot verify protection rules") }
-    let .Some(bundle) = trash_entry(app.path, true, trash, target[0], rules) else { return refuse("app protected, in use or already in Trash") }
-    if permanent {
-        if with_data || parent != join(base, "Applications") {
-            return refuse("permanent removal is limited to the bundle in ~/Applications. Omit --with-data")
+    let owners = app_owners(apps)
+    let batch: Vec<AppRemoval> = []
+    for index in indices {
+        let app = apps[index]
+        let name = basename(app.path)
+        if vendor_protected(app.bundle_id, name) || vendor_protected(app.bundle_id, app.name) {
+            return refuse("protected application or missing identity. Check the vendor's uninstall instructions")
         }
-        return permanent_uninstall(base, app, bundle, trash, trash_path, target)?
+        let parent = app.path[..app.path.len()-name.len()-1]
+        if !suffix_matches(name, ".app") || (parent != join(base, "Applications") && parent != "/Applications") {
+            return refuse("only direct application bundles are eligible")
+        }
+        let .Some(bundle) = trash_entry(app.path, true, trash, target[0], rules) else {
+            return refuse("app protected, in use, requires administrator access or already in Trash. Nothing moved")
+        }
+        if permanent {
+            if with_data || parent != join(base, "Applications") {
+                return refuse("permanent removal is limited to the bundle in ~/Applications. Omit --with-data")
+            }
+            return permanent_uninstall(base, app, bundle, trash, trash_path, target)?
+        }
+        let .Some(items) = review_removal(base, app, bundle, owners, with_data, keep_data, trash, target[0], rules)? else {
+            std.sys.Stdio.write_out("Cancelled. Nothing moved.\n")?
+            return 0
+        }
+        batch.push(AppRemoval { app: app.clone(), items: move items })
     }
+    // Complete every review and preflight before moving even the first bundle.
+    let destinations = Set.new<str>()
+    for i in 0..batch.len() {
+        let code = validate_removal(base, mut batch[i], trash, target[0])?
+        if code != 0 { return code }
+        for item in batch[i].items {
+            if !destinations.insert(folded(item.destination)) { return refuse("duplicate Trash destination. Nothing moved") }
+        }
+    }
+    let moved = 0u64
+    for i in 0..batch.len() {
+        // Earlier moves can change ownership and eligibility. Re-check each
+        // later bundle, retaining any decision to keep associated data.
+        if batch.len() > 1 {
+            let code = validate_removal(base, mut batch[i], trash, target[0])?
+            if code != 0 { return removal_failed(moved) }
+        }
+        for item in batch[i].items {
+            if !move_reviewed(base, batch[i].app, item, trash, trash_path, target) {
+                std.sys.Stdio.eprintln("sweep: changed or protected item, move refused ${terminal_path(item.path)}")
+                return removal_failed(moved)
+            }
+            moved += 1
+            std.sys.Stdio.write_out("Moved ${terminal_path(item.path)} to Trash as ${terminal_path(item.destination)}\n")?
+        }
+    }
+    0
+}
+
+priv struct AppRemoval { app: AppListing, items: Vec<TrashEntry> }
+
+priv fn review_removal(base: str, app: AppListing, move bundle: TrashEntry, owners: Map<str, str>,
+    with_data: bool, keep_data: bool, trash: u64, device: u64, rules: Vec<str>) -> Option<Vec<TrashEntry>>
+    needs { Directory, Quarantine, std.sys.Stdio } fails { std.sys.IoError } {
     let plan: Vec<TrashEntry> = [move bundle]
     let selected: Vec<bool> = [true]
     // Only exact, uniquely owned IDs
     // are eligible, even if a different installed app shares a filename.
-    let row = related_paths(base, app, app_owners(apps), !keep_data, true, [])
+    let row = related_paths(base, app, owners, !keep_data, true, [])
     for paths in [row.disposable.clone(), row.personal] {
         for path in paths {
             if live_leftover(base, app, path) {
-                if trash_entry(path, false, trash, target[0], rules) is .Some(entry) {
+                if trash_entry(path, false, trash, device, rules) is .Some(entry) {
                     plan.push(move entry)
                     selected.push(with_data || row.disposable.contains(path))
                     continue
@@ -747,16 +834,24 @@ priv fn uninstall_selection(report: Report, apps: Vec<AppListing>, chosen: Vec<u
         let response = answer("Type yes to approve selected items, a data number to toggle, or Enter to cancel > ")?
         if response == "yes" { break }
         let i = positive(response)
-        if i == 0 || i >= plan.len() { return 0 }
+        if i == 0 || i >= plan.len() { return .None }
         selected[i] = !selected[i]
     }
+    let items: Vec<TrashEntry> = []
+    for i in 0..plan.len() { if selected[i] { items.push(plan[i].clone()) } }
+    .Some(move items)
+}
+
+priv fn validate_removal(base: str, mut removal: AppRemoval, trash: u64, device: u64) -> u8
+    needs { Directory, Quarantine, std.sys.Stdio } fails { std.sys.IoError } {
+    let app = removal.app
     let .Some(current) = configured_paths(base, true) else { return refuse("cannot verify protection rules") }
     let buf = std.bytes.Bytes.zeroed(262144)
     let info = app_info(app.path, mut buf)
     if info.id != app.bundle_id || vendor_protected(info.id, info.name) {
         return refuse("bundle identity or protection changed")
     }
-    if plan.len() > 1 {
+    if removal.items.len() > 1 {
         // Repeat discovery after confirmation. A copy installed since the
         // preview or outside the selected root can share these data files.
         let others = Set.new<str>()
@@ -766,30 +861,38 @@ priv fn uninstall_selection(report: Report, apps: Vec<AppListing>, chosen: Vec<u
            !state_owners("/Applications", 0, false, app.path, mut others, mut buf, mut budget) ||
            others.contains(folded(app.bundle_id)) || Directory.app_unique(app.path, app.bundle_id) != 1 {
             std.sys.Stdio.write_out("Cannot establish unique ownership. Keeping all associated data.\n")?
-            for i in 1..plan.len() {
-                selected[i] = false
-            }
+            removal.items = [removal.items[0].clone()]
         }
     }
-    for i in 0..plan.len() {
-        if !selected[i] { continue }
-        let item = plan[i]
-        let .Some(check) = trash_entry(item.path, i == 0, trash, target[0], current) else { return refuse("selection changed or no longer safe") }
+    for i in 0..removal.items.len() {
+        let item = removal.items[i]
+        let .Some(check) = trash_entry(item.path, i == 0, trash, device, current) else { return refuse("selection changed or no longer safe") }
         if item.kind != check.kind || item.stamp != check.stamp { return refuse("selection changed") }
     }
-    for i in 0..plan.len() {
-        if !selected[i] { continue }
-        let item = plan[i]
-        let leaf = basename(item.path)
-        let source = Directory.open(0, item.path[..item.path.len()-leaf.len()-1])
-        if source == 0 { return refuse("source changed. Earlier moves are in Trash") }
-        defer Directory.close(source)
-        if !pinned(trash_path, target, 1) || Quarantine.relocate(source, leaf, trash, item.destination, item.stamp) != 1 {
-            return refuse("move refused. Earlier moves are in Trash")
-        }
-        std.sys.Stdio.write_out("Moved ${terminal_path(item.path)} to Trash as ${terminal_path(item.destination)}\n")?
-    }
     0
+}
+
+priv fn removal_failed(moved: u64) -> u8 needs { std.sys.Stdio } {
+    if moved > 0 { return refuse("Partial uninstall. ${moved} item(s) already moved to Trash. Recover them there.") }
+    refuse("Uninstall stopped. Nothing moved.")
+}
+
+// Consent binds the original six-field stamp, never a later snapshot. Reread
+// rules here since the preceding Git and open-file checks can take seconds.
+priv fn move_reviewed(base: str, app: AppListing, item: TrashEntry, trash: u64, trash_path: str, target: Vec<u64>) -> bool
+    needs { Directory, Quarantine } {
+    let leaf = basename(item.path)
+    let source = Directory.open(0, item.path[..item.path.len()-leaf.len()-1])
+    if source == 0 { return false }
+    defer Directory.close(source)
+    if item.path == app.path {
+        let metadata = std.bytes.Bytes.zeroed(262144)
+        let info = app_info(app.path, mut metadata)
+        if info.id != app.bundle_id || vendor_protected(info.id, info.name) { return false }
+    } else if Directory.probe(app.path) != 0 { return false }
+    let .Some(latest) = configured_paths(base, true) else { return false }
+    !excluded(item.path, latest) && pinned(trash_path, target, 1) &&
+        Quarantine.relocate(source, leaf, trash, item.destination, item.stamp) == 1
 }
 
 // Only the explicitly selected bundle can be permanently removed. Its
@@ -829,7 +932,9 @@ priv fn permanent_uninstall(base: str, app: AppListing, item: TrashEntry, trash:
     let .Some(id) = snapshot(stage, 1) else { return refuse("unsafe staging directory") }
     let path = join(trash_path, ticket)
     std.sys.Stdio.write_out("Private staging folder: ${terminal_path(path)}\n")?
-    if !pinned(path, id, 1) || Quarantine.relocate(source, leaf, stage, item.destination, item.stamp) != 1 {
+    let .Some(latest) = configured_paths(base, true) else { return refuse("cannot recheck protections. Original retained") }
+    if excluded(item.path, latest) || !pinned(path, id, 1) ||
+       Quarantine.relocate(source, leaf, stage, item.destination, item.stamp) != 1 {
         return refuse("staging refused. Original retained")
     }
     if !pinned(path, id, 1) || Quarantine.idle(path) != 1 {

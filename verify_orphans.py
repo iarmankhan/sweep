@@ -37,6 +37,12 @@ def check(home):
     report = json.loads(subprocess.check_output(args, env=env))
     assert report["review_only"] == [str(states / "org.sweepfixture.absent.savedState")], report
     assert not report["items"] and report["bytes"] == 0 and snapshot(home) == before
+    preview = subprocess.check_output([BIN, "optimize", "-n"], env=env)
+    assert b"org.sweepfixture.absent.savedState" in preview and b"org.present.app" not in preview
+    assert b"unsaved work" in preview and snapshot(home) == before
+    put(home / ".config/mole/whitelist_optimize", b"saved_state_cleanup\n")
+    (home / ".config/mole/whitelist_optimize").chmod(0o600)
+    assert b"org.sweepfixture.absent.savedState" not in subprocess.check_output([BIN, "optimize", "-n"], env=env)
     put(home / "Applications/Unreadable.app/Contents/Info.plist", b"broken")
     assert not json.loads(subprocess.check_output(args, env=env))["review_only"]
 

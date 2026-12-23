@@ -52,7 +52,7 @@ static int read_byte(int timeout) {
 
 // Only the blocking key read uses noncanonical input. Defer termination and
 // suspension until the original settings are back, even on a partial escape.
-int32_t sweep_menu_key(void) {
+static int32_t read_key(int browser) {
     struct termios saved;
     if (tcgetattr(STDIN_FILENO, &saved)) return -1;
     struct termios input = saved;
@@ -76,16 +76,32 @@ int32_t sweep_menu_key(void) {
             int prefix = read_byte(70);
             if (prefix == '[' || prefix == 'O') {
                 int arrow = read_byte(70);
-                key = arrow == 'A' ? 'k' : arrow == 'B' ? 'j' : 0;
+                if (!browser) key = arrow == 'A' ? 'k' : arrow == 'B' ? 'j' : 0;
+                else if (arrow >= 'A' && arrow <= 'D') key = 256 + arrow - 'A';
+                else if ((arrow == '5' || arrow == '6') && read_byte(70) == '~')
+                    key = arrow == '5' ? 260 : 261;
+                else key = 0;
             }
         }
         // A numeric shortcut launches immediately. Do not pass its queued
         // Enter or type-ahead to the action's first confirmation prompt.
-        if (key >= '1' && key <= '5') tcflush(STDIN_FILENO, TCIFLUSH);
+        if (!browser && key >= '1' && key <= '5') tcflush(STDIN_FILENO, TCIFLUSH);
         while (tcsetattr(STDIN_FILENO, TCSANOW, &saved)) {
             if (errno != EINTR) { key = -1; break; }
         }
     }
     sigprocmask(SIG_SETMASK, &previous, NULL);
     return key;
+}
+
+int32_t sweep_menu_key(void) { return read_key(0); }
+int32_t sweep_menu_browse_key(void) { return read_key(1); }
+
+// Pack rows and columns in a positive signed result.
+int32_t sweep_menu_browse_size(void) {
+    struct winsize size = {0};
+    ioctl(STDOUT_FILENO, TIOCGWINSZ, &size);
+    int rows = size.ws_row ? size.ws_row : 24;
+    int cols = size.ws_col ? size.ws_col : 80;
+    return ((rows < 500 ? rows : 500) << 16) | cols;
 }

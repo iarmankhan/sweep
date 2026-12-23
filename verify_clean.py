@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 from verify import BIN, put, snapshot
 
@@ -176,9 +177,47 @@ def check_device_support(home):
     assert snapshot(home) == before
 
 
+def check_system_preview(home):
+    root = home / ".sweep-system-fixture"
+    expected = {
+        "Library/Caches/a/b/c/d/bundle.cache", "Library/Caches/a/report.log",
+        "Library/Caches/a/report.tmp", "Library/Logs/DiagnosticReports/crash.ips",
+        "Library/Logs/Adobe/sub/report.txt", "Library/Logs/CreativeCloud/report",
+        "Library/Logs/adobegc.log", "private/var/log/a/b/crash.asl",
+        "private/var/log/archive/log.gz", "private/var/log/old.log",
+    }
+    old = time.time() - 9 * 86400
+    for name in expected | {
+        "Library/Caches/a/b/c/d/e/deep.cache", "Library/Caches/a/preferences.db",
+        "Library/Caches/a/kept.tmp", "Library/Caches/com.apple.homed/state.cache",
+        "Library/Logs/DiagnosticReports/sub/crash.ips", "Library/Logs/other.log",
+        "private/var/log/a/b/c/deep.log", "private/var/log/shared.log",
+        "private/tmp/old.tmp", "Library/Updates/staged.cache",
+    }:
+        put(root / name, b"log")
+        os.utime(root / name, (old, old))
+    put(root / "private/var/log/current.log", b"active")
+    (root / "Library/Caches/redirect").symlink_to(root / "Library/Updates")
+    (root / "Library/Caches/alias.tmp").symlink_to(root / "Library/Updates/staged.cache")
+    os.link(root / "private/var/log/shared.log", root / "shared")
+    config = home / ".config/mole/whitelist"
+    put(config, b"~/.sweep-system-fixture/Library/Caches/a/kept.tmp\n")
+    config.chmod(0o600)
+    env = dict(HOME=str(home))
+    before = snapshot(home)
+    args = [BIN, "clean", "-n", "--json"]
+    assert not json.loads(subprocess.check_output(args, env=env))["items"]
+    preview = json.loads(subprocess.check_output(args, env=dict(env, MOLE_TEST_MODE="1")))
+    assert {str(Path(row["path"]).relative_to(root)) for row in preview["items"]} == expected, preview
+    assert all(row["review_only"] and not row["is_dir"] for row in preview["items"])
+    assert preview["bytes"] == len(expected) * 3 and not preview["errors"] and snapshot(home) == before
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check_clean(Path(tmp).resolve())
+    with tempfile.TemporaryDirectory() as tmp:
+        check_system_preview(Path(tmp).resolve())
     # A real Xcode/Simulator process on macOS deliberately suppresses this inventory.
     if sys.platform == "linux":
         with tempfile.TemporaryDirectory() as tmp:

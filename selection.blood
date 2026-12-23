@@ -13,9 +13,12 @@ priv fn excluded(path: str, protected_paths: Vec<str>) -> bool {
     false
 }
 
-priv fn select_cleanup(report: Report, base: str, yes: bool, protected_paths: Vec<str>) -> u8 needs { Directory, Quarantine, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn select_cleanup(report: Report, base: str, yes: bool, permanent: bool, protected_paths: Vec<str>) -> u8 needs { Directory, Quarantine, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     if report.errors > 0 { return refuse("incomplete scan. No items moved") }
-    if report.items.is_empty() { return 0 }
+    if report.items.is_empty() {
+        if yes { std.sys.Stdio.write_out("No artifacts found to purge\n")? }
+        return 0
+    }
     if report.mode == "clean" {
         std.sys.Stdio.write_out("Only verified developer cache directories can be quarantined. Other entries are informational.\n")?
     }
@@ -29,23 +32,47 @@ priv fn select_cleanup(report: Report, base: str, yes: bool, protected_paths: Ve
             let _ = choices.insert(choice)
         }
     }
+    let budget = activity_budget()
+    let recent = 0u64
+    let protected_count = 0u64
+    let completed = 0u64
+    let bytes = 0u64
     let code: u8 = 0
     let index: u64 = 0
     for item in report.items {
         index += 1
         if !yes && !choices.contains(index) { continue }
-        if yes && item.review_only { continue }
-        if item.review_only || !item.path.starts_with(join(base, "")) || excluded(item.path, protected_paths) ||
+        if item.review_only {
+            protected_count += 1
+            if !yes { std.sys.Stdio.eprintln("sweep: review only, kept ${terminal_path(item.path)}") }
+            continue
+        }
+        if !item.path.starts_with(join(base, "")) { return refuse("candidate outside home") }
+        if excluded(item.path, protected_paths) ||
             (report.mode == "clean" && !cache_path(base, item.path)) || artifact(base, item.path).is_none() {
+            if yes { protected_count += 1; continue }
             std.sys.Stdio.eprintln("sweep: protected or unsupported ${terminal_path(item.path)}")
             code = 1
             continue
         }
         let dir = Directory.open(0, item.path)
         if dir == 0 { return refuse("candidate disappeared") }
-        let expected = snapshot(dir, 0)
+        let .Some(identity) = snapshot(dir, 0) else { Directory.close(dir); return refuse("unsafe candidate") }
+        if report.mode == "purge" {
+            let scanned = report.identities.lookup(item.path) ?? []
+            if scanned.len() != 2 || scanned[0] != identity[0] || scanned[1] != identity[1] {
+                Directory.close(dir)
+                return refuse("project output changed since discovery")
+            }
+        }
+        let activity = if yes { classify_activity(dir, item.path, mut budget) } else { Activity.Old }
         Directory.close(dir)
-        let .Some(identity) = expected else { return refuse("unsafe candidate") }
+        if activity is .Recent { recent += 1; continue }
+        if activity is .Unverified {
+            std.sys.Stdio.eprintln("sweep: unable to verify recent activity at ${terminal_path(item.path)}")
+            code = 1
+            continue
+        }
         if !yes {
             if answer("Move ${terminal_path(item.path)} to private quarantine? Type yes > ")? != "yes" { return code }
         }
@@ -55,7 +82,19 @@ priv fn select_cleanup(report: Report, base: str, yes: bool, protected_paths: Ve
         }
         // Re-run the exact same ownership, Git, open-file and identity checks
         // as a single-item quarantine. Never turn a list of paths into rm.
-        if quarantine("quarantine", item.path, true, yes, identity)? != 0 { code = 1 }
+        if quarantine(if permanent { "purge" } else { "quarantine" }, item.path, true, yes, identity)? != 0 {
+            code = 1
+        } else {
+            completed += 1
+            bytes += item.bytes
+        }
+    }
+    if yes {
+        let failed = report.items.len() - completed - recent - protected_count
+        let heading = if code != 0 { "Purge incomplete" } else if completed == 0 { "No items selected" } else { "Purge complete" }
+        let action = if permanent { "Permanently removed" } else { "Quarantined" }
+        std.sys.Stdio.write_out("\n${heading}\n${action}: ${completed} (${display_size(bytes)} logical)\nSkipped: ${recent} recent, ${protected_count} protected or review-only, ${failed} failed\n")?
+        if completed > 0 && !permanent { std.sys.Stdio.write_out("Quarantined files still use disk space. Keep the restore receipts.\n")? }
     }
     code
 }

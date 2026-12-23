@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+@derive(std.Json)
+priv struct ProcessInfo {
+    pid: u64, ppid: u64, name: str, command: str = "", cpu: f64, memory: f64, memory_bytes: u64,
+}
+
+@derive(std.Json)
+priv struct ZombieParent { pid: u64, name: str, count: u64 }
+
+priv struct ProcessSample {
+    at: str = "", refresh: u64 = 0, count: u64 = 0, top: Vec<ProcessInfo> = [], partial: bool = false,
+    zombies: Option<u64> = .None, parents: Vec<ZombieParent> = [], complete: bool = false,
+}
+
+// Match Mole's processRanksBefore and summarizeZombies. Unresolved parents
+// count toward the total but must not be attributed to an unrelated process.
+priv fn rank_processes(move rows: Vec<ProcessInfo>, children: Vec<u64>, unavailable: Set<u64>, mut sample: ProcessSample) {
+    sample.partial = !unavailable.is_empty()
+    sample.count = rows.len()
+    sample.zombies = .Some(children.len())
+    sample.complete = true
+    if !children.is_empty() {
+        let counts = Map.new<u64,u64>()
+        for pid in children {
+            let count = counts.lookup(pid) ?? 0
+            counts.insert(pid, count + 1)
+        }
+        let found = 0u64
+        for row in rows {
+            let .Some(count) = counts.lookup(row.pid) else { continue }
+            if row.name.is_empty() { continue }
+            found += count
+            sample.parents.push(ZombieParent { pid: row.pid, name: row.name.clone(), count: count })
+        }
+        sample.parents.sort_by { (a: ZombieParent, b: ZombieParent) -> Ordering =>
+            if a.count != b.count { b.count.cmp(a.count) }
+            else if a.name != b.name { a.name.cmp(b.name) } else { a.pid.cmp(b.pid) }
+        }
+        sample.complete = found == children.len() && sample.parents.len() <= 3
+        while sample.parents.len() > 3 { let _ = sample.parents.pop() ?? { break } }
+    }
+    rows.sort_by { (a: ProcessInfo, b: ProcessInfo) -> Ordering =>
+        if a.cpu > b.cpu { .Less } else if a.cpu < b.cpu { .Greater }
+        else if a.memory > b.memory { .Less } else if a.memory < b.memory { .Greater }
+        else { a.pid.cmp(b.pid) }
+    }
+    for row in move rows {
+        if sample.top.len() == 5 { break }
+        if !unavailable.contains(row.pid) { sample.top.push(move row) }
+    }
+}
+
+priv fn sample_processes(now: u64, time: str, ram: u64) -> ProcessSample needs { Directory } {
+    let sample = ProcessSample { refresh: now + 1000 }
+    let data: Vec<u64> = []
+    for _ in 0..20480 { data.push(0) }
+    let text = std.bytes.Bytes.zeroed(131072)
+    let count = Directory.processes(mut data.items.slice_mut(0, 20480), mut text.slice_mut(0, 131072))
+    if count <= 0 { return sample }
+    let rows: Vec<ProcessInfo> = []
+    let children: Vec<u64> = []
+    let unavailable = Set.new<u64>()
+    for i in 0..count.to_u64() {
+        let at = i * 5
+        let parent = data[at+1]
+        if data[at+2] == 1 { children.push(parent) }
+        if data[at+2] == 2 { let _ = unavailable.insert(data[at]) }
+        let rss = data[at+4]
+        rows.push(ProcessInfo { pid: data[at], ppid: parent, name: sample_text(text, i*32, 32),
+            cpu: data[at+3].to_f64()/10.0, memory: percent(rss, ram), memory_bytes: rss })
+    }
+    rank_processes(move rows, children, unavailable, mut sample)
+    sample.at = time.clone()
+    sample
+}
+
+priv fn process_card(rows: Vec<ProcessInfo>, partial: bool) -> str {
+    if rows.is_empty() { return "\nProcess rankings unavailable" }
+    let card = if partial { "\nPartial process rankings" } else { "" }
+    for i in 0..rows.len() {
+        if i >= 3 { break }
+        let row = rows[i]
+        let label = if row.name.is_empty() { "pid" } else { row.name.clone() }
+        card.push("\n#${i+1}  ${label} (${row.pid})   ${row.cpu.to_u64()}% CPU   ${display_size(row.memory_bytes)}")
+    }
+    card
+}
+
+// Mole e1180cc, TestTopProcessesSortsByCPU and TestSummarizeZombiesCountsAndRanksKnownParents.
+test "process ranks use CPU then memory then PID and missing zombie parents are incomplete" {
+    let rows: Vec<ProcessInfo> = [
+        ProcessInfo { pid: 3, ppid: 1, name: "low", cpu: 20.0, memory: 3.0, memory_bytes: 300 },
+        ProcessInfo { pid: 1, ppid: 0, name: "high", cpu: 120.0, memory: 1.0, memory_bytes: 100 },
+        ProcessInfo { pid: 2, ppid: 1, name: "mid", cpu: 120.0, memory: 8.0, memory_bytes: 800 },
+        ProcessInfo { pid: 20, ppid: 1, name: "zsh", cpu: 0.0, memory: 0.0, memory_bytes: 0 },
+        ProcessInfo { pid: 10, ppid: 1, name: "Chrome", cpu: 0.0, memory: 0.0, memory_bytes: 0 },
+    ]
+    let sample = ProcessSample {}
+    let unavailable = Set.new<u64>()
+    let _ = unavailable.insert(20)
+    rank_processes(move rows, [10, 10, 20, 999], unavailable, mut sample)
+    assert sample.count == 5 && sample.top.len() == 4 && sample.partial
+    assert process_card(sample.top, sample.partial).contains("Partial process rankings")
+    assert sample.top[0].pid == 2 && sample.top[1].pid == 1 && sample.top[3].pid == 10
+    assert (sample.zombies ?? 0) == 4 && !sample.complete && sample.parents.len() == 2
+    assert sample.parents[0].pid == 10 && sample.parents[0].count == 2 && sample.parents[1].pid == 20
+}

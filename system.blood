@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+// Read-only subset of Mole's clean_deep_system at e1180cc. Inspect file
+// metadata on the current user's behalf, never ask for an administrator.
+@derive(Copy)
+priv enum SystemFiles { Caches, Logs, Reports, AdobeGC }
+
+priv fn system_match(group: SystemFiles, name: str) -> bool {
+    match group {
+        .Caches => name.ends_with(".cache") || name.ends_with(".tmp") || name.ends_with(".log"),
+        .Logs => name.ends_with(".log") || name.ends_with(".gz") || name.ends_with(".asl"),
+        .Reports => true,
+        .AdobeGC => name == "adobegc.log",
+    }
+}
+
+priv fn system_protected(name: str) -> bool {
+    if name.starts_with(".") || protected(name, true) || clean_cache_protected(name) { return true }
+    let lower = folded(name)
+    if lower.starts_with("adobe ") || lower.contains(" adobe") || lower.contains("keychain") { return true }
+    match lower {
+        "sirientitycache" | "coursier" | "cua-driver" | "org.zellij-contributors.zellij" |
+        "docker-secrets-engine" | "app.cotypist.cotypist" | "com.displaylink.displaylinkuseragent" |
+        "com.lasersoft-imaging.silverfast9" | "com.lasersoft-imaging.silverfast-9-installer" |
+        "com.apple.containermanagerd" | "com.apple.homed" | "com.apple.ap.adprivacyd" | "familycircle" |
+        "com.apple.homekit" | "com.apple.workflowkit.backgroundshortcutrunner.shortcutssandboxcache" |
+        "com.apple.siriactionsd.shortcutssandboxcache" | "gippseudonymousid" | "cctclearcutlogger" |
+        "com.apple.e5rt.e5bundlecache" | "com.openai.codex" => true,
+        _ => false,
+    }
+}
+
+priv struct SystemRoot { relative: str, group: SystemFiles, depth: u64 }
+
+@derive(Copy)
+priv struct SystemBudget { deadline: u64, remaining: u64 = 50000, matches: u64 = 5000 }
+
+priv fn system_tree(dir: u64, path: str, device: u64, group: SystemFiles, depth: u64,
+                    keep: Vec<str>, mut budget: SystemBudget, mut report: Report) -> bool needs { Directory, std.sys.Stdio } {
+    let buf = std.bytes.Bytes.zeroed(1024)
+    let meta: Vec<u64> = [0,0,0,0,0,0,0,0,0]
+    loop {
+        if budget.remaining == 0 || budget.matches == 0 || Directory.clock_ms() >= budget.deadline { return false }
+        budget.remaining -= 1
+        let n = Directory.next(dir, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, 9))
+        if n == 0 { return true }
+        if n == -2 { return false }
+        if n < 0 || meta[0] == 0 || meta[8] != device { continue }
+        let name = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+            std.Malformed { .. } => { continue },
+        }
+        if meta[0] == 2 {
+            if depth <= 1 || system_protected(name) { continue }
+            let child = Directory.open(dir, name)
+            if child == 0 { continue }
+            defer Directory.close(child)
+            if Directory.device(child) != device { continue }
+            if !system_tree(child, join(path, name), device, group, depth-1, keep, mut budget, mut report) { return false }
+        } else {
+            // Next returns seven-day inactivity and link count. Avoid files
+            // shared by multiple names and entries unreadable by this user.
+            if meta[2] != 1 || meta[6] != 1 || meta[1] == 0 || !system_match(group, name) || system_protected(name) { continue }
+            let target = join(path, name)
+            if excluded(target, keep) || Directory.file(dir, name) != 1 { continue }
+            clean_add(target, meta[1], false, mut report)
+            budget.matches -= 1
+        }
+    }
+}
+
+priv fn system_preview(home: str, keep: Vec<str>, mut report: Report) needs { Directory, std.sys.Env, std.sys.Stdio } {
+    let root = if (std.sys.Env.var("MOLE_TEST_MODE") ?? "") == "1" {
+        join(home, ".sweep-system-fixture")
+    } else {
+        if (std.sys.Env.var("MOLE_TEST_NO_AUTH") ?? "") == "1" || Directory.login_home(home) != 1 { return }
+        "/"
+    }
+    let budget = SystemBudget { deadline: Directory.clock_ms() + 2000 }
+    for policy in [
+        SystemRoot { relative: "Library/Caches", group: .Caches, depth: 5 },
+        SystemRoot { relative: "Library/Logs/DiagnosticReports", group: .Reports, depth: 1 },
+        SystemRoot { relative: "private/var/log", group: .Logs, depth: 3 },
+        SystemRoot { relative: "Library/Logs/Adobe", group: .Reports, depth: 5 },
+        SystemRoot { relative: "Library/Logs/CreativeCloud", group: .Reports, depth: 5 },
+        SystemRoot { relative: "Library/Logs", group: .AdobeGC, depth: 1 },
+    ] {
+        let path = join(root, policy.relative)
+        let dir = Directory.open(0, path)
+        if dir == 0 { continue }
+        defer Directory.close(dir)
+        let device = Directory.device(dir)
+        if device == 0 || Directory.local(dir) != 1 { continue }
+        if !system_tree(dir, path, device, policy.group, policy.depth, keep, mut budget, mut report) {
+            std.sys.Stdio.eprintln("sweep: system preview incomplete. All system entries are review only.")
+            return
+        }
+    }
+}

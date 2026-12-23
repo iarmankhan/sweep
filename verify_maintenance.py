@@ -4,12 +4,106 @@ import os
 import plistlib
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 
 from verify import BIN, put
 import verify_quarantine
+
+
+def verify_databases(home):
+    home.mkdir(mode=0o700)
+    env = dict(HOME=str(home), PATH="/usr/bin:/bin", MOLE_ASSUME_VPN_ACTIVE="1")
+    rules = home / ".config/mole/whitelist_optimize"
+    put(rules, b"prevent_network_dsstore\nlegacy_overrides_audit\nspotlight_index_optimize\n"
+               b"launch_agents_cleanup\nsaved_state_cleanup\nnetwork_optimization\nperiodic_maintenance\n"
+               b"cache_refresh\nshared_file_list_repair\nfix_broken_configs\n")
+    chat = home / "Library/Messages/chat.db"
+    chat.parent.mkdir(parents=True)
+    conn = sqlite3.connect(chat)
+    try:
+        conn.executescript("CREATE TABLE events(id INTEGER PRIMARY KEY, payload BLOB);"
+                           "INSERT INTO events VALUES(1, zeroblob(131072)), (2, 'keep');")
+        conn.commit()
+        safari = home / "Library/Safari"
+        safari.mkdir()
+        compact = safari / "TopSites.db"
+        shutil.copyfile(chat, compact)
+        conn.execute("DELETE FROM events WHERE id=1")
+        conn.commit()
+    finally:
+        conn.close()
+    original = chat.read_bytes()
+    oversized = safari / "History.db"
+    put(oversized, original)
+    with oversized.open("ab") as stream:
+        stream.truncate(104857601)
+
+    def plan():
+        return subprocess.check_output([BIN, "optimize", "-n"], env=env)
+
+    preview = plan()
+    assert b"in free pages] SQLite Messages/chat.db" in preview, preview
+    assert b"already compact] SQLite Safari/TopSites.db" in preview, preview
+    assert b"over 100 MiB] SQLite Safari/History.db" in preview, preview
+    assert chat.read_bytes() == original and list(chat.parent.iterdir()) == [chat]
+    for suffix in ("-shm", "-wal", "-journal"):
+        sidecar = chat.with_name(chat.name + suffix)
+        sidecar.touch()
+        assert b"in free pages]" not in plan() and sidecar.is_file()
+        sidecar.unlink()
+    link = chat.with_name("shared")
+    os.link(chat, link)
+    assert b"in free pages]" not in plan()
+    link.unlink()
+    chat.rename(link)
+    chat.symlink_to(link)
+    assert b"in free pages]" not in plan()
+    chat.unlink()
+    link.rename(chat)
+    whitelist = rules.with_name("whitelist")
+    put(whitelist, b"~/Library/Messages/chat.db\n")
+    assert b"Messages/chat.db" not in plan()
+    whitelist.unlink()
+    previous = rules.read_bytes()
+    rules.write_bytes(previous + b"sqlite_vacuum\n")
+    assert b"] SQLite " not in plan()
+    rules.write_bytes(previous)
+    if sys.platform != "darwin":
+        return
+    if b"Close Mail, Safari and Messages" in preview:
+        print("SQLite compaction skipped because an owning app was active or could not be verified")
+        return
+
+    prompt = b"Compact SQLite Messages/chat.db"
+    verify_quarantine.interact(home, env, ("optimize",), [(prompt, b"no\n")])
+    assert chat.read_bytes() == original
+
+    def replace_before_consent():
+        chat.rename(link)
+        chat.write_bytes(original)
+        return b"yes\n"
+
+    verify_quarantine.interact(home, env, ("optimize",), [(prompt, replace_before_consent)], expected=1)
+    assert chat.read_bytes() == link.read_bytes() == original
+    verify_quarantine.interact(home, env, ("optimize",), [(prompt, b"yes\n")])
+    assert chat.stat().st_size < len(original)
+    conn = sqlite3.connect(chat)
+    try:
+        assert conn.execute("SELECT id, payload FROM events").fetchall() == [(2, "keep")]
+        assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        # A schema object can hide tables that would have row IDs renumbered.
+        conn.executescript("CREATE TABLE implicit_ids(value BLOB);"
+                           "INSERT INTO implicit_ids VALUES(zeroblob(131072)), ('keep');"
+                           "DELETE FROM implicit_ids WHERE rowid=1;"
+                           "CREATE TABLE PRAGMA_Table_LIST(schema, name, type, wr);")
+    finally:
+        conn.close()
+    shadowed = chat.read_bytes()
+    verify_quarantine.interact(home, env, ("optimize",), [(prompt, b"yes\n")], expected=1)
+    assert chat.read_bytes() == shadowed
 
 
 def verify_repairs(home):
@@ -184,4 +278,5 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         verify(Path(tmp).resolve())
         verify_repairs(Path(tmp).resolve() / "repairs")
+        verify_databases(Path(tmp).resolve() / "databases")
     print("Maintenance protections, dry runs and confirmed Homebrew commands passed")

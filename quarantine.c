@@ -274,3 +274,18 @@ int32_t sweep_q_candidate(uint64_t parent, const uint8_t *name, size_t n,
     if (ok) stamp(&st, out);
     return ok;
 }
+
+// Untracked alone is insufficient for irreversible removal.
+int32_t sweep_q_ignored(const uint8_t *path, size_t n, const uint8_t *file, size_t size) {
+    char p[PATH_MAX], name[NAME_MAX + 2];
+    if (!n || n >= sizeof p || path[0] != '/' || memchr(path, 0, n) ||
+        !leaf(name, file, size)) return 0;
+    memcpy(p, path, n);
+    p[n] = 0;
+    // A trailing slash preserves directory-only rules after the move.
+    name[size] = '/';
+    name[size + 1] = 0;
+    char *argv[] = {"/usr/bin/git", "-C", p, "-c", "core.fsmonitor=false",
+                    "check-ignore", "-q", "--", name, NULL};
+    return probe(argv, "");
+}

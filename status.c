@@ -8,6 +8,8 @@
 #include <IOKit/ps/IOPowerSources.h>
 #include <IOKit/ps/IOPSKeys.h>
 #include <libproc.h>
+#include <sys/proc.h>
+#include <sys/proc_info.h>
 #include <sys/mount.h>
 #include <mach/mach.h>
 #include <net/if_dl.h>
@@ -424,16 +426,6 @@ static void details(uint64_t *v, char *text) {
         v[SWAP_USED] = swap.xsu_used;
         v[SWAP_TOTAL] = swap.xsu_total;
     }
-    // Count processes without exporting command lines or arguments.
-    int bytes = proc_listpids(PROC_ALL_PIDS, 0, NULL, 0);
-    if (bytes > 0 && bytes < 4 * 1024 * 1024) {
-        pid_t *pids = malloc(bytes);
-        if (pids) {
-            int used = proc_listpids(PROC_ALL_PIDS, 0, pids, bytes);
-            if (used > 0) v[PROCESSES] = used / sizeof(pid_t);
-            free(pids);
-        }
-    }
     mach_port_t host = mach_host_self();
     processor_info_array_t info = NULL;
     mach_msg_type_number_t count = 0;
@@ -496,12 +488,7 @@ static void details(uint64_t *v, char *text) {
         v[SWAP_TOTAL] = info.totalswap * (uint64_t)info.mem_unit;
         v[SWAP_USED] = (info.totalswap - info.freeswap) * (uint64_t)info.mem_unit;
     }
-    DIR *proc = opendir("/proc");
-    if (proc) {
-        struct dirent *entry;
-        while ((entry = readdir(proc))) if (entry->d_name[0] >= '0' && entry->d_name[0] <= '9') v[PROCESSES]++;
-        closedir(proc);
-    }
+
 }
 #endif
 
@@ -630,4 +617,123 @@ int32_t sweep_ipv6(const uint8_t *raw, size_t len) {
     memcpy(text, raw, len);
     text[len] = 0;
     return inet_pton(AF_INET6, text, &address) == 1;
+}
+
+// Five words per row: PID, parent, zombie, CPU in tenths of a percent, RSS.
+// Read only kernel metadata. Never request argv, environment or process paths.
+static void short_name(uint8_t *dest, const char *name, size_t n) {
+    if (!n || n >= 32) return;
+    for (size_t i = 0; i < n; i++) {
+        char c = name[i];
+        if ((c < 'a' || c > 'z') && (c < 'A' || c > 'Z') &&
+            (c < '0' || c > '9') && c != '-' && c != '_' && c != '.') return;
+    }
+    memcpy(dest, name, n);
+    dest[n] = 0;
+}
+
+#ifdef __APPLE__
+// As in Mole's Darwin collector, sum the per-thread scheduler usage. An
+// inaccessible task contributes only its process identity to zombie grouping.
+static int task_usage(pid_t pid, uint64_t *row, size_t *remaining) {
+    struct proc_taskinfo task;
+    if (!*remaining || proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &task, sizeof task) != sizeof task) return 0;
+    uint64_t ids[1024];
+    int bytes = proc_pidinfo(pid, PROC_PIDLISTTHREADS, 0, ids, sizeof ids);
+    if (bytes <= 0 || (size_t)bytes >= sizeof ids || (size_t)bytes % sizeof *ids) return 0;
+    size_t count = (size_t)bytes / sizeof *ids;
+    if (count > *remaining) return 0;
+    *remaining -= count;
+    uint64_t cpu = 0;
+    for (size_t i = 0; i < count; i++) {
+        struct proc_threadinfo thread;
+        if (proc_pidinfo(pid, PROC_PIDTHREADINFO, ids[i], &thread, sizeof thread) != sizeof thread) return 0;
+        if (thread.pth_cpu_usage > 0) cpu += thread.pth_cpu_usage;
+    }
+    row[3] = cpu;
+    row[4] = task.pti_resident_size;
+    return 1;
+}
+#else
+// Parse the fixed fields after the final ')' in /proc/PID/stat. comm
+// itself may contain spaces, right parentheses, or even a newline.
+static int linux_task(const char *id, uint64_t *row, uint8_t *name, double now, long hz, long pagesize) {
+    char path[64], line[2048];
+    if (snprintf(path, sizeof path, "/proc/%s/stat", id) >= (int)sizeof path) return 0;
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    size_t n = fread(line, 1, sizeof line - 1, f);
+    fclose(f);
+    line[n] = 0;
+    char *left = strchr(line, '('), *right = strrchr(line, ')');
+    if (!left || !right || right <= left || right[1] != ' ') return 0;
+    char state;
+    unsigned parent;
+    uint64_t user, system, start;
+    int64_t rss;
+    if (sscanf(right + 2, "%c %u %*s %*s %*s %*s %*s %*s %*s %*s %*s "
+               "%" SCNu64 " %" SCNu64 " %*s %*s %*s %*s %*s %*s %" SCNu64 " %*s %" SCNd64,
+               &state, &parent, &user, &system, &start, &rss) != 6) return 0;
+    row[0] = strtoull(id, NULL, 10);
+    row[1] = parent;
+    row[2] = state == 'Z';
+    double age = now * hz - (double)start;
+    if (age >= 1) row[3] = (uint64_t)(1000.0 * (user + system) / age);
+    if (rss > 0) row[4] = (uint64_t)rss * pagesize;
+    short_name(name, left + 1, (size_t)(right - left - 1));
+    return 1;
+}
+#endif
+
+int32_t sweep_processes(uint64_t *rows, size_t count, uint8_t *names, size_t size) {
+    size_t limit = count / 5, n = 0;
+    if (!limit || limit > 4096 || size / 32 < limit) return -1;
+    memset(rows, 0, limit * 5 * sizeof *rows);
+    memset(names, 0, limit * 32);
+#ifdef __APPLE__
+    int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0};
+    size_t bytes = limit * sizeof(struct kinfo_proc);
+    struct kinfo_proc *list = malloc(bytes);
+    if (!list) return -1;
+    if (sysctl(mib, 4, list, &bytes, NULL, 0) || bytes % sizeof *list) {
+        free(list);
+        return -1;
+    }
+    size_t threads = 16384;
+    for (size_t i = 0; i < bytes / sizeof *list; i++) {
+        const struct kinfo_proc *p = list + i;
+        pid_t pid = p->kp_proc.p_pid;
+        if (pid <= 0) continue;
+        uint64_t *row = rows + n * 5;
+        row[0] = pid;
+        row[1] = p->kp_eproc.e_ppid > 0 ? (uint64_t)p->kp_eproc.e_ppid : 0;
+        row[2] = p->kp_proc.p_stat == SZOMB;
+        short_name(names + 32*n, p->kp_proc.p_comm, strnlen(p->kp_proc.p_comm, sizeof p->kp_proc.p_comm));
+        // State 0 is sampled, 1 is a zombie, 2 has identity only.
+        if (!row[2] && !task_usage(pid, row, &threads)) row[2] = 2;
+        n++;
+    }
+    free(list);
+#else
+    long hz = sysconf(_SC_CLK_TCK), pagesize = sysconf(_SC_PAGESIZE);
+    struct timespec uptime;
+    if (hz <= 0 || pagesize <= 0 || clock_gettime(CLOCK_BOOTTIME, &uptime)) return -1;
+    double now = uptime.tv_sec + uptime.tv_nsec / 1e9;
+    DIR *proc = opendir("/proc");
+    if (!proc) return -1;
+    size_t visited = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(proc);
+        if (!entry) {
+            if (errno) n = 0;
+            break;
+        }
+        if (entry->d_name[0] < '0' || entry->d_name[0] > '9') continue;
+        if (++visited > limit) { n = 0; break; }
+        if (linux_task(entry->d_name, rows + n*5, names + n*32, now, hz, pagesize)) n++;
+    }
+    closedir(proc);
+#endif
+    return n ? (int32_t)n : -1;
 }

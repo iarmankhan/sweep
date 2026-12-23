@@ -2,22 +2,28 @@
 namespace sweep
 
 pub extern service Directory {
+    fn database(dir: u64, path: [u8], mut info: [u64], apply: i32) -> i32 = "sweep_database"
     fn app_plan(trash: u64) -> u64 = "sweep_app_plan"
     fn app_add(plan: u64, source: u64, name: [u8], dest: [u8], stamp: [u64]) -> i32 = "sweep_app_add"
     fn app_purge(plan: u64, trash: u64, ticket: [u8], stage: u64) -> i32 = "sweep_app_purge"
     fn app_release(plan: u64) = "sweep_app_release"
+    fn app_absent(id: [u8]) -> i32 = "sweep_app_absent"
     fn app_unique(path: [u8], id: [u8]) -> i32 = "sweep_app_unique"
     fn app_info(dir: u64, mut buf: [u8]) -> i64 = "sweep_app_info"
     fn app_entry(dir: u64, name: [u8], mut meta: [u64]) -> i32 = "sweep_app_entry"
     fn app_link(dir: u64, name: [u8], mut buf: [u8]) -> i64 = "sweep_app_link"
     fn flush_allowed() -> i32 = "sweep_flush_allowed"
     fn device(dir: u64) -> u64 = "sweep_external_device"
+    fn login_home(home: [u8]) -> i32 = "sweep_login_home"
     fn local(dir: u64) -> i32 = "sweep_external_local"
     fn editor_idle(owner: [u8]) -> i32 = "sweep_editor_idle"
     fn volume_info(dir: u64, mut text: [u8]) -> i32 = "sweep_volume_info"
     fn canonical(path: [u8], mut out: [u8]) -> i64 = "sweep_external_canonical"
     fn external_uuid(dir: u64, mut out: [u8]) -> i32 = "sweep_external_uuid"
     fn external_writable(dir: u64) -> i32 = "sweep_external_writable"
+    fn spotlight_probe(mode: i32) -> i32 = "sweep_spotlight_probe"
+    fn permission_issue(dir: u64) -> i32 = "sweep_permission_issue"
+    fn agent_xml(input: [u8], mut out: [u8]) -> i64 = "sweep_agent_xml"
     fn lint_plist(dir: u64, name: [u8]) -> i32 = "sweep_lint_plist"
     fn mounted(dir: u64) -> i32 = "sweep_external_mounted"
     fn fixture_root(home: [u8], root: [u8], mut buf: [u8]) -> i64 = "sweep_external_fixture_root"
@@ -29,10 +35,13 @@ pub extern service Directory {
     fn clock_ms() -> u64 = "sweep_clock_ms"
     fn menu_state(state: i32) = "sweep_menu_state"
     fn menu_key() -> i32 = "sweep_menu_key"
+    fn browse_key() -> i32 = "sweep_menu_browse_key"
+    fn browse_size() -> i32 = "sweep_menu_browse_size"
     fn menu_screen() -> i32 = "sweep_menu_screen"
     fn ipv6(raw: [u8]) -> i32 = "sweep_ipv6"
     fn proxy(mut text: [u8]) -> i32 = "sweep_proxy"
     fn interfaces(mut counters: [u64], mut text: [u8]) -> i32 = "sweep_interfaces"
+    fn processes(mut rows: [u64], mut names: [u8]) -> i32 = "sweep_processes"
     fn metrics(mut counters: [u64], mut text: [u8]) -> i32 = "sweep_metrics"
     fn pause_ms(ms: u64) -> i32 = "sweep_pause_ms"
     fn slim_stage(app: [u8], base: [u8], id: [u8], mut out: [u8]) -> i64 = "sweep_slim_stage"
@@ -58,8 +67,9 @@ pub extern service Directory {
 @derive(std.Json)
 priv struct Item { path: str, bytes: u64, is_dir: bool = false, partial: bool = false, review_only: bool = false }
 
-@derive(std.Json)
 priv struct Report {
+    // Internal identities are never serialized to an inventory.
+    identities: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>(),
     review_only: Vec<str> = [],
     mode: str,
     bytes: u64 = 0,
@@ -149,11 +159,7 @@ priv fn dotnet_project(parent: u64) -> bool needs { Directory } fails { std.os.E
 // e1180cc). Restrict matching to artifacts with corroborating file markers.
 priv fn discover(parent: u64, dir: u64, name: str) -> Option<Task> needs { Directory } fails { std.os.Errno } {
     let matches = match kind(name) {
-        .Node => file(parent, "package.json")? && (
-            ((file(parent, "package-lock.json")? || file(parent, "npm-shrinkwrap.json")?) && file(dir, ".package-lock.json")?) ||
-            (file(parent, "pnpm-lock.yaml")? && file(dir, ".modules.yaml")?) ||
-            (file(parent, "yarn.lock")? && (file(dir, ".yarn-integrity")? || file(dir, ".yarn-state.yml")?))
-        ),
+        .Node => node_record(parent, dir)? != "",
         .Target => file(parent, "Cargo.toml")? || file(parent, "pom.xml")?,
         .Venv => file(dir, "pyvenv.cfg")?,
         .Web => file(parent, "package.json")?,
@@ -207,7 +213,7 @@ priv fn protected(name: str, top: bool) -> bool {
 }
 
 @derive(Copy)
-priv enum Task { Discover, Size, Candidate, Nested, Apps, Installer(u64), Large(u64), Caches(u64) }
+priv enum Task { Discover, Size, Candidate, Nested(u64), Activity(u64), Apps, Installer(u64), Large(u64), Caches(u64) }
 
 // Keep terminal controls and directional overrides out of human output.
 pub fn terminal_path(path: str) -> str {
@@ -229,18 +235,27 @@ priv fn join(path: str, name: str) -> str {
 // Size and candidate walks never add rows, so totals cannot overlap.
 priv fn walk(dir: u64, path: str, task: Task, depth: u64, mut report: Report) -> Option<u64> needs { Directory, std.sys.Stdio } {
     let buf = std.bytes.Bytes.zeroed(1024)
-    let meta: Vec<u64> = [0, 0, 0]
+    let meta: Vec<u64> = [0,0,0,0,0,0,0,0,0,0,0,0]
+    let installed = if task is .Nested(stamp) { stamp }
+        else if task is .Candidate && (path == "node_modules" || path.ends_with("/node_modules")) {
+            let .Some(stamp) = node_install_time(dir) else { problem(path, mut report); return .None }
+            stamp
+        } else { 0u64 }
     // Mole searches six levels for targets. Once selected, inspect the
     // complete subtree so nested protected files still disqualify a move.
     if report.mode == "purge" && task is .Discover && depth >= 6 { return .Some(0) }
-    let device = if report.mode == "purge" { Directory.device(dir) } else { 0u64 }
-    if report.mode == "purge" && (device == 0 || (depth == 0 && Directory.local(dir) != 1)) {
+    let checking = report.mode == "purge" || report.mode == "inactive"
+    let device = if checking { Directory.device(dir) } else { 0u64 }
+    if checking && (device == 0 || (depth == 0 && Directory.local(dir) != 1)) {
         problem(path, mut report)
         return .None
     }
-    let fields = if report.mode == "inactive" { 3u64 } else { 2u64 }
+    let fields = if installed != 0 { 12u64 } else if report.mode == "purge" && task is .Discover { 9u64 } else if report.mode == "inactive" { 3u64 } else { 2u64 }
     let total: u64 = 0
     loop {
+        if task is .Activity(limit) {
+            if Directory.clock_ms() >= limit { problem(path, mut report); return .None }
+        }
         let n = Directory.next(dir, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, fields))
         if n == 0 { break }
         if n < 0 {
@@ -254,8 +269,13 @@ priv fn walk(dir: u64, path: str, task: Task, depth: u64, mut report: Report) ->
                 continue
             },
         }
-        if report.mode == "inactive" && meta[2] != 1 { return .None }
-        if task is .Candidate | .Nested && protected(name, task is .Candidate) { return .None }
+        // The root mtime is checked separately. Like Mole, consider changes
+        // to files below it, excluding only regular Finder metadata. Remain
+        // conservative for links and special files.
+        if report.mode == "inactive" && meta[2] != 1 &&
+            (meta[0] == 0 || (meta[0] == 1 && name != ".DS_Store")) { return .None }
+        if task is .Candidate | .Nested(_) && protected(name, task is .Candidate) { return .None }
+        if installed != 0 && meta[0] == 1 && name != ".DS_Store" && meta[11] > installed { return .None }
         if meta[0] == 0 { continue }
         let size = meta[1]
         if meta[0] == 2 {
@@ -310,8 +330,12 @@ priv fn walk(dir: u64, path: str, task: Task, depth: u64, mut report: Report) ->
                 .Caches(_) => planned,
                 .Apps => if suffix_matches(name, ".app") { .Size } else { .Apps },
                 .Installer(_) => if suffix_matches(name, ".pkg") || suffix_matches(name, ".mpkg") { .Size } else { task },
-                .Large(_) => task,
-                .Candidate | .Nested => .Nested,
+                .Large(_) | .Activity(_) => task,
+                // Only top-level tool caches are exempt from the mtime test.
+                // Keep walking them for protected repositories and keypairs.
+                .Candidate if installed != 0 && (name == ".cache" || name == ".vite" ||
+                    name == ".vite-temp" || name == ".vitest-cache") => .Nested(0),
+                .Candidate | .Nested(_) => .Nested(installed),
             }
             let errors = report.errors
             let .Some(count) = walk(child, child_path, next, depth + 1, mut report) else {
@@ -321,6 +345,9 @@ priv fn walk(dir: u64, path: str, task: Task, depth: u64, mut report: Report) ->
             if next is .Candidate && errors != report.errors { continue }
             size = count
             if next is .Candidate || (next is .Size && !(task is .Size)) {
+                if report.mode == "purge" && next is .Candidate && !review {
+                    report.identities.insert(child_path.clone(), [meta[8], meta[7]])
+                }
                 report.items.push(Item { path: child_path, bytes: size, is_dir: true, partial: errors != report.errors, review_only: review })
             }
         } else {
@@ -331,7 +358,7 @@ priv fn walk(dir: u64, path: str, task: Task, depth: u64, mut report: Report) ->
                     if task is .Installer(_) && !installer_file(dir, name, size) { continue }
                     report.items.push(Item { path: join(path, name), bytes: size })
                 },
-                .Size | .Candidate | .Nested => {},
+                .Size | .Candidate | .Nested(_) | .Activity(_) => {},
             }
         }
         if size > 18446744073709551615u64 - total {
@@ -344,22 +371,30 @@ priv fn walk(dir: u64, path: str, task: Task, depth: u64, mut report: Report) ->
 }
 
 // Recheck the marker and all protected descendants using the open directory.
-pub fn approved(parent: u64, child: u64, name: str, path: str, unattended: bool) -> bool needs { Directory, std.sys.Stdio } {
+priv fn verified_output(parent: u64, child: u64, name: str, path: str, unattended: bool) -> Option<u64> needs { Directory, std.sys.Stdio } {
     let candidate = try { discover(parent, child, name)? } catch {
-        std.os.Errno { .. } => { return false },
+        std.os.Errno { .. } => { return .None },
     }
-    let .Some(Task.Candidate) = candidate else { return false }
-    approved_cache(child, path, unattended)
+    let .Some(Task.Candidate) = candidate else { return .None }
+    verified_cache(child, path, unattended)
 }
 
-pub fn approved_cache(child: u64, path: str, unattended: bool) -> bool needs { Directory, std.sys.Stdio } {
+priv fn verified_cache(child: u64, path: str, unattended: bool) -> Option<u64> needs { Directory, std.sys.Stdio } {
     // SwiftPM --scratch-path can reuse another tool's artifact name.
     // Recheck the open directory even when the caller supplied a path directly.
     let tag = build_tag(child)
-    if tag is .SwiftPM || (tag is .Cargo && kind(basename(path)) is .Other) { return false }
+    if tag is .SwiftPM || (tag is .Cargo && kind(basename(path)) is .Other) { return .None }
     let report = Report { mode: if unattended { "inactive" } else { "scan" } }
-    let .Some(_) = walk(child, path, Task.Candidate, 0, mut report) else { return false }
-    report.errors == 0
+    let .Some(bytes) = walk(child, path, Task.Candidate, 0, mut report) else { return .None }
+    if report.errors == 0 { .Some(bytes) } else { .None }
+}
+
+pub fn approved(parent: u64, child: u64, name: str, path: str, unattended: bool) -> bool needs { Directory, std.sys.Stdio } {
+    verified_output(parent, child, name, path, unattended) is .Some(_)
+}
+
+pub fn approved_cache(child: u64, path: str, unattended: bool) -> bool needs { Directory, std.sys.Stdio } {
+    verified_cache(child, path, unattended) is .Some(_)
 }
 
 priv fn display_size(n: u64) -> str {

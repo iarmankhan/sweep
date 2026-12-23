@@ -48,6 +48,8 @@ priv struct Metrics {
     cpu: CpuInfo, gpu: Vec<GpuInfo>, memory: MemoryInfo, disks: Vec<DiskInfo>, hardware: HardwareInfo,
     batteries: Vec<BatteryInfo>, thermal: ThermalInfo, network_history: TrafficHistory,
     health_score: u64, health_score_msg: str,
+    top_processes: Vec<ProcessInfo>, process_collected_at: str, process_stale: bool,
+    zombie_count: Option<u64>, zombie_parents: Vec<ZombieParent>, zombie_parents_complete: bool,
     trash_size: u64, trash_approx: bool, proxy: ProxyStatus, disk_io: Option<Transfer>, network: Vec<Traffic>,
 }
 
@@ -78,7 +80,7 @@ priv fn gauge(pct: u64, color: bool) -> str {
     "\x1b[38;5;203m${fill}\x1b[38;5;240m${rest}\x1b[0m  ${pad}${pct}%"
 }
 
-priv fn dashboard(m: Metrics, screen: i32) -> str {
+priv fn dashboard(m: Metrics, screen: i32, partial: bool) -> str {
     let color = screen == 2 || screen == 4
     let title = if color { "\x1b[1;38;5;203m◆  SWEEP\x1b[0m" } else { "SWEEP" }
     if screen < 3 {
@@ -109,7 +111,7 @@ priv fn dashboard(m: Metrics, screen: i32) -> str {
     let cpu = gauge(m.cpu.usage.to_u64(), color)
     let mem = gauge(m.memory.used_percent.to_u64(), color)
     let disk = gauge(m.disks[0].used_percent.to_u64(), color)
-    "${title}   ${name}   up ${m.uptime}\n\nCPU     ${cpu}   ${m.cpu.logical_cpu} logical CPUs${graphics}\nMemory  ${mem}   ${used} / ${ram}${pressure}\nDisk    ${disk}   ${free} available\n${throughput}${traffic}${power}\n\nHealth  ${m.health_score}/100    ${m.health_score_msg}\n\nEnter to exit"
+    "${title}   ${name}   up ${m.uptime}\n\nCPU     ${cpu}   ${m.cpu.logical_cpu} logical CPUs${graphics}\nMemory  ${mem}   ${used} / ${ram}${pressure}\nDisk    ${disk}   ${free} available\n${throughput}${traffic}${power}${process_card(m.top_processes, partial)}\n\nHealth  ${m.health_score}/100    ${m.health_score_msg}\n\nEnter to exit"
 }
 
 priv fn delta(now: u64, before: u64) -> u64 {
@@ -247,6 +249,7 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
         std.sys.Stdio.eprintln("sweep: unable to sample system metrics")
         return 1
     }
+    let processes = ProcessSample {}
     let previous_links = links()
     let last = Directory.clock_ms()
     let delay: u64 = 30
@@ -288,9 +291,14 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
                 note: if v[37] == 0 { "Usage unavailable" } else { "" } })
         }
         if now >= trash.refresh { trash = trash_sample(now) }
+        let stale = now < processes.refresh
+        if !stale { processes = sample_processes(now, time, v[3]) }
         let m = Metrics {
             path: path.clone(), capacity: sizes[0], available: sizes[1],
-            host: host, collected_at: time, uptime_seconds: v[5], uptime: up_for(v[5]), platform: platform.trim(), procs: v[23],
+            host: host, collected_at: time, uptime_seconds: v[5], uptime: up_for(v[5]), platform: platform.trim(),
+            procs: processes.count, top_processes: processes.top.clone(), process_collected_at: processes.at.clone(),
+            process_stale: stale || processes.at.is_empty(), zombie_count: processes.zombies,
+            zombie_parents: processes.parents.clone(), zombie_parents_complete: processes.complete,
             hardware: HardwareInfo { model: sample_text(text, 448, 128), cpu_model: sample_text(text, 576, 128),
                 total_ram: display_size(v[3]).replace("iB", "B"), disk_size: display_size(sizes[0]).replace("iB", "B"), os_version: os.trim() },
             cpu: move cpu, gpu: move gpu,
@@ -312,7 +320,7 @@ priv fn status_command(words: Vec<str>, json: bool, watch: bool, interval: str, 
                 std.sys.Stdio.write_out("CPU ${m.cpu.usage.to_u64()}%   Memory ${ram.to_u64()}%   Disk ${disk.to_u64()}%   Health ${m.health_score}/100\n")?
                 return 0
             }
-            std.sys.Stdio.write_out("\x1b[H\x1b[2J${dashboard(m, screen)}\n")?
+            std.sys.Stdio.write_out("\x1b[H\x1b[2J${dashboard(m, screen, processes.partial)}\n")?
             if Directory.pause_ms(0) != 0 { return 0 }
         } else {
             std.sys.Stdio.write_out("${std.json.encode(m)}\n")?

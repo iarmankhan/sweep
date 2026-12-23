@@ -1,4 +1,4 @@
-"""Run reversible moves only in a private synthetic HOME on the local filesystem."""
+"""Test moves and explicit permanent removal only in a private synthetic HOME on the local filesystem."""
 import json
 import os
 from pathlib import Path
@@ -218,10 +218,11 @@ def verify(home):
         cli("purge", *args)
         assert target.stat().st_ino == before and not history()
     cli("quarantine", target, "-n", "--apply", ok=False)
-    cli("purge", "--yes", ok=False)
+    assert "No items selected" in cli("purge", "--yes")
     old = time.time() - 8 * 86400
+    (target / ".DS_Store").write_bytes(b"view")
     os.utime(target, (old, old))
-    cli("purge", "--yes", ok=False)  # recent descendant
+    assert "1 recent" in cli("purge", "--yes")  # recent descendant
     os.utime(data, (old, old))
     env["MOLE_DRY_RUN"] = "1"
     cli("purge", "--yes")
@@ -241,10 +242,14 @@ def verify(home):
     cli("purge", "--yes", ok=False)
     assert target.exists() and not history()
     agent.unlink()
-    agent.write_bytes(plistlib.dumps(unrelated))
+    if sys.platform == "darwin":
+        agent.write_bytes(plistlib.dumps(dict(unrelated, WorkingDirectory=str(project)), fmt=plistlib.FMT_BINARY))
+        cli("purge", "--yes", ok=False)
+        assert target.exists() and not history()
+    agent.write_bytes(plistlib.dumps(unrelated, fmt=plistlib.FMT_BINARY if sys.platform == "darwin" else plistlib.FMT_XML))
     whitelist = config / "whitelist"
     whitelist.write_text(f"{data}\n")
-    cli("purge", "--yes", ok=False)
+    assert "1 protected" in cli("purge", "--yes")
     assert target.exists() and not history()
     blocked(target)
     whitelist.unlink()
@@ -263,9 +268,21 @@ def verify(home):
     assert paths.read_bytes() == imported
     (home / ".config/sweep/purge_paths").unlink()
     with data.open("rb"):
-        cli("purge", "--yes", ok=False)
+        assert "Purge incomplete" in cli("purge", "--yes", ok=False)
         assert target.exists() and not history()
-    cli("purge", "--yes")
+    # A recent sibling should not make a successful batch fail. Finder
+    # metadata alone should not block an otherwise inactive artifact.
+    sibling = project / "other/target"
+    sibling.mkdir(parents=True)
+    (sibling.parent / "Cargo.toml").touch()
+    assert str(sibling) not in {row["path"] for row in json.loads(cli("purge", "-n", "--json"))["items"]}
+    env["MOLE_PURGE_INCLUDE_EMPTY"] = "1"
+    assert str(sibling) in {row["path"] for row in json.loads(cli("purge", "-n", "--json"))["items"]}
+    del env["MOLE_PURGE_INCLUDE_EMPTY"]
+    (sibling / "fresh").write_bytes(b"recent")
+    summary = cli("purge", "--yes")
+    assert "Purge complete" in summary and "Quarantined: 1" in summary and "1 recent" in summary
+    assert (sibling / "fresh").read_bytes() == b"recent"
     [entry] = json.loads(cli("history", "--json", "--limit", "1"))
     assert not target.exists() and entry["path"] == str(target)
     cli("restore", entry["receipt"], "--apply")
@@ -313,8 +330,54 @@ def verify(home):
         assert not list(trash.iterdir()) and history() == [entry]
 
 
+def verify_permanent_purge(home):
+    env = dict(HOME=str(home), PATH=os.environ["PATH"], GIT_CONFIG_GLOBAL=os.devnull)
+    project = home / "dev/client"
+    target = project / "target"
+    target.mkdir(parents=True)
+    (project / "Cargo.toml").touch()
+    trash = home / ".Trash"
+    trash.mkdir()
+    subprocess.run(["git", "init", "-q", project], env=env, check=True)
+    data = target / "build" / "artifact"
+    data.parent.mkdir()
+    data.write_bytes(b"fixture")
+    old = time.time() - 9 * 86400
+    for entry in (data, data.parent, target):
+        os.utime(entry, (old, old))
+
+    def run(*args, expected=0):
+        result = subprocess.run([BINARY, "purge", "--permanent", *args], env=env, cwd=home,
+                                timeout=45, capture_output=True)
+        assert result.returncode == expected, result
+        return result.stdout
+
+    run(expected=2)
+    run("--yes", expected=1)  # Not ignored by Git.
+    (project / ".gitignore").write_text("/target/\n")
+    run("--yes", "-n")
+    env["MOLE_DRY_RUN"] = "1"
+    run("--yes")
+    del env["MOLE_DRY_RUN"]
+    sibling = home / "sibling"
+    os.link(data, sibling)
+    run("--yes", expected=1)
+    assert data.read_bytes() == sibling.read_bytes() and not list(trash.iterdir())
+    sibling.unlink()
+    assert b"Permanently removed" in run("--yes")
+    assert not target.exists() and not list(trash.iterdir())
+    audit = json.loads(subprocess.check_output([BINARY, "history", "--json"], env=env))
+    assert Path(audit["logs"]["operations"]).is_file()
+    entry, = audit["sessions"]
+    assert entry["command"] == "purge" and entry["actions"]["removed"] == 1
+    assert entry["size"] == "7B" and entry["items"] == 1
+    assert not (home / ".sweep-quarantine").exists() and (project / "Cargo.toml").exists()
+
+
 if __name__ == "__main__":
     os.umask(0o077)
+    with tempfile.TemporaryDirectory() as tmp:
+        verify_permanent_purge(Path(tmp).resolve())
     with tempfile.TemporaryDirectory() as tmp:
         verify_installer_index(Path(tmp).resolve())
     with tempfile.TemporaryDirectory() as tmp:

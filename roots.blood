@@ -219,6 +219,7 @@ priv fn combined(roots: Vec<str>, mode: str, optional: bool, debug: bool, includ
                 problem(item.path, mut report)
                 continue
             }
+            if part.identities.lookup(item.path) is .Some(id) { report.identities.insert(item.path.clone(), id.clone()) }
             report.bytes += item.bytes
             report.items.push(move item)
         }

@@ -140,3 +140,79 @@ priv fn swift_outputs(dir: u64, path: str, depth: u64, index: bool, mut report: 
         }
     }
 }
+
+// Classify only passive, preselection checks here. A fresh safety walk
+// runs against the opened directory immediately before a move.
+@derive(Copy)
+priv enum Activity { Recent, Old, Unverified }
+
+@derive(Copy)
+priv struct ActivityBudget { per_item: u64, remaining: u64 }
+
+priv fn activity_ms(key: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    let value = std.sys.Env.var(key) ?? ""
+    let seconds = positive(value)
+    if seconds == 0 || seconds > 86400 || value.starts_with("0") { fallback } else { seconds * 1000 }
+}
+
+priv fn activity_budget() -> ActivityBudget needs { std.sys.Env } {
+    ActivityBudget {
+        per_item: activity_ms("MO_PURGE_ACTIVITY_TIMEOUT_SEC", activity_ms("MOLE_TIMEOUT_MEDIUM_PROBE_SEC", 5000)),
+        remaining: activity_ms("MO_PURGE_ACTIVITY_TOTAL_TIMEOUT_SEC", activity_ms("MOLE_TIMEOUT_HINT_SCAN_SEC", 15000)),
+    }
+}
+
+priv fn classify_activity(dir: u64, path: str, mut budget: ActivityBudget) -> Activity needs { Directory, std.sys.Stdio } {
+    if Directory.modified(dir) == 0 { return .Unverified }
+    if Directory.inactive(dir) != 1 { return .Recent }
+    let start = Directory.clock_ms()
+    if start == 0 || budget.remaining == 0 { return .Unverified }
+    let limit = start + if budget.remaining < budget.per_item { budget.remaining } else { budget.per_item }
+    let report = Report { mode: "inactive" }
+    let bytes = walk(dir, path, Task.Activity(limit), 0, mut report)
+    let end = Directory.clock_ms()
+    if end < start { return .Unverified }
+    let elapsed = end - start
+    budget.remaining = if elapsed >= budget.remaining { 0u64 } else { budget.remaining - elapsed }
+    if report.errors > 0 || end >= limit { return .Unverified }
+    if bytes.is_none() { .Recent } else { .Old }
+}
+
+// Match Mole's lockfile / install record pairs in package-manager order.
+// A lockfile alone says nothing about whether this tree can be rebuilt.
+priv fn node_record(parent: u64, dir: u64) -> str needs { Directory } fails { std.os.Errno } {
+    if !file(parent, "package.json")? { return "" }
+    if (file(parent, "package-lock.json")? || file(parent, "npm-shrinkwrap.json")?) &&
+        file(dir, ".package-lock.json")? { return ".package-lock.json" }
+    if file(parent, "pnpm-lock.yaml")? && file(dir, ".modules.yaml")? { return ".modules.yaml" }
+    if file(parent, "yarn.lock")? {
+        if file(dir, ".yarn-integrity")? { return ".yarn-integrity" }
+        if file(dir, ".yarn-state.yml")? { return ".yarn-state.yml" }
+    }
+    ""
+}
+
+// Resolve the record from the pinned candidate on every verification pass.
+// The sibling stream must not consume entries from the safety walk itself.
+priv fn node_install_time(dir: u64) -> Option<u64> needs { Directory } {
+    let parent = Directory.open(dir, "..")
+    if parent == 0 { return .None }
+    defer Directory.close(parent)
+    let marker = try { node_record(parent, dir)? } catch { std.os.Errno { .. } => { return .None }, }
+    if marker.is_empty() { return .None }
+    let stream = Directory.open(dir, ".")
+    if stream == 0 { return .None }
+    defer Directory.close(stream)
+    let buf = std.bytes.Bytes.zeroed(1024)
+    let meta: Vec<u64> = [0,0,0,0,0,0,0,0,0,0,0,0]
+    loop {
+        let n = Directory.next(stream, mut buf.slice_mut(0, 1024), mut meta.items.slice_mut(0, 12))
+        if n <= 0 { return .None }
+        let name = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+            std.Malformed { .. } => { return .None },
+        }
+        if name != marker { continue }
+        if meta[0] != 1 || meta[11] == 0 || meta[11] == 18446744073709551615u64 { return .None }
+        return .Some(meta[11])
+    }
+}

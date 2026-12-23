@@ -102,33 +102,57 @@ done:
 
 // Append only summary counters to a private, bounded log. Never replace a
 // pre-existing file, follow a link, or include names from scanned folders.
-int32_t sweep_debug_log(uint64_t home, uint64_t items, uint64_t bytes, uint64_t errors, int32_t preview) {
+static int append_summary(uint64_t home, const char *subdir, const char *file, const char *line, size_t n) {
     struct stat st;
-    struct utsname sys;
     int root = dirfd((DIR *)(uintptr_t)home);
-    if (fstat(root, &st) || st.st_uid != geteuid() || (st.st_mode & 0022) || uname(&sys)) return 0;
+    if (fstat(root, &st) || st.st_uid != geteuid() || (st.st_mode & 0022)) return 0;
     int library = owned_child(root, "Library");
     if (library < 0) return 0;
     int logs = owned_child(library, "Logs");
     close(library);
     if (logs < 0) return 0;
-    int folder = owned_child(logs, "mole");
+    int folder = owned_child(logs, subdir);
     close(logs);
     if (folder < 0) return 0;
-    int fd = openat(folder, "mole_debug_session.log", O_WRONLY | O_APPEND | O_CREAT |
+    int fd = openat(folder, file, O_WRONLY | O_APPEND | O_CREAT |
                     O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
     close(folder);
     if (fd < 0) return 0;
+    int ok = !flock(fd, LOCK_EX | LOCK_NB) &&
+        !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() && !(st.st_mode & 0077) &&
+        st.st_nlink == 1 && st.st_size >= 0 && (uint64_t)st.st_size <= 1048576 - n && write(fd, line, n) == (ssize_t)n;
+    close(fd);
+    return ok;
+}
+
+int32_t sweep_debug_log(uint64_t home, uint64_t items, uint64_t bytes, uint64_t errors, int32_t preview) {
+    struct utsname sys;
+    if (uname(&sys)) return 0;
     char line[1024];
     int n = snprintf(line, sizeof line, "Mole Debug Session (Sweep) %lld\nUser: uid %lu\nArchitecture: %s\n"
                      "Clean %s inventory: %llu items, %llu logical bytes, %llu errors\n",
                      (long long)time(NULL), (unsigned long)geteuid(), sys.machine, preview ? "preview" : "interactive",
                      (unsigned long long)items, (unsigned long long)bytes, (unsigned long long)errors);
-    int ok = n > 0 && (size_t)n < sizeof line && !flock(fd, LOCK_EX | LOCK_NB) &&
-        !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() && !(st.st_mode & 0077) &&
-        st.st_nlink == 1 && st.st_size <= 1048576 - n && write(fd, line, n) == n;
-    close(fd);
-    return ok;
+    return n > 0 && (size_t)n < sizeof line &&
+        append_summary(home, "mole", "mole_debug_session.log", line, (size_t)n);
+}
+
+int32_t sweep_q_audit(uint64_t home, const uint8_t *ticket, size_t len, uint64_t bytes) {
+    if (len != 32 || !ticket) return 0;
+    for (size_t i = 0; i < len; ++i)
+        if (!ticket[i] || !strchr("0123456789abcdef", ticket[i])) return 0;
+    time_t now = time(NULL);
+    char stamp[32], line[512];
+    struct tm tm;
+    if (now == (time_t)-1 || !localtime_r(&now, &tm) ||
+        !strftime(stamp, sizeof stamp, "%Y-%m-%d %H:%M:%S", &tm)) return 0;
+    int n = snprintf(line, sizeof line,
+        "[%s] [purge run=%.32s] REMOVED\n"
+        "# ========== purge run=%.32s session ended at %s, 1 items, %lluB ==========\n",
+        stamp, (const char *)ticket, (const char *)ticket, stamp, (unsigned long long)bytes);
+    return n > 0 && (size_t)n < sizeof line &&
+        append_summary(home, "sweep", "operations.log", line, (size_t)n);
+
 }
 
 enum completion_state { UNSAFE, AVAILABLE, SWEEP_SETUP, MOLE_SETUP };

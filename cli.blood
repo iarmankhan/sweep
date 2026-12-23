@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 namespace sweep
 
-priv const USAGE: str = "Sweep 0.3.0-rc.6  •  developer disk tools\nUsage: sweep COMMAND [OPTIONS]\nWith the optional mo alias: mo clean -n, mo purge -n, mo analyze, mo history, mo optimize -n\n\n  sweep status [PATH]           live system metrics or --watch\n  sweep analyze [ROOT]          overview or rank children by size\n  sweep browse ROOT             drill down into directories by number\n  sweep scan ROOT               find project artifacts (alias purge)\n  sweep clean [HOME]            preview known tool caches\n  sweep installer [ROOT]        locate installer packages\n  sweep apps [ROOT]             measure .app bundles\n  sweep large ROOT [MiB]        files at least 100 MiB by default\n  sweep purge [-n] [--paths]    preview configured project roots\n  sweep uninstall --list        inventory apps without removing them\n  sweep slim -n                 estimate Intel slices in universal apps\n  sweep optimize [-n]           review macOS cache resets\n  sweep touchid status          inspect sudo policy on macOS\n  sweep update | remove [-n]    manage a Homebrew installation\n  sweep completion SHELL        print bash, zsh or fish completions\n  sweep history [--limit N]     read Mole logs or --receipts\n  sweep quarantine PATH         preview moving one eligible artifact\n  sweep restore RECEIPT         preview recovery\n  sweep trash RECEIPT           hand off to Trash on macOS\n\nUse --json for inventories and history, --debug for scan paths.\n-n and --dry-run preview changes. Only explicit move commands accept --apply. Purge --yes uses quarantine.\n"
+priv const USAGE: str = "Sweep 0.3.0-rc.7  •  developer disk tools\nUsage: sweep COMMAND [OPTIONS]\nWith the optional mo alias: mo clean -n, mo purge -n, mo analyze, mo history, mo optimize -n\n\n  sweep status [PATH]           live system metrics or --watch\n  sweep analyze [ROOT]          overview or rank children by size\n  sweep browse ROOT             drill down into directories by number\n  sweep scan ROOT               find project artifacts (alias purge)\n  sweep clean [HOME]            preview known tool caches\n  sweep installer [ROOT]        locate installer packages\n  sweep apps [ROOT]             measure .app bundles\n  sweep large ROOT [MiB]        files at least 100 MiB by default\n  sweep purge [-n] [--paths]    preview configured project roots\n  sweep uninstall --list        inventory apps without removing them\n  sweep slim -n                 estimate Intel slices in universal apps\n  sweep optimize [-n]           review macOS cache resets\n  sweep touchid status          inspect sudo policy on macOS\n  sweep update | remove [-n]    manage a Homebrew installation\n  sweep completion SHELL        print bash, zsh or fish completions\n  sweep history [--limit N]     read Mole logs or --receipts\n  sweep quarantine PATH         preview moving one eligible artifact\n  sweep restore RECEIPT         preview recovery\n  sweep trash RECEIPT           hand off to Trash on macOS\n\nUse --json for inventories and history, --debug for scan paths.\n-n and --dry-run preview changes. Only explicit move commands accept --apply. Purge --yes uses quarantine unless --permanent is explicit.\n"
 
 priv fn collect(root: str, mode: str, task: Task) -> Report needs { std.sys.Stdio, Directory } {
     let report = Report { mode: mode.clone() }
@@ -15,9 +15,14 @@ priv fn collect(root: str, mode: str, task: Task) -> Report needs { std.sys.Stdi
     report
 }
 
+@derive(std.Json)
+priv struct InventoryJson { review_only: Vec<str>, mode: str, bytes: u64, items: Vec<Item>, files: u64, errors: u64 }
+
 priv fn output(report: Report, json: bool, numbered: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
     if json {
-        std.sys.Stdio.write_out(std.json.encode(report))?
+        std.sys.Stdio.write_out(std.json.encode(InventoryJson {
+            review_only: report.review_only.clone(), mode: report.mode.clone(), bytes: report.bytes,
+            items: report.items.clone(), files: report.files, errors: report.errors }))?
         std.sys.Stdio.write_out("\n")?
         return
     }
@@ -44,6 +49,10 @@ priv fn output(report: Report, json: bool, numbered: bool) needs { std.sys.Stdio
 }
 
 priv fn browse(root: str) -> u8 needs { Directory, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    if Directory.terminal() == 1 && Directory.menu_screen() != 0 {
+        let path = if root.starts_with("/") { root.clone() } else { join(std.sys.Fs.resolve(".")?, root) }
+        return browser(path, "", Report { mode: "browse" })?
+    }
     let stack: Vec<str> = [root.clone()]
     let buf = std.bytes.Bytes.new()
     let cursor: u64 = 0
@@ -110,7 +119,7 @@ priv fn inventory(command: str, opts: Options) -> u8 needs { std.sys.Env, std.sy
     let paths = opts.paths
     let json = opts.json
     let debug = opts.debug
-    let include_empty = opts.include_empty
+    let include_empty = opts.include_empty || (command == "purge" && (std.sys.Env.var("MOLE_PURGE_INCLUDE_EMPTY") ?? "") == "1")
     let count = words.len()
     if count > 1 && command != "uninstall" && command != "analyze" && !(command == "large" && count == 2) {
         return usage_error("unexpected argument")
@@ -238,7 +247,7 @@ priv fn inventory(command: str, opts: Options) -> u8 needs { std.sys.Env, std.sy
     if !select && cleanup && !json { std.sys.Stdio.write_out("Preview only. Nothing moved.\n")? }
     if select {
         let .Some(base) = home_path() else { return usage_error("invalid HOME") }
-        return select_cleanup(report, base, opts.yes, protected_paths)?
+        return select_cleanup(report, base, opts.yes, opts.permanent, protected_paths)?
     }
     if report.errors == 0 { 0 } else { 1 }
 }

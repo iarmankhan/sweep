@@ -148,8 +148,13 @@ priv fn log_history(json: bool, limit: u64) -> Option<u8> needs { std.sys.Env, D
     let audit = Audit { logs: logs.clone(), limit: if limit == 0 { 20u64 } else { limit }, sessions: [], deletions: [] }
     let runs = Runs { latest: Map.new<str,u64>() }
     let present = false
-    for path in ["${logs.operations}.old", logs.operations.clone()] {
+    let operation_files: Vec<str> = ["${logs.operations}.old", logs.operations.clone()]
+    if logs.operations == join(root, "operations.log") {
+        operation_files.push(join(base, "Library/Logs/sweep/operations.log"))
+    }
+    for path in operation_files {
         let .Some(contents) = read_log(path) else { continue }
+        if !present && path == join(base, "Library/Logs/sweep/operations.log") { audit.logs.operations = path.clone() }
         present = true
         for line in contents.split("\n") { log_line(mut runs, line) }
     }

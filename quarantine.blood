@@ -9,6 +9,8 @@ pub extern service Quarantine {
     fn write(dir: u64, data: [u8]) -> i32 = "sweep_q_write"
     fn read(dir: u64, mut data: [u8]) -> i64 = "sweep_q_read"
     fn idle(path: [u8]) -> i32 = "sweep_q_idle"
+    fn audit(home: u64, ticket: [u8], bytes: u64) -> i32 = "sweep_q_audit"
+    fn ignored(parent: [u8], name: [u8]) -> i32 = "sweep_q_ignored"
     fn untracked(parent: [u8], name: [u8]) -> i32 = "sweep_q_untracked"
     fn relocate(src: u64, name: [u8], dst: u64, target: [u8], expected: [u64]) -> i32 = "sweep_q_move"
     fn present(dir: u64, name: [u8]) -> i32 = "sweep_q_present"
@@ -91,7 +93,7 @@ priv struct Origin {
     folder: Vec<u64>,
 }
 
-priv fn place(home: u64, base: str, path: str, apply: bool, unattended: bool, selected: Vec<u64>) -> u8 needs { Directory, Quarantine, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+priv fn place(home: u64, permanent: bool, base: str, path: str, apply: bool, unattended: bool, selected: Vec<u64>) -> u8 needs { Directory, Quarantine, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     let .Some(rules) = configured_paths(base, true) else { return refuse("cannot verify protection rules") }
     let .Some(keep) = tool_protections(rules) else { return refuse("invalid developer tool home") }
     if excluded(path, keep) { return refuse("protected by whitelist or developer tool home") }
@@ -119,6 +121,10 @@ priv fn place(home: u64, base: str, path: str, apply: bool, unattended: bool, se
     if Quarantine.idle(path) != 1 { return refuse("artifact is in use or lsof could not verify it") }
     if unattended && !agents_clear(base, a.parent) { return refuse("cannot verify LaunchAgent references") }
     if !editor_idle(base, path) { return refuse("close the editor or verify its process state before moving this cache") }
+    if permanent {
+        if !apply || !unattended || selected.len() != 6 { return refuse("expected unattended selection") }
+        return purge_output(home, base, a, path, parent, child, project, data)?
+    }
     let status = Quarantine.store(home, if apply { 1 } else { 0 })
     if status < 0 { return refuse("unsafe quarantine location") }
     if !apply {
@@ -222,7 +228,9 @@ priv fn quarantine(command: str, path: str, apply: bool, unattended: bool, selec
     if home == 0 { return refuse("cannot open HOME safely") }
     defer Directory.close(home)
     if snapshot(home, 0).is_none() { return refuse("unsafe HOME permissions") }
-    if command == "quarantine" { return place(home, base, path, apply, unattended, selected)? }
+    if command == "quarantine" || command == "purge" {
+        return place(home, command == "purge", base, path, apply, unattended, selected)?
+    }
     if command == "restore" && path.starts_with("/Volumes/") && !path.starts_with(join(base, "")) {
         return external_restore(path, apply)?
     }
@@ -300,4 +308,87 @@ pub fn history(json: bool, limit: u64) -> u8 needs { Directory, Quarantine, std.
     }
     if errors { return refuse("some receipts could not be verified") }
     0
+}
+
+// Record the exact tree before repeating eligibility checks. Only the
+// recorded objects may be removed from a private stage inside Trash.
+priv fn purge_output(home: u64, base: str, a: Artifact, path: str, parent: u64, child: u64,
+                     project: Vec<u64>, data: Vec<u64>) -> u8 needs { Directory, Quarantine, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    if !allowed(a.name) || cache_path(base, path) || !path.starts_with(join(base, "")) ||
+       Directory.local(parent) != 1 || Quarantine.ignored(a.parent, a.name) != 1 {
+        return refuse("permanent purge requires a local, Git-ignored project artifact")
+    }
+    let bin = join(base, ".Trash")
+    let trash = Directory.open(0, bin)
+    if trash == 0 { return refuse("cannot open private Trash for staging") }
+    defer Directory.close(trash)
+    let .Some(target) = snapshot(trash, 1) else { return refuse("unsafe Trash") }
+    let plan = Directory.app_plan(trash)
+    if plan == 0 { return refuse("cannot prepare permanent purge") }
+    defer Directory.app_release(plan)
+    if Directory.app_add(plan, parent, a.name, a.name, data) != 1 {
+        return refuse("linked, shared, oversized or changed artifact. Nothing moved")
+    }
+    let fresh = Directory.open(child, ".")
+    if fresh == 0 { return refuse("cannot reopen output for safety checks") }
+    defer Directory.close(fresh)
+    let record = if kind(a.name) is .Node { try { node_record(parent, child)? } catch {
+        std.os.Errno { .. } => { return refuse("cannot verify install record") },
+    } } else { "" }
+    let .Some(total) = verified_output(parent, fresh, a.name, path, true) else { return refuse("output changed during approval") }
+    if !agents_clear(base, a.parent) ||
+       Quarantine.untracked(a.parent, a.name) != 1 || Quarantine.ignored(a.parent, a.name) != 1 ||
+       Quarantine.idle(path) != 1 {
+        return refuse("permanent purge safety checks failed")
+    }
+    let buf = std.bytes.Bytes.zeroed(32)
+    if !pinned(bin, target, 1) || Quarantine.new_ticket(trash, mut buf.slice_mut(0, 32)) != 1 {
+        return refuse("cannot allocate private staging in Trash")
+    }
+    let ticket = try { buf.to_str()? } catch { std.Malformed { .. } => { return refuse("invalid ticket") }, }
+    let stage = Directory.open(trash, ticket)
+    if stage == 0 { return refuse("cannot open staging directory") }
+    defer Directory.close(stage)
+    let .Some(id) = snapshot(stage, 1) else { return refuse("unsafe staging directory") }
+    let location = join(bin, ticket)
+    std.sys.Stdio.write_out("Staging ${terminal_path(path)} in ${terminal_path(location)} for permanent removal.\n")?
+    if !purge_unprotected(base, path) || !pinned(a.parent, project, 0) || !pinned(location, id, 1) ||
+       Quarantine.relocate(parent, a.name, stage, a.name, data) != 1 {
+        return refuse("cannot safely stage project output")
+    }
+    if !pinned(location, id, 1) || Quarantine.idle(location) != 1 || !purge_unprotected(base, path) ||
+       !pinned(a.parent, project, 0) || !agents_clear(base, a.parent) ||
+       Quarantine.present(parent, a.name) != 0 || Quarantine.untracked(a.parent, a.name) != 1 ||
+       Quarantine.ignored(a.parent, a.name) != 1 {
+        return refuse("staged output no longer safe to remove. Recover from Trash")
+    }
+    let candidate = try { discover(parent, child, a.name)? } catch {
+        std.os.Errno { .. } => { return refuse("cannot recheck project marker. Recover from Trash") },
+    }
+    let .Some(Task.Candidate) = candidate else { return refuse("project marker changed. Recover from Trash") }
+    if kind(a.name) is .Node {
+        let current = try { node_record(parent, child)? } catch {
+            std.os.Errno { .. } => { return refuse("cannot recheck install record. Recover from Trash") },
+        }
+        if record.is_empty() || current != record { return refuse("install record changed. Recover from Trash") }
+    }
+    let result = Directory.app_purge(plan, trash, ticket, stage)
+    if result == 0 { return refuse("staged files changed. Recover from Trash") }
+    if result != 1 { return refuse("interrupted deletion may be partial. Check staging in Trash") }
+    if Quarantine.audit(home, ticket, total) != 1 {
+        std.sys.Stdio.eprintln("sweep: removed output but could not append private operation history")
+    }
+    std.sys.Stdio.write_out("Permanently removed ${terminal_path(path)}\n")?
+    0
+}
+
+priv fn purge_unprotected(base: str, path: str) -> bool needs { Directory, std.sys.Env } {
+    let .Some(rules) = configured_paths(base, true) else { return false }
+    let .Some(keep) = tool_protections(rules) else { return false }
+    let .Some(roots) = locations("purge", base, true) else { return false }
+    if excluded(path, keep) { return false }
+    for root in roots {
+        if path.starts_with(join(root, "")) { return true }
+    }
+    false
 }
