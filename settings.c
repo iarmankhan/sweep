@@ -51,16 +51,21 @@ int64_t sweep_paths(uint64_t dir, int32_t key, uint8_t *buf, size_t cap) {
     return read_setting(dirfd((DIR *)(uintptr_t)dir), key, buf, cap);
 }
 
-static int owned_child(int parent, const char *name) {
-    if (mkdirat(parent, name, 0700) && errno != EEXIST) return -1;
+static int open_owned_child(int parent, const char *name) {
     int fd = openat(parent, name, O_DIRECTORY | O_NOFOLLOW | O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -1;
     struct stat st;
     if (fstat(fd, &st) || st.st_uid != geteuid() || (st.st_mode & 0022)) {
         close(fd);
+        errno = EPERM;
         return -1;
     }
     return fd;
+}
+
+static int owned_child(int parent, const char *name) {
+    if (mkdirat(parent, name, 0700) && errno != EEXIST) return -1;
+    return open_owned_child(parent, name);
 }
 
 int32_t sweep_settings_save(uint64_t home, int32_t key, const uint8_t *old, size_t len,
@@ -131,7 +136,6 @@ enum completion_state { UNSAFE, AVAILABLE, SWEEP_SETUP, MOLE_SETUP };
 // Recognize only standalone hooks emitted or accepted by Mole. A comment,
 // alias, or another command mentioning completion must not count as setup.
 static int completion_line(const char *line, int shell) {
-    if (!strcmp(line, "# Sweep shell completion")) return SWEEP_SETUP;
     if (!strstr(line, " completion ")) return AVAILABLE;
     static const char *names[] = {"bash", "zsh", "fish"};
     static const char *commands[] = {"mo", "mole", "sweep"};
@@ -163,14 +167,21 @@ static int inspect_completion(int fd, int shell) {
     char *line = NULL;
     size_t cap = 0;
     ssize_t n;
-    int result = AVAILABLE;
+    int result = AVAILABLE, in_block = 0;
     while ((n = getline(&line, &cap, stream)) >= 0) {
         if (memchr(line, 0, n)) { result = UNSAFE; break; }
         while (n && strchr(" \t\r\n", line[n-1])) line[--n] = 0;
-        result = completion_line(line + strspn(line, " \t"), shell);
-        if (result != AVAILABLE) break;
+        char *text = line + strspn(line, " \t");
+        if (!strcmp(text, "# Sweep shell completion")) {
+            if (in_block) { result = UNSAFE; break; }
+            in_block = 1;
+        } else if (!strcmp(text, "# End Sweep shell completion")) {
+            if (!in_block) { result = UNSAFE; break; }
+            in_block = 0;
+            result = SWEEP_SETUP;
+        } else if (!in_block && result == AVAILABLE) result = completion_line(text, shell);
     }
-    if (n < 0 && !feof(stream)) result = UNSAFE;
+    if (in_block || (n < 0 && !feof(stream))) result = UNSAFE;
     free(line);
     fclose(stream);
     return result;
@@ -189,13 +200,14 @@ static int profile(int parent, const char *name, int shell) {
 static int fish_setup(int fish) {
     int state = profile(fish, "config.fish", 2);
     if (state != AVAILABLE) return state;
-    int dir = openat(fish, "completions", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int dir = open_owned_child(fish, "completions");
     if (dir < 0) return errno == ENOENT ? AVAILABLE : UNSAFE;
     struct stat st;
     const char *files[] = {"mo.fish", "mole.fish", "sweep.fish"};
     for (int i = 0; i < 3; i++) {
         if (!fstatat(dir, files[i], &st, AT_SYMLINK_NOFOLLOW)) {
-            state = S_ISREG(st.st_mode) && st.st_size ? (i == 2 ? SWEEP_SETUP : MOLE_SETUP) : UNSAFE;
+            state = S_ISREG(st.st_mode) && st.st_size && st.st_nlink == 1 &&
+                    st.st_uid == geteuid() && !(st.st_mode & 0022) ? (i == 2 ? SWEEP_SETUP : MOLE_SETUP) : UNSAFE;
             break;
         }
         if (errno != ENOENT) { state = UNSAFE; break; }
@@ -204,46 +216,90 @@ static int fish_setup(int fish) {
     return state;
 }
 
-// A zero-length script is a read-only probe, including when parents are missing.
-// Repeat detection after confirmation and hold the lock through append.
-int32_t sweep_completion_install(uint64_t home, int32_t shell, const uint8_t *script, size_t size) {
-    if (!geteuid() || shell < 0 || shell > 2 || size > 65536) return UNSAFE;
+// Snapshot the chosen filename, nearest existing parent and initial file.
+// A changed login profile, replacement file or redirected Fish tree must
+// never inherit a confirmation for the previous target.
+static void profile_identity(uint64_t *stamp, const struct stat *st) {
+    stamp[4] = st->st_dev;
+    stamp[5] = st->st_ino;
+#ifdef __APPLE__
+    stamp[6] = st->st_ctimespec.tv_sec;
+    stamp[7] = st->st_ctimespec.tv_nsec;
+#else
+    stamp[6] = st->st_ctim.tv_sec;
+    stamp[7] = st->st_ctim.tv_nsec;
+#endif
+}
+
+int32_t sweep_completion_install(uint64_t home, int32_t shell, const uint8_t *script, size_t size,
+                                 uint64_t *reviewed, size_t count) {
+    if (!geteuid() || shell < 0 || shell > 2 || size > 65536 || count != 8) return UNSAFE;
     int parent = dup(dirfd((DIR *)(uintptr_t)home));
     if (parent < 0) return UNSAFE;
+    const char *dirs[] = {".config", "fish", "conf.d"};
+    const char *file = shell == 0 ? ".bashrc" : shell == 1 ? ".zshrc" : "sweep.fish";
     struct stat st;
+    uint64_t stamp[8] = {0};
     int result = UNSAFE;
     if (fstat(parent, &st) || st.st_uid != geteuid() || (st.st_mode & 0022)) goto done;
-    const char *file = shell == 0 ? ".bashrc" : ".zshrc";
     if (shell == 0) {
-        result = profile(parent, ".bash_profile", shell);
-        if (result != AVAILABLE) goto done;
-    } else if (shell == 2) {
-        const char *dirs[] = {".config", "fish", "conf.d"};
-        for (size_t i = 0; i < 3; i++) {
-            if (i == 2) {
-                result = fish_setup(parent);
-                if (result != AVAILABLE) goto done;
-            }
-            int next = size ? owned_child(parent, dirs[i]) :
-                openat(parent, dirs[i], O_DIRECTORY | O_NOFOLLOW | O_RDONLY | O_CLOEXEC);
-            if (next < 0) {
-                result = !size && errno == ENOENT ? AVAILABLE : UNSAFE;
-                goto done;
-            }
-            close(parent);
-            parent = next;
+        if (!fstatat(parent, ".bash_profile", &st, AT_SYMLINK_NOFOLLOW)) {
+            result = profile(parent, ".bashrc", shell);
+            if (result != AVAILABLE) goto done;
+            file = ".bash_profile";
+            stamp[0] = 1;
+        } else if (errno != ENOENT) goto done;
+    }
+    size_t depth = 0;
+    while (shell == 2 && depth < 3) {
+        if (depth == 2) {
+            result = fish_setup(parent);
+            if (result != AVAILABLE) goto done;
         }
-        file = "sweep.fish";
+        int next = open_owned_child(parent, dirs[depth]);
+        if (next < 0) {
+            if (errno == ENOENT) break;
+            result = UNSAFE;
+            goto done;
+        }
+        close(parent);
+        parent = next;
+        depth++;
+    }
+    result = UNSAFE;
+    if (fstat(parent, &st)) goto done;
+    stamp[1] = depth;
+    stamp[2] = st.st_dev;
+    stamp[3] = st.st_ino;
+    int exists = 0;
+    if (shell != 2 || depth == 3) {
+        exists = !fstatat(parent, file, &st, AT_SYMLINK_NOFOLLOW);
+        if (!exists && errno != ENOENT) goto done;
+        if (exists) {
+            if (!S_ISREG(st.st_mode)) goto done;
+            profile_identity(stamp, &st);
+        }
     }
     if (!size) {
-        result = profile(parent, file, shell);
+        memcpy(reviewed, stamp, sizeof stamp);
+        result = exists ? profile(parent, file, shell) : AVAILABLE;
+        if (shell == 2 && exists && st.st_size && result == AVAILABLE) result = UNSAFE;
         goto done;
     }
-    int fd = openat(parent, file, O_RDWR | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
-    result = UNSAFE;
+    if (memcmp(stamp, reviewed, sizeof stamp)) goto done;
+    while (shell == 2 && depth < 3) {
+        if (mkdirat(parent, dirs[depth], 0700)) goto done;
+        int next = open_owned_child(parent, dirs[depth++]);
+        if (next < 0) goto done;
+        close(parent);
+        parent = next;
+    }
+    int flags = O_RDWR | O_APPEND | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK;
+    int fd = openat(parent, file, exists ? flags : flags | O_CREAT | O_EXCL, 0600);
     if (fd < 0) goto done;
     if (!flock(fd, LOCK_EX | LOCK_NB) && !fstat(fd, &st)) {
-        result = inspect_completion(fd, shell);
+        if (exists) profile_identity(stamp, &st);
+        if (!memcmp(stamp, reviewed, sizeof stamp)) result = inspect_completion(fd, shell);
         if (result == AVAILABLE && shell == 2 && st.st_size) result = UNSAFE;
         if (result == AVAILABLE) {
             ssize_t n = write(fd, script, size);

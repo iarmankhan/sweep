@@ -86,17 +86,19 @@ priv fn completion(shell: str, install: bool, preview: bool) -> u8 needs { std.s
     }
     if install {
         let .Some(base) = home_path() else { return refuse("invalid HOME") }
-        let target = if shell == "fish" { ".config/fish/conf.d/sweep.fish" } else { ".${shell}rc" }
         let home = Directory.open(0, base)
         if home == 0 { return refuse("cannot open HOME") }
         defer Directory.close(home)
         let kind: i32 = if shell == "bash" { 0 } else if shell == "zsh" { 1 } else { 2 }
-        let result = Directory.install_completion(home, kind, "")
+        let reviewed: Vec<u64> = [0,0,0,0,0,0,0,0]
+        let result = Directory.install_completion(home, kind, "", mut reviewed.items.slice_mut(0, 8))
+        let target = if shell == "fish" { ".config/fish/conf.d/sweep.fish" }
+            else if reviewed[0] == 1 { ".bash_profile" } else { ".${shell}rc" }
         if preview {
             std.sys.Stdio.write_out("DRY RUN MODE  ")?
             if result == 0 {
                 std.sys.Stdio.write_out("Would skip unsafe configuration. Use sweep completion ${shell} for manual setup.\n")?
-                return 0
+                return if shell == "fish" { 1 } else { 0 }
             }
         }
         if result == 1 {
@@ -109,7 +111,10 @@ priv fn completion(shell: str, install: bool, preview: bool) -> u8 needs { std.s
             if reply != "y" && reply != "yes" { return refuse("Cancelled") }
             let code = std.text.join(lines, "\n")
             let script = "\n# Sweep shell completion\n${code}\n# End Sweep shell completion\n"
-            result = Directory.install_completion(home, kind, script)
+            let current = Directory.open(0, base)
+            if current == 0 { return refuse("cannot reopen HOME") }
+            defer Directory.close(current)
+            result = Directory.install_completion(current, kind, script, mut reviewed.items.slice_mut(0, 8))
         }
         if result == 0 { return refuse("cannot safely install. Use sweep completion SHELL for manual setup") }
         if result == 2 { std.sys.Stdio.write_out("Already configured\n")?; return 0 }

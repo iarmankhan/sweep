@@ -68,6 +68,38 @@ fi
                 [BIN, "completion", *args], env=shell, stdin=subprocess.DEVNULL)
         assert before == {item: item.lstat().st_mtime_ns for item in home.rglob("*")}
         rc.unlink()
+    bash = dict(env, SHELL="/bin/bash")
+    login = home / ".bash_profile"
+    bashrc = home / ".bashrc"
+
+    def add_login():
+        login.write_text("export PREVIOUS=yes\n")
+        return b"yes\n"
+
+    verify_quarantine.interact(home, bash, ("completion",), [(b"~/.bashrc?", add_login)], expected=1)
+    assert not bashrc.exists() and login.read_text() == "export PREVIOUS=yes\n"
+    bashrc.write_text('eval "$(mo completion bash)"\n')
+    assert b"Existing Mole completion" in subprocess.check_output([BIN, "completion", "-n"], env=bash)
+    bashrc.unlink()
+    assert b"~/.bash_profile" in subprocess.check_output([BIN, "completion", "-n"], env=bash)
+    verify_quarantine.interact(home, bash, ("completion",), [(b"~/.bash_profile?", b"yes\n")])
+    assert not bashrc.exists()
+    subprocess.run(["/bin/bash", "--noprofile", "--norc", "-c",
+                    'source "$HOME/.bash_profile" && [[ $PREVIOUS == yes ]] && complete -p sweep >/dev/null'],
+                   env=bash, cwd=home, timeout=10, check=True)
+    fish = dict(env, SHELL="/bin/fish")
+    target = home / ".config/fish/conf.d/sweep.fish"
+    for content in [b"set -gx OTHER 1\n", b"# Sweep shell completion\ncomplete -c sweep"]:
+        put(target, content)
+        for args in [("-n",), ()]:
+            assert subprocess.run([BIN, "completion", *args], env=fish, stdin=subprocess.DEVNULL,
+                                  capture_output=True).returncode
+        assert target.read_bytes() == content
+    target.unlink()
+    target.parent.chmod(0o770)
+    assert subprocess.run([BIN, "completion", "-n"], env=fish, capture_output=True).returncode
+    assert not target.exists()
+    target.parent.chmod(0o700)
     if Path("/bin/zsh").exists():
         shell = dict(env, SHELL="/bin/zsh", ZDOTDIR=str(home))
         rc = home / ".zshrc"
