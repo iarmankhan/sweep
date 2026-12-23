@@ -12,6 +12,7 @@ pub extern service Directory {
     fn fixture_root(home: [u8], root: [u8], mut buf: [u8]) -> i64 = "sweep_external_fixture_root"
     fn pam_admin() -> i32 = "sweep_pam_admin"
     fn pam_save(policy: [u8], old: [u8], data: [u8]) -> i32 = "sweep_pam_save"
+    fn debug_log(home: u64, items: u64, bytes: u64, errors: u64, preview: i32) -> i32 = "sweep_debug_log"
     fn cwd_valid() -> i32 = "sweep_cwd_valid"
     fn clock_ms() -> u64 = "sweep_clock_ms"
     fn menu_key() -> i32 = "sweep_menu_key"

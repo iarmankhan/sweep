@@ -51,6 +51,12 @@ def check_clean(home):
     refused = subprocess.run([BIN, "quarantine", caches / "Example", "--apply"],
                              env=env, capture_output=True)
     assert refused.returncode != 0 and snapshot(home) == before
+    # Debug summaries must not append through a link into an unrelated file.
+    debug = logs / "mole/mole_debug_session.log"
+    debug.symlink_to(whitelist)
+    before = snapshot(home)
+    result = subprocess.run([BIN, "clean", "-n", "--json", "--debug"], env=env, capture_output=True, check=True)
+    assert json.loads(result.stdout) == data and snapshot(home) == before
     whitelist.write_text("~/Library/*/Keep\n")
     unsupported = subprocess.run([BIN, "clean", "-n", "--json"], env=env, capture_output=True)
     assert unsupported.returncode != 0 and not unsupported.stdout, unsupported

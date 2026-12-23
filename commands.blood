@@ -67,6 +67,9 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, Direc
         else if command == "history" && arg == "--limit" && opts.limit == 0 { value_for = arg.clone() }
         else if command == "status" && (arg == "--watch" || arg == "--ndjson" || arg == "-watch") { opts.watch = true }
         else if command == "status" && arg == "--interval" && opts.interval.is_empty() { value_for = arg.clone() }
+        else if command == "clean" && (arg == "--select" || arg == "--categories" || arg == "--exclude") {
+            return refuse("mo clean ${arg} was removed in this release. Use mo clean --dry-run or mo clean --whitelist")
+        }
         else if command == "clean" && arg == "--external" && opts.external.is_empty() { value_for = arg.clone() }
         else if command == "purge" && arg == "--yes" { opts.yes = true }
         else if (command == "clean" || command == "optimize") && arg == "--whitelist" { opts.whitelist = true }
@@ -88,6 +91,7 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, Direc
     if opts.with_data && (opts.keep_data || opts.list) {
         return usage_error("--with-data conflicts with --keep-data or --list")
     }
+    if (std.sys.Env.var("MO_DEBUG") ?? "") == "1" { opts.debug = true }
     let dry_run = try { std.os.env("MOLE_DRY_RUN")? } catch { std.NotFound { .. } => "0", }
     if dry_run == "1" && command != "version" && command != "history" { opts.preview = true }
     let count = opts.words.len()

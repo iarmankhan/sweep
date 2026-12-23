@@ -173,6 +173,18 @@ priv fn inventory(command: str, opts: Options) -> u8 needs { std.sys.Env, std.sy
         }
         report = move selected
     }
+    if command == "clean" && defaults {
+        if opts.preview && !json { std.sys.Stdio.write_out("Dry Run Mode  No cleanup actions will run.\n")? }
+        if debug {
+            let home = Directory.open(0, roots[0])
+            if home != 0 {
+                defer Directory.close(home)
+                if Directory.debug_log(home, report.items.len(), report.bytes, report.errors, if opts.preview || json || Directory.terminal() == 0 { 1 } else { 0 }) == 1 {
+                    std.sys.Stdio.eprintln("Debug session log saved to ~/Library/Logs/mole/mole_debug_session.log")
+                } else { std.sys.Stdio.eprintln("sweep: private debug log unavailable or full") }
+            }
+        }
+    }
     let trash = defaults && command == "installer" && std.os.macos() &&
         !opts.list && !opts.preview && !json && Directory.terminal() == 1
     let select = cleanup && !opts.preview && !json && (opts.yes || Directory.terminal() == 1)

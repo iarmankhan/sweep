@@ -13,6 +13,8 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
+#include <time.h>
 #include <unistd.h>
 
 static const char *filename(int32_t key) {
@@ -89,5 +91,36 @@ int32_t sweep_settings_save(uint64_t home, int32_t key, const uint8_t *old, size
     if (!ok) unlinkat(folder, tmp, 0);
 done:
     close(folder);
+    return ok;
+}
+
+// Append only summary counters to a private, bounded log. Never replace a
+// pre-existing file, follow a link, or include names from scanned folders.
+int32_t sweep_debug_log(uint64_t home, uint64_t items, uint64_t bytes, uint64_t errors, int32_t preview) {
+    struct stat st;
+    struct utsname sys;
+    int root = dirfd((DIR *)(uintptr_t)home);
+    if (fstat(root, &st) || st.st_uid != geteuid() || (st.st_mode & 0022) || uname(&sys)) return 0;
+    int library = owned_child(root, "Library");
+    if (library < 0) return 0;
+    int logs = owned_child(library, "Logs");
+    close(library);
+    if (logs < 0) return 0;
+    int folder = owned_child(logs, "mole");
+    close(logs);
+    if (folder < 0) return 0;
+    int fd = openat(folder, "mole_debug_session.log", O_WRONLY | O_APPEND | O_CREAT |
+                    O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
+    close(folder);
+    if (fd < 0) return 0;
+    char line[1024];
+    int n = snprintf(line, sizeof line, "Mole Debug Session (Sweep) %lld\nUser: uid %lu\nArchitecture: %s\n"
+                     "Clean %s inventory: %llu items, %llu logical bytes, %llu errors\n",
+                     (long long)time(NULL), (unsigned long)geteuid(), sys.machine, preview ? "preview" : "interactive",
+                     (unsigned long long)items, (unsigned long long)bytes, (unsigned long long)errors);
+    int ok = n > 0 && (size_t)n < sizeof line && !flock(fd, LOCK_EX | LOCK_NB) &&
+        !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() && !(st.st_mode & 0077) &&
+        st.st_nlink == 1 && st.st_size <= 1048576 - n && write(fd, line, n) == n;
+    close(fd);
     return ok;
 }

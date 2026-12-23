@@ -3,7 +3,7 @@ Package {
     version: "0.3.0-rc.3"
     entry: "sweep.main"
     ffi: Ffi {
-        symbols: ["sweep_pam_*", "sweep_external_*", "sweep_app_*", "sweep_open", "sweep_close", "sweep_next", "sweep_file", "sweep_space", "sweep_cwd_valid", "sweep_flush_allowed", "sweep_clock_ms", "sweep_terminal", "sweep_inactive", "sweep_modified", "sweep_probe", "sweep_paths", "sweep_settings_save", "sweep_q_*", "sweep_slim_*", "sweep_menu_*", "sweep_metrics", "sweep_pause_ms"]
+        symbols: ["sweep_debug_log", "sweep_pam_*", "sweep_external_*", "sweep_app_*", "sweep_open", "sweep_close", "sweep_next", "sweep_file", "sweep_space", "sweep_cwd_valid", "sweep_flush_allowed", "sweep_clock_ms", "sweep_terminal", "sweep_inactive", "sweep_modified", "sweep_probe", "sweep_paths", "sweep_settings_save", "sweep_q_*", "sweep_slim_*", "sweep_menu_*", "sweep_metrics", "sweep_pause_ms"]
         macos: Link { frameworks: ["IOKit", "CoreFoundation", "CoreServices"] }
         common: Link { c_sources: ["touchid.c", "external.c", "apps.c", "directory.c", "settings.c", "quarantine.c", "menu.c", "status.c", "slim.c"] }
     }
