@@ -14,11 +14,16 @@ The aliases accept Mole command names. Before switching an existing job, check w
 | App removal | Only single-app Homebrew receipts without additional artifacts qualify for confirmed cask removal. It does not automatically unload background jobs or remove login items. Permanent removal cannot include associated data. |
 | Analyze and status | Local volumes are sized on entry. Large recursive scans can delay input. Trash actions cover selected file types and locations. APFS purgeable space is an estimate on the startup disk. |
 | System maintenance | Sweep requires separate confirmations. Gatekeeper history is read-only. Touch ID changes support standard local sudo policies only. Legacy rules in the main policy need manual review. |
-| Installation and updates | Standalone nightly updates remain unavailable. Repair covers missing aliases in an intact compatibility directory. Existing Mole completion hooks, Sweep configuration and rollback copies can survive removal. |
+| Installation and updates | A nightly requires a verified package for the exact current main commit. A missing standalone alias can be repaired in an intact compatibility directory. Existing Mole completion hooks, Sweep configuration and rollback copies can survive removal. |
 
 The [command map](#command-map) covers accepted arguments and defaults. The [test coverage table](#evidence) separates upstream cases from local integration checks.
 
 ## Latest development changes
+
+- For standalone packages, `update --nightly -n` previews a channel switch offline. Without `-n`, Sweep checks that the main branch and a matching lightweight nightly tag name the same commit, then requires a published prerelease with a matching platform and SHA-256 digest. It verifies the executable version before exchange. A missing build is an error, even with `--force`. A regular update from a nightly requests a stable release.
+- Nightly publication is opt-in. Run the Verify workflow on main with the nightly option. The workflow stamps the source commit into all three builds and publishes only after all three verification jobs pass and main still points to that commit. There is no scheduled publication.
+- After an upgrade, Sweep can repair a dangling Homebrew `bin/sweep` symlink from a removed Sweep keg. It checks the current receipt and target first and leaves unrelated launchers alone.
+- Simulator folders can show searchable names and runtime versions in the analyzer. The underlying filesystem paths still use device IDs.
 
 - The analyzer can move individual PDFs and common raster images to Trash from supported folders after review. Executable files remain protected.
 - The compatibility aliases diagnose a write refusal when both existing user cache and log folders deny access. The upstream runner now also checks one writable folder and Maven repository preservation.
@@ -242,6 +247,8 @@ Cleanup and quarantine read protection paths from `~/.config/mole/whitelist`. Te
 Use `sweep history --receipts` and then `sweep restore RECEIPT --apply` to restore quarantined items. For an external move, keep the printed receipt path. If the mount name changes, use the new path, for example `sweep restore "/Volumes/New Name/.sweep-quarantine/TICKET" --apply`. Sweep checks the volume UUID and file identities before restoring. App and installer moves go straight to Finder Trash, where they can be recovered manually.
 
 ## Evidence
+
+[Development revision 0d3f625](https://github.com/iarmankhan/sweep/commit/0d3f62579abfcde1398ae23349e6b9e4d9360b18) passed 35 Blood tests on both platforms. Apple silicon passed six native harnesses, eight isolated Python suites, 131 unchanged Mole cases and the Go analyzer comparison. Linux x86-64 passed four native harnesses, ten Python suites and 139 unchanged Mole cases. The benchmark runs collected 308 Mac and 242 Linux samples. Both hosted Linux architectures passed. A separate Mac build with synthetic processes verified DeviceSupport retention and recovery from a clean archive. The test script in this revision needed a clean checkout because it also matched a generated directory. Live device deletion, PAM changes and privileged operations were excluded.
 
 [RC 27 development revision ac9009a](https://github.com/iarmankhan/sweep/commit/ac9009a5e297e17be796295575df802e8a7b9cc8) passed 33 Blood tests, 136 selected unchanged Mole cases, ten integration suites and four C harnesses on Linux x86-64. The three benchmark runs produced 242 timing samples. Both Linux CI architectures passed. On Apple silicon running macOS 27.2.1 the same revision passed all 33 Blood tests, six native harnesses, eight isolated suites, 128 unchanged upstream cases and the pinned Go analyzer comparison. The Mac produced 308 benchmark samples. An additional DeviceSupport test outside those suites was inconclusive. Separate disposable simulations exercised Homebrew, Docker and volume changes. These checks do not establish live macOS service behavior.
 

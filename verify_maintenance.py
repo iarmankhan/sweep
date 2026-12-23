@@ -271,6 +271,7 @@ def verify_standalone(home):
     assert subprocess.run([binary, "remove"], env=env, input=b"yes\n", capture_output=True).returncode
     assert binary.exists() and mo.is_symlink() and mole.is_symlink()
     assert str(binary).encode() in subprocess.check_output([mole, "update", "--force", "-n"], env=env)
+    assert b"nightly for the current main commit" in subprocess.check_output([mo, "update", "--nightly", "-n"], env=env)
     assert subprocess.run([mo, "update"], env=env, input=b"yes\n", capture_output=True).returncode
     if os.geteuid() == 0:
         return
@@ -407,6 +408,90 @@ def verify_standalone_download(home):
             assert rollback.stat().st_ino == previous
         else:
             assert binary.stat().st_ino == previous
+
+
+def verify_brew_relink(home):
+    if not os.geteuid():
+        return
+    previous = os.umask(0o022)
+    try:
+        verify_brew_launchers(home)
+    finally:
+        os.umask(previous)
+
+
+def verify_brew_launchers(home):
+    prefix = home / "brew"
+    env = dict(HOME=str(home), HOMEBREW_PREFIX=str(prefix), PATH="/usr/bin:/bin", TERM="dumb")
+    current = prefix / "Cellar/sweep/2.0.0"
+    binary = current / "bin/sweep"
+    binary.parent.mkdir(parents=True)
+    shutil.copy2(BIN, binary)
+    binary.chmod(0o755)
+    receipt = current / "INSTALL_RECEIPT.json"
+    put(receipt, b'{"source":{"tap":"iarmankhan/tap"}}')
+    brew = prefix / "bin/brew"
+    put(brew, b"""#!/bin/sh
+case "$1" in
+--cellar) echo "$HOMEBREW_PREFIX/Cellar/sweep" ;;
+upgrade) exit "${FAIL:-0}" ;;
+*) exit 7 ;;
+esac
+""")
+    brew.chmod(0o700)
+    opt = prefix / "opt/sweep"
+    opt.parent.mkdir()
+    opt.symlink_to("../Cellar/sweep/2.0.0")
+    alias = prefix / "bin/sweep"
+    old = current.with_name("1.0.0")
+    stale = "../Cellar/sweep/1.0.0/bin/sweep"
+    for name in ("mo", "mole"):
+        (alias.parent / name).symlink_to(stale)
+
+    def update(fail=0, warning=False):
+        prompts = [(b"Type yes", b"yes\n")]
+        if warning:
+            prompts.append((b"could not safely repair bin/sweep", b""))
+        verify_quarantine.interact(home, dict(env, FAIL=str(fail)), ["update"],
+                                   prompts, expected=fail, binary=binary)
+
+    alias.symlink_to(stale)
+    update(1)
+    assert os.readlink(alias) == stale
+    old.mkdir()
+    update()
+    assert os.readlink(alias) == stale  # missing executable, but the keg remains
+    old.rmdir()
+    # Other-execute does not grant the owner permission to run this keg.
+    unusable = current.with_name("2.0.1")
+    put(unusable / "INSTALL_RECEIPT.json", receipt.read_bytes())
+    candidate = unusable / "bin/sweep"
+    put(candidate, b"#!/bin/sh\nexit 0\n")
+    candidate.chmod(0o001)
+    opt.unlink()
+    opt.symlink_to("../Cellar/sweep/2.0.1")
+    update(warning=True)
+    assert os.readlink(alias) == stale
+    opt.unlink()
+    opt.symlink_to("../Cellar/sweep/2.0.0")
+    receipt.write_text('{"source":{"tap":"somebody/else"}}')
+    update(warning=True)
+    assert os.readlink(alias) == stale
+    receipt.write_text('{"source":{"tap":"iarmankhan/tap"}}')
+    update()
+    assert alias.samefile(binary)
+    previous = alias.lstat().st_ino
+    update()
+    assert alias.lstat().st_ino == previous
+    assert all(os.readlink(alias.parent / name) == stale for name in ("mo", "mole"))
+    alias.unlink()
+    alias.symlink_to("../Cellar/other/1.0.0/bin/sweep")
+    update()
+    assert os.readlink(alias) == "../Cellar/other/1.0.0/bin/sweep"
+    alias.unlink()
+    alias.write_bytes(b"manual install")
+    update()
+    assert alias.read_bytes() == b"manual install"
 
 
 def verify(home):
@@ -604,6 +689,7 @@ if __name__ == "__main__":
     os.umask(0o077)
     with tempfile.TemporaryDirectory() as tmp:
         verify(Path(tmp).resolve())
+        verify_brew_relink(Path(tmp).resolve() / "relink")
         verify_standalone(Path(tmp).resolve() / "standalone")
         if os.environ.get("SWEEP_VERIFY_STANDALONE_DOWNLOAD") == "1":
             verify_standalone_download(Path(tmp).resolve())

@@ -51,6 +51,8 @@ static int fixture_path(int pid, void *buffer, uint32_t size) {
 def build(stage, home):
     for pattern in ("*.blood", "*.c"):
         for source in ROOT.glob(pattern):
+            if not source.is_file() or source.is_symlink():
+                continue
             shutil.copyfile(source, stage / source.name)
     editor = stage / "editor.c"
     editor.write_text(f"#define FIXTURE_HOME {json.dumps(str(home))}\n" + PROCESSES + editor.read_text())

@@ -83,6 +83,7 @@ priv fn manage_package(command: str, preview: bool, force: bool) -> u8 needs { Q
     }
     std.sys.Stdio.write_out("Homebrew ${action} completed.\n")?
     if command == "remove" { return remove_completions(false)? }
+    repair_brew_launcher(prefix)?
     0
 }
 
@@ -395,7 +396,7 @@ priv fn maintenance(command: str, opts: Options) -> u8 needs { std.sys.Env, std.
     if command == "update" {
         if opts.nightly {
             if brew_install().is_some() { return refuse("Homebrew installs follow stable releases. For the main branch use brew install --HEAD iarmankhan/tap/sweep. No changes made.") }
-            return refuse("Sweep does not publish nightly installers. No update was installed.")
+            return manage_standalone(command, opts.preview, opts.force, true)?
         }
     }
     if command == "update" || command == "remove" { return manage_package(command, opts.preview, opts.force)? }

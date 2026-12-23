@@ -21,6 +21,7 @@ priv fn browse_open(level: BrowseLevel) -> u64 needs { Directory } {
 // actions must always be resolved against the new list.
 priv struct TopRefresh { filter: Vec<u8>, hidden: bool, by_name: bool, focus: str }
 priv struct BrowseView {
+    device_labels: Map<str, str> = Map.new<str, str>(),
     resume_top: Option<TopRefresh> = .None,
     display_home: str = "",
     preview: bool = false, can_trash: bool = false,
@@ -58,7 +59,8 @@ priv fn browse_rows(report: Report, focus: str, mut view: BrowseView) {
         let path = report.items[i].path
         let name = basename(path)
         if !view.hidden && name.starts_with(".") { continue }
-        if !query.is_empty() && !folded(name).contains(query) && !folded(browse_display(path, view.display_home)).contains(query) { continue }
+        if !query.is_empty() && !folded(name).contains(query) && !folded(browse_display(path, view.display_home)).contains(query) &&
+            !folded(view.device_labels.lookup(path) ?? "").contains(query) { continue }
         view.rows.push(i)
     }
     if view.selected.len() > 0 {
@@ -129,10 +131,12 @@ priv fn browse_draw(path: str, report: Report, mut view: BrowseView) needs { Dir
         let label = if report.overview_mounts.lookup(item.path).is_some() { item.path.clone() }
             else if report.overview_labels.lookup(item.path) is .Some(title) { title.clone() }
             else if path.is_empty() || files { browse_display(item.path, view.display_home) }
-            else { basename(item.path) }
+            else { view.device_labels.lookup(item.path) ?? basename(item.path) }
         let room = if width > lead.len()+6 { width-lead.len()-6 } else { 8u64 }
         let suffix = if item.is_dir { "/" } else { "" }
-        out.push("${marker}${lead}${browse_label(label, room)}${suffix}${reset}\n")
+        let shown = browse_label(label, room)
+        if view.device_labels.contains(item.path) { shown = shown.replace("\\u00b7", "·") }
+        out.push("${marker}${lead}${shown}${suffix}${reset}\n")
     }
     let shortcut = view.cursor < count && report.overview_labels.lookup(report.items[view.rows[view.cursor]].path).is_some()
     if shortcut { out.push("Enter inspect (read-only)\n") }
@@ -319,6 +323,7 @@ priv fn browser(root: str, home: str, top: Report, preview: bool) -> u8 needs { 
         let index = stack.len()-1
         let path = stack[index].path.clone()
         let report = Report { mode: "browse" }
+        view.device_labels = Map.new<str, str>()
         view.preview = preview || stack[index].shortcut
         let can_trash = !view.preview && std.os.macos() && file_move_folder(base, path, true)
         let scan = AnalysisScan { browser_files: can_trash, home: scope.clone(), deadline: Directory.clock_ms()+15000,
@@ -336,6 +341,9 @@ priv fn browser(root: str, home: str, top: Report, preview: bool) -> u8 needs { 
             let device = Directory.device(dir)
             if device == 0 || (!scope.is_empty() && Directory.local(dir) != 1) { return refuse("cannot verify volume") }
             report.bytes = analysis_walk(dir, path, device, 0, true, mut scan, mut report)
+            if !base.is_empty() && path == join(base, "Library/Developer/CoreSimulator/Devices") {
+                view.device_labels = simulator_labels(dir, report.items)
+            }
             rank(mut report)
         }
         first = false

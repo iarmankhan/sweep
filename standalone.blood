@@ -14,15 +14,15 @@ priv fn standalone_folder() -> Option<str> needs { std.sys.Process, std.sys.Env,
     let target = release_target()
     let suffix = "-${target}"
     if !target.is_empty() && leaf.starts_with("sweep-") && leaf.ends_with(suffix) && leaf.len() > 6+suffix.len() &&
-       release_rank(leaf[6..leaf.len()-suffix.len()]) > 0 {
+       (release_rank(leaf[6..leaf.len()-suffix.len()]) > 0 || nightly_version(leaf[6..leaf.len()-suffix.len()])) {
         return .Some(folder)
     }
     let .Some(base) = home_path() else { return .None }
-    if release_rank(leaf) > 0 && picker_parent(folder) == join(base, ".local/opt/sweep") { return .Some(folder) }
+    if (release_rank(leaf) > 0 || nightly_version(leaf)) && picker_parent(folder) == join(base, ".local/opt/sweep") { return .Some(folder) }
     .None
 }
 
-priv fn manage_standalone(command: str, preview: bool, force: bool) -> u8 needs { std.sys.Process, std.sys.Env, Directory, Quarantine, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn manage_standalone(command: str, preview: bool, force: bool, nightly: bool = false) -> u8 needs { std.sys.Process, std.sys.Env, Directory, Quarantine, std.sys.Stdio } fails { std.sys.IoError } {
     let .Some(path) = standalone_folder() else {
         if preview {
             std.sys.Stdio.write_out("No supported Sweep installation detected. No changes made.\n")?
@@ -57,7 +57,7 @@ priv fn manage_standalone(command: str, preview: bool, force: bool) -> u8 needs 
         std.sys.Stdio.write_out("Restored ${names}. Run update again to check for releases.\n")?
         return 0
     }
-    if command == "update" { return standalone_update(path, root, compat, id, aliases, files, preview, force)? }
+    if command == "update" { return standalone_update(path, root, compat, id, aliases, files, preview, force, nightly)? }
     std.sys.Stdio.write_out("Standalone Sweep. Keep documentation, history and quarantine receipts.\n")?
     for name in ["compat/mo", "compat/mole", "sweep"] {
         std.sys.Stdio.write_out("  Would remove: ${terminal_path(join(path, name))}\n")?

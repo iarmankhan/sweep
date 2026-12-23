@@ -22,6 +22,17 @@ extern int sweep_capture_root(char *const [], char *, size_t, size_t *, int);
 extern int32_t sweep_login_home(const uint8_t *, size_t);
 
 // Homebrew's standard prefix can be group writable by macOS administrators.
+static int trusted_mode(const struct stat *st) {
+    if (st->st_uid != 0 && st->st_uid != geteuid()) return 0;
+    if (st->st_mode & 0002) return 0;
+    if (!(st->st_mode & 0020)) return 1;
+#ifdef __APPLE__
+    return st->st_gid == 80;
+#else
+    return 0;
+#endif
+}
+
 // Check every component of the canonical repository paths, not just bin/brew.
 static int trusted(const char *path, int directory) {
     char part[PATH_MAX];
@@ -32,8 +43,7 @@ static int trusted(const char *path, int directory) {
         char c = *p;
         *p = 0;
         struct stat st;
-        if (lstat(part, &st) || (st.st_uid != 0 && st.st_uid != geteuid()) ||
-            (st.st_mode & 0002) || ((st.st_mode & 0020) && st.st_gid != 80) ||
+        if (lstat(part, &st) || !trusted_mode(&st) ||
             ((c || directory) ? !S_ISDIR(st.st_mode) : !S_ISREG(st.st_mode))) return 0;
         if (!c) return 1;
         *p = c;
@@ -201,4 +211,114 @@ int64_t sweep_audit_cask(const uint8_t *home, size_t len, const uint8_t *expecte
     if (sweep_capture_root(args, (char *)buf, cap, &used, timeout ? timeout * 1000 : 30000) ||
         memchr(buf, 0, used)) return -1;
     return (int64_t)used;
+}
+
+// Relink just bin/sweep after a successful upgrade. Even a failed concurrent
+// install owns whatever it put at that name. Never use brew link --overwrite.
+static int owned_keg_node(const struct stat *st, dev_t device) {
+    return st->st_dev == device && trusted_mode(st);
+}
+
+static int keg_link(int dir, const char *entry, const char *prefix, const char *relative) {
+    char link[PATH_MAX];
+    ssize_t n = readlinkat(dir, entry, link, sizeof link);
+    if (n <= 0 || (size_t)n >= sizeof link) return 0;
+    link[n] = 0;
+    size_t size = strlen(prefix);
+    return !strcmp(link, relative) ||
+        (!strncmp(link, prefix, size) && !strcmp(link + size, relative + 2));
+}
+
+static int move_new(int fd, const char *from, const char *to) {
+#ifdef __APPLE__
+    return renameatx_np(fd, from, fd, to, RENAME_EXCL);
+#else
+    return renameat2(fd, from, fd, to, RENAME_NOREPLACE);
+#endif
+}
+
+int32_t sweep_audit_brew_relink(uint64_t root, const uint8_t *raw, size_t length,
+        const uint8_t *old, size_t n, const uint8_t *current, size_t m,
+        const uint8_t *receipt, size_t size) {
+    if (!geteuid() || getuid() != geteuid() || !length || length >= PATH_MAX || raw[0] != '/' ||
+        !n || !m || n > NAME_MAX || m > NAME_MAX || memchr(old, '/', n) || memchr(current, '/', m) ||
+        memchr(old, 0, n) || memchr(current, 0, m) || !size || size > 262144) return 0;
+    char prefix[PATH_MAX], prior[NAME_MAX + 1], version[NAME_MAX + 1];
+    memcpy(prefix, raw, length); prefix[length] = 0;
+    memcpy(prior, old, n); prior[n] = 0;
+    memcpy(version, current, m); version[m] = 0;
+    if (*prior == '.' || *version == '.') return 0;
+    char stale[NAME_MAX+40], opt[NAME_MAX+40], target[NAME_MAX+40];
+    snprintf(stale, sizeof stale, "../Cellar/sweep/%s/bin/sweep", prior);
+    snprintf(opt, sizeof opt, "../Cellar/sweep/%s", version);
+    snprintf(target, sizeof target, "../Cellar/sweep/%s/bin/sweep", version);
+
+    enum { ROOT, BIN, OPT, CELLAR, RACK, KEG, TOOLS, NODES };
+    int dirs[NODES] = {dirfd((DIR *)(uintptr_t)root)};
+    const int parents[] = {ROOT, ROOT, ROOT, ROOT, CELLAR, RACK, KEG};
+    const char *names[] = {"", "bin", "opt", "Cellar", "sweep", version, "bin"};
+    int opened = 1, record = -1, ok = 0, blocked = 0;
+    sigset_t previous;
+    struct stat base, st, link, prev, image, received;
+    uint8_t *bytes = NULL;
+    if (fstat(dirs[ROOT], &base) || !owned_keg_node(&base, base.st_dev)) return 0;
+    for (int i = 1; i < NODES; i++) {
+        dirs[i] = openat(dirs[parents[i]], names[i], O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW);
+        if (dirs[i] < 0) goto done;
+        opened++;
+        if (fstat(dirs[i], &st) || !owned_keg_node(&st, base.st_dev)) goto done;
+    }
+    int bin = dirs[BIN];
+    record = openat(dirs[KEG], "INSTALL_RECEIPT.json", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (record < 0 || fstat(record, &received) || !S_ISREG(received.st_mode) || !owned_keg_node(&received, base.st_dev) ||
+        received.st_size != (off_t)size || !(bytes = malloc(size)) || read(record, bytes, size) != (ssize_t)size ||
+        memcmp(bytes, receipt, size) || fstatat(dirs[TOOLS], "sweep", &image, AT_SYMLINK_NOFOLLOW) ||
+        !S_ISREG(image.st_mode) || !owned_keg_node(&image, base.st_dev) ||
+        faccessat(dirs[TOOLS], "sweep", X_OK, AT_SYMLINK_NOFOLLOW) ||
+        !keg_link(dirs[OPT], "sweep", prefix, opt) ||
+        !fstatat(dirs[RACK], prior, &st, AT_SYMLINK_NOFOLLOW) || errno != ENOENT ||
+        fstatat(bin, "sweep", &link, AT_SYMLINK_NOFOLLOW) || !S_ISLNK(link.st_mode) ||
+        link.st_nlink != 1 || link.st_uid != geteuid() || !keg_link(bin, "sweep", prefix, stale)) goto done;
+
+    // Move the old link aside without clobbering any destination. Verify
+    // its identity again before publishing, and restore on failure.
+    char backup[64];
+    uint64_t nonce;
+#ifdef __APPLE__
+    arc4random_buf(&nonce, sizeof nonce);
+#else
+    if (getentropy(&nonce, sizeof nonce)) goto done;
+#endif
+    snprintf(backup, sizeof backup, ".sweep-stale-%016llx", (unsigned long long)nonce);
+    // Finish publishing or restoring before delivering terminal interrupts.
+    if (sweep_capture_block(&previous)) goto done;
+    blocked = 1;
+    if (move_new(bin, "sweep", backup)) goto done;
+    int valid = !fstatat(bin, backup, &prev, AT_SYMLINK_NOFOLLOW) && same_file(&prev, &link) &&
+        keg_link(bin, backup, prefix, stale) && keg_link(dirs[OPT], "sweep", prefix, opt) &&
+        fstatat(dirs[RACK], prior, &st, AT_SYMLINK_NOFOLLOW) && errno == ENOENT;
+    valid = valid && !fstat(dirs[ROOT], &st) && trusted_mode(&st);
+    for (int i = 1; valid && i < NODES; i++) {
+        valid = !fstatat(dirs[parents[i]], names[i], &st, AT_SYMLINK_NOFOLLOW) &&
+            !fstat(dirs[i], &prev) && same_file(&st, &prev) && trusted_mode(&st);
+    }
+    if (!valid || fstatat(dirs[TOOLS], "sweep", &st, AT_SYMLINK_NOFOLLOW) || !same_file(&st, &image) ||
+        !trusted_mode(&st) || faccessat(dirs[TOOLS], "sweep", X_OK, AT_SYMLINK_NOFOLLOW) ||
+        fstatat(dirs[KEG], "INSTALL_RECEIPT.json", &st, AT_SYMLINK_NOFOLLOW) || !same_file(&st, &received) ||
+        !trusted_mode(&st) ||
+        st.st_size != (off_t)size || pread(record, bytes, size, 0) != (ssize_t)size || memcmp(bytes, receipt, size) ||
+        symlinkat(target, bin, "sweep")) {
+        if (move_new(bin, backup, "sweep"))
+            fprintf(stderr, "sweep: launcher changed. Inspect bin/%s\n", backup);
+        goto done;
+    }
+    ok = 1;
+    if (fstatat(bin, backup, &prev, AT_SYMLINK_NOFOLLOW) || !same_file(&prev, &link) || unlinkat(bin, backup, 0))
+        fprintf(stderr, "sweep: inspect stale link bin/%s\n", backup);
+done:
+    if (record >= 0) close(record);
+    free(bytes);
+    while (opened > 1) close(dirs[--opened]);
+    if (blocked && sigprocmask(SIG_SETMASK, &previous, NULL)) return 0;
+    return ok;
 }

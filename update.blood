@@ -27,35 +27,69 @@ priv fn release_rank(version: str) -> u64 {
     rank * 65536 + rc
 }
 
+priv fn candidate_rank(release: SweepRelease, allow_rc: bool) -> u64 {
+    if release.draft || !release.tag_name.starts_with("v") { return 0 }
+    if !allow_rc && (release.prerelease || release.tag_name.contains("-rc.")) { return 0 }
+    release_rank(release.tag_name[1..])
+}
+
 priv fn select_release(releases: Vec<SweepRelease>, current: str, target: str) -> Option<Upgrade> {
     let allow_rc = current.contains("-rc.")
     let best = 0u64
     let choice: Option<Upgrade> = .None
     for release in releases {
-        if release.draft || !release.tag_name.starts_with("v") { continue }
-        let version = release.tag_name[1..]
-        if !allow_rc && (release.prerelease || version.contains("-rc.")) { continue }
-        let rank = release_rank(version)
+        let rank = candidate_rank(release, allow_rc)
         if rank <= best { continue }
+        let version = release.tag_name[1..].clone()
         // Never skip an incomplete newer release in favour of an older asset.
         best = rank
-        choice = .None
-        let folder = "sweep-${version}-${target}"
-        for asset in release.assets {
-            if asset.name != "${folder}.tar.gz" { continue }
-            let .Some(hash) = asset.digest else { break }
-            if hash.len() != 71 || !hash.starts_with("sha256:") { break }
-            let digest = hash[7..]
-            let valid = for c in digest.chars() {
-                if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') { break false }
-            } else { true }
-            if valid {
-                choice = .Some(Upgrade { version: version.clone(), folder: folder.clone(), digest: digest.clone() })
-            }
-            break
-        }
+        choice = platform_asset(release, version, target)
     }
     choice
+}
+
+priv fn platform_asset(release: SweepRelease, version: str, target: str) -> Option<Upgrade> {
+    let folder = "sweep-${version}-${target}"
+    for asset in release.assets {
+        if asset.name != "${folder}.tar.gz" { continue }
+        let .Some(hash) = asset.digest else { break }
+        if hash.len() != 71 || !hash.starts_with("sha256:") { break }
+        let digest = hash[7..]
+        let valid = for c in digest.chars() {
+            if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') { break false }
+        } else { true }
+        if valid {
+            return .Some(Upgrade { version: version.clone(), folder: folder.clone(), digest: digest.clone() })
+        }
+        break
+    }
+    .None
+}
+
+priv fn nightly_version(value: str) -> bool {
+    if !value.starts_with("nightly-") || value.len() != 48 { return false }
+    for c in value[8..].chars() {
+        if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+@derive(std.Json)
+priv struct MainCommit { sha: str, type: str }
+@derive(std.Json)
+priv struct GitReference { object: MainCommit }
+
+priv fn commit_ref(endpoint: str) -> Option<str> needs { Directory, std.sys.Process } {
+    let .Some(data) = release_metadata("git/ref/${endpoint}") else { return .None }
+    let reference = try { std.json.decode<GitReference>(data)? } catch { std.json.Bad { .. } => { return .None }, }
+    if reference.object.type != "commit" || !nightly_version("nightly-${reference.object.sha}") { return .None }
+    .Some(move reference.object.sha)
+}
+
+priv fn nightly_asset(release: SweepRelease, version: str, target: str) -> Option<Upgrade> {
+    if !nightly_version(version) || release.draft || !release.prerelease ||
+       release.tag_name != "v${version}" { return .None }
+    platform_asset(release, version, target)
 }
 
 priv fn release_target() -> str needs { Directory } {
@@ -66,12 +100,10 @@ priv fn release_target() -> str needs { Directory } {
     match arch { "x86_64" => "linux-x86_64", "aarch64" => "linux-arm64", _ => "" }
 }
 
-priv fn available_upgrade() -> Option<Upgrade> needs { Directory, std.sys.Process } {
-    let target = release_target()
-    if target.is_empty() { return .None }
+priv fn release_metadata(endpoint: str) -> Option<str> needs { Directory, std.sys.Process } {
     let args: Vec<str> = ["/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "LC_ALL=C",
         "/usr/bin/curl", "-q", "--proto", "=https", "-fsS", "--connect-timeout", "5", "--max-time", "10",
-        "--max-filesize", "4194304", "https://api.github.com/repos/iarmankhan/sweep/releases?per_page=100"]
+        "--max-filesize", "4194304", "https://api.github.com/repos/iarmankhan/sweep/${endpoint}"]
     // Never concatenate bytes from a partial response with the next one.
     let text = for attempt in 0..3 {
         if attempt > 0 && Directory.pause_ms(1000) != 0 { return .None }
@@ -87,7 +119,30 @@ priv fn available_upgrade() -> Option<Upgrade> needs { Directory, std.sys.Proces
             _ => { return .None },
         }
     } else { return .None }
+    .Some(move text)
+}
+
+priv fn available_upgrade(nightly: bool) -> Option<Upgrade> needs { Directory, std.sys.Process } {
+    let target = release_target()
+    if target.is_empty() { return .None }
+    if nightly {
+        let .Some(head) = commit_ref("heads/main") else { return .None }
+        let version = "nightly-${head}"
+        if commit_ref("tags/v${version}") != .Some(head.clone()) { return .None }
+        let .Some(data) = release_metadata("releases/tags/v${version}") else { return .None }
+        let release = try { std.json.decode<SweepRelease>(data)? } catch { std.json.Bad { .. } => { return .None }, }
+        return nightly_asset(release, version, target)
+    }
+    let .Some(text) = release_metadata("releases?per_page=100") else { return .None }
     let releases = try { std.json.decode<Vec<SweepRelease>>(text)? } catch { std.json.Bad { .. } => { return .None }, }
+    // Frequent snapshots must not hide a stable release beyond page one.
+    let allow_rc = SWEEP_VERSION.contains("-rc.")
+    let found = for item in releases { if candidate_rank(item, allow_rc) > 0 { break true } } else { false }
+    if !found {
+        let .Some(latest) = release_metadata("releases/latest") else { return .None }
+        let stable = try { std.json.decode<SweepRelease>(latest)? } catch { std.json.Bad { .. } => { return .None }, }
+        releases.push(move stable)
+    }
     select_release(releases, SWEEP_VERSION, target)
 }
 
@@ -109,29 +164,33 @@ test "release selection orders RC numbers and restricts stable installs to stabl
     assert select_release(releases, "0.2.0", "linux-arm64").is_none()
 }
 
-priv fn standalone_update(path: str, root: u64, compat: u64, id: Vec<u64>, aliases: Vec<u64>, files: Vec<u64>, preview: bool, force: bool)
+priv fn standalone_update(path: str, root: u64, compat: u64, id: Vec<u64>, aliases: Vec<u64>, files: Vec<u64>, preview: bool, force: bool, nightly: bool)
     -> u8 needs { std.sys.Process, Directory, Quarantine, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     if preview {
-        std.sys.Stdio.write_out("Standalone update: check GitHub for a verified release and replace ${terminal_path(join(path, "sweep"))}. No changes made.\n")?
+        let channel = if nightly { "nightly for the current main commit" } else { "release" }
+        std.sys.Stdio.write_out("Standalone update: check GitHub for a verified ${channel} and replace ${terminal_path(join(path, "sweep"))}. No changes made.\n")?
         return 0
     }
     if Directory.terminal() == 0 { return refuse("interactive confirmation required. Use --dry-run to preview") }
     if (std.os.current_euid() ?? 0u32) == 0 { return refuse("update requires a non-root account") }
     std.sys.Stdio.write_out("Checking for updates...\n")?
-    let .Some(release) = available_upgrade() else { return refuse("cannot verify GitHub release information for this platform") }
+    let .Some(release) = available_upgrade(nightly) else {
+        if nightly { return refuse("no verified nightly for the current main commit and platform. No update installed") }
+        return refuse("cannot verify GitHub release information for this platform")
+    }
     let latest = release_rank(release.version)
     let current = release_rank(SWEEP_VERSION)
     // A check only happens on an explicit update command. Keep the menu
     // offline even if the user declines installation at the next prompt.
-    if home_path() is .Some(base) {
+    if !nightly && home_path() is .Some(base) {
         let home = Directory.open(0, base)
         if home != 0 {
             defer Directory.close(home)
             let _ = Quarantine.notice_save(home, "# Sweep update v1\n${SWEEP_VERSION}\n${release.version}\n")
         }
     }
-    if current == 0 || latest < current { return refuse("no matching release at or above the installed version. Refusing downgrade") }
-    if latest == current && !force {
+    if !nightly && !nightly_version(SWEEP_VERSION) && (current == 0 || latest < current) { return refuse("no matching release at or above the installed version. Refusing downgrade") }
+    if release.version == SWEEP_VERSION && !force {
         std.sys.Stdio.write_out("Sweep ${SWEEP_VERSION} is up to date. Use --force to reinstall.\n")?
         return 0
     }
@@ -154,4 +213,18 @@ priv fn standalone_update(path: str, root: u64, compat: u64, id: Vec<u64>, alias
     if result != 1 { return refuse("update failed verification or exchange. No update installed") }
     std.sys.Stdio.write_out("Installed Sweep ${release.version}. Previous binary: ${terminal_path(join(folder, "sweep"))}\n")?
     0
+}
+
+test "nightly upgrades bind a complete commit, channel and platform to one release" {
+    let id = "nightly-0123456789abcdef0123456789abcdef01234567"
+    let hash = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let snapshot = SweepRelease { tag_name: "v${id}", draft: false, prerelease: true,
+        assets: [ReleaseAsset { name: "sweep-${id}-macos-arm64.tar.gz", digest: .Some(hash) }] }
+    assert nightly_asset(snapshot, id, "macos-arm64").is_some()
+    assert nightly_asset(snapshot, id, "linux-arm64").is_none()
+    assert !nightly_version(id[..47])
+    assert !nightly_version("${id[..47]}/")
+    assert select_release([snapshot.clone()], "0.3.0-rc.27", "macos-arm64").is_none()
+    snapshot.tag_name = "vnightly-deadbeef"
+    assert nightly_asset(snapshot, id, "macos-arm64").is_none()
 }

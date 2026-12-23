@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+// Keep display metadata separate from paths, identities and file actions.
+// Only direct dictionary fields may supply a simulator label.
+priv fn simulator_xml_fields(text: str) -> Map<str, str> {
+    let empty = Map.new<str, str>()
+    if text.contains("<!") && (text.contains("<![") || text.contains("<!--") || text.contains("<!ENTITY")) { return empty }
+    let tags = text.split("<")
+    let i = 1u64
+    while i < tags.len() && (tags[i].starts_with("?xml ") || tags[i].starts_with("!DOCTYPE plist ")) { i += 1 }
+    if i+3 >= tags.len() || (tags[i].trim() != "plist>" && tags[i].trim() != "plist version=\"1.0\">") ||
+        tags[i+1].trim() != "dict>" || tags[tags.len()-2].trim() != "/dict>" ||
+        tags[tags.len()-1].trim() != "/plist>" { return empty }
+    let fields = Map.new<str, str>()
+    let end = tags.len()-2
+    i += 2
+    while i < end {
+        if i+2 >= end || !tags[i].starts_with("key>") || tags[i+1].trim() != "/key>" { return empty }
+        let key = tags[i][4..]
+        if key.is_empty() || key.contains("&") || fields.contains(key) { return empty }
+        i += 2
+        let value = ""
+        if tags[i].starts_with("string>") {
+            if i+1 >= end || tags[i+1].trim() != "/string>" { return empty }
+            value = tags[i][7..].clone().replace("&lt;", "<").replace("&gt;", ">").replace("&apos;", "'")
+                .replace("&quot;", "\"").replace("&#10;", " ").replace("&#13;", " ").replace("&amp;", "&")
+            i += 2
+        } else if tags[i].trim().ends_with("/>") { i += 1 }
+        else {
+            // Skip a complete non-string value without consuming nested keys.
+            let depth = 1u64
+            i += 1
+            while i < end && depth > 0 {
+                if tags[i].starts_with("/") { depth -= 1 }
+                else if !tags[i].trim().ends_with("/>") { depth += 1 }
+                i += 1
+            }
+            if depth != 0 { return empty }
+        }
+        fields.insert(key.clone(), move value)
+    }
+    fields
+}
+
+priv fn simulator_binary_fields(data: [u8]) -> Map<str, str> {
+    let empty = Map.new<str, str>()
+    let .Some(table) = plist_table(data) else { return empty }
+    let root = plist_object(data, table, plist_uint(data, data.len()-16, 8))
+    if root >= table.end || data[root] >> 4 != 13 { return empty }
+    let dict = plist_span(data, root, table.end)
+    if dict.count > 4096 || dict.start + 2 * dict.count * table.refs > table.end { return empty }
+    let fields = Map.new<str, str>()
+    for i in 0..dict.count {
+        let slot = dict.start + i*table.refs
+        let key = plist_string(data, table, slot)
+        if key.is_empty() || fields.contains(key) { return empty }
+        let value = if key == "UDID" || key == "name" || key == "runtime" {
+            plist_string(data, table, slot+dict.count*table.refs)
+        } else { "" }
+        fields.insert(move key, move value)
+    }
+    fields
+}
+
+priv fn simulator_runtime_name(id: str) -> str {
+    let prefix = "com.apple.CoreSimulator.SimRuntime."
+    if !id.starts_with(prefix) { return "" }
+    let tail = id[prefix.len()..].clone()
+    let parts = tail.split("-")
+    if parts.len() < 2 { return "" }
+    let platform = match parts[0] {
+        "iOS" | "watchOS" | "tvOS" | "visionOS" => parts[0].clone(),
+        "xrOS" => "visionOS",
+        _ => { return "" },
+    }
+    let version = ""
+    for i in 1..parts.len() {
+        if decimal_field(parts[i]).is_none() { return "" }
+        if i > 1 { version.push(".") }
+        version.push(parts[i])
+    }
+    "${platform} ${version}"
+}
+
+priv fn simulator_device_label(dir: u64, uuid: str, mut buf: std.bytes.Bytes) -> str needs { Directory } {
+    let n = Directory.simulator_plist(dir, mut buf.slice_mut(0, 65536))
+    if n <= 0 { return "" }
+    let fields = if n >= 40 && std.bytes.load_u64_be(buf, 0) == 0x62706c6973743030 {
+        simulator_binary_fields(buf.view_range(0, n.to_u64()))
+    } else {
+        let text = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch { std.Malformed { .. } => { return "" }, }
+        simulator_xml_fields(text)
+    }
+    if folded(fields.lookup("UDID") ?? "") != folded(uuid) { return "" }
+    let name = (fields.lookup("name") ?? "").trim().replace("\n", " ").replace("\r", " ").replace("\t", " ")
+    if name.is_empty() || name.len() > 1024 || name == "<invalid>" { return "" }
+    let runtime = simulator_runtime_name(fields.lookup("runtime") ?? "")
+    if !runtime.is_empty() { name.push(" · ${runtime}") }
+    "${name} · ${uuid[..8]}"
+}
+
+priv fn simulator_labels(dir: u64, items: Vec<Item>) -> Map<str, str> needs { Directory } {
+    let labels = Map.new<str, str>()
+    let device = Directory.device(dir)
+    if device == 0 || Directory.local(dir) != 1 { return labels }
+    let buf = std.bytes.Bytes.zeroed(65536)
+    let deadline = Directory.clock_ms()+250
+    for item in items {
+        if Directory.clock_ms() >= deadline { break }
+        let name = basename(item.path)
+        if !item.is_dir || !uuid_leaf(name) { continue }
+        let child = Directory.open(dir, name)
+        if child == 0 { continue }
+        defer Directory.close(child)
+        if Directory.device(child) != device { continue }
+        let label = simulator_device_label(child, name, mut buf)
+        if !label.is_empty() { labels.insert(item.path.clone(), move label) }
+    }
+    labels
+}

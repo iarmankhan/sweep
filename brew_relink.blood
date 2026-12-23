@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace sweep
+
+@derive(std.Json)
+priv struct FormulaSource { tap: str }
+@derive(std.Json)
+priv struct FormulaReceipt { source: FormulaSource }
+
+// Accept the two ordinary Homebrew link forms. Never resolve a foreign
+// symlink or collapse .. through a potentially untrusted directory.
+priv fn sweep_keg(prefix: str, folder: str, suffix: str) -> Option<str> needs { Directory } {
+    let dir = Directory.open(0, join(prefix, folder))
+    if dir == 0 { return .None }
+    defer Directory.close(dir)
+    let buf = std.bytes.Bytes.zeroed(4096)
+    let n = Directory.app_link(dir, "sweep", mut buf.slice_mut(0, 4096))
+    if n <= 0 { return .None }
+    let raw = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+        std.Malformed { .. } => { return .None },
+    }
+    let start = if raw.starts_with("/") { join(prefix, "Cellar/sweep/") } else { "../Cellar/sweep/" }
+    if !raw.starts_with(start) || !raw.ends_with(suffix) || raw.len() <= start.len()+suffix.len() { return .None }
+    let version = raw[start.len()..raw.len()-suffix.len()].clone()
+    if !valid_cask_token(folded(version)) || version.contains("..") { return .None }
+    .Some(move version)
+}
+
+priv fn repair_brew_launcher(prefix: str) needs { Directory, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(old) = sweep_keg(prefix, "bin", "/bin/sweep") else { return }
+    let cellar = join(prefix, "Cellar/sweep")
+    if Directory.probe(join(cellar, old)) != 0 { return }
+    if !relink_to_current(prefix, old) {
+        std.sys.Stdio.eprintln("sweep: could not safely repair bin/sweep. Check the Homebrew installation")
+        return
+    }
+    std.sys.Stdio.write_out("Repaired the stale Homebrew bin/sweep link.\n")?
+}
+
+priv fn relink_to_current(prefix: str, old: str) -> bool needs { Directory } {
+    let .Some(current) = sweep_keg(prefix, "opt", "") else { return false }
+    if current == old { return false }
+    let root = Directory.open(0, prefix)
+    if root == 0 { return false }
+    defer Directory.close(root)
+    if Directory.local(root) != 1 { return false }
+    let keg = Directory.open(root, "Cellar/sweep/${current}")
+    if keg == 0 { return false }
+    defer Directory.close(keg)
+    let buf = std.bytes.Bytes.zeroed(262144)
+    let n = Directory.app_receipt(keg, mut buf.slice_mut(0, 262144))
+    if n <= 0 { return false }
+    let text = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+        std.Malformed { .. } => { return false },
+    }
+    let receipt = try { std.json.decode<FormulaReceipt>(text)? } catch { std.json.Bad { .. } => { return false }, }
+    receipt.source.tap == "iarmankhan/tap" && Directory.brew_relink(root, prefix, old, current, text) == 1
+}

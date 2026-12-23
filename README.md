@@ -7,6 +7,8 @@ Find build artifacts, explore large directories, and move individual caches asid
 > **Breaking change in RC 18 and later**
 > `mo purge --yes` and `mole purge --yes` permanently delete eligible build artifacts. Preview first with `mo purge -n`. In RC 25, terminal input requires selection and confirmation even with `--yes`. Scripts with nonterminal input still run unattended. For a recoverable move, use `sweep purge --yes`. [Review the safeguards](docs/compatibility.md#permanent-project-removal) before upgrading scripts.
 
+[Development compatibility and test results](docs/compatibility.md#evidence) cover the newer changes on main, including 131 unchanged Mole cases on Apple silicon and 139 on Linux. See [remaining migration differences](docs/compatibility.md#where-scripts-still-differ) before switching an existing job.
+
 ## Project discovery and analysis on Apple silicon
 
 Sweep RC 25 analyzed 6,000 generated files in **11.685 ms** on an Apple silicon Mac running macOS 27.2.1. Mole’s native Go analyzer took **38.266 ms** on the same input. These are medians over 11 rounds after warmup. Each fixture has one artifact per project. The benchmark checks paths, counts and sizes before accepting a timing.

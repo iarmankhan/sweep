@@ -76,6 +76,38 @@ def verify_project_picker(home):
     assert len(list(home.glob("dev/*/target/data"))) == 3 and not (home / ".sweep-quarantine").exists()
 
 
+def verify_simulator_labels(home):
+    devices = home / "Library/Developer/CoreSimulator/Devices"
+    uuid = "12345678-1234-1234-1234-123456789ABC"
+    folder = devices / uuid
+    folder.mkdir(parents=True)
+    plist = folder / "device.plist"
+    fields = dict(UDID=uuid, name="iPhone Test", runtime="com.apple.CoreSimulator.SimRuntime.iOS-26-5",
+                  nested={"name": "Wrong nested name"})
+    env = dict(HOME=str(home), TERM="xterm", NO_COLOR="1")
+    view = ("analyze", str(devices))
+    plist.write_bytes(plistlib.dumps(fields))
+
+    def refresh_binary():
+        plist.write_bytes(plistlib.dumps(dict(fields, name="Renamed", runtime="com.apple.CoreSimulator.SimRuntime.xrOS-2"),
+                                       fmt=plistlib.FMT_BINARY))
+        return b"r"
+
+    def replace_by_link():
+        plist.rename(home / "other.plist")
+        plist.symlink_to(home / "other.plist")
+        return b"r"
+
+    # Search by the display label, enter the actual UUID directory, then
+    # refresh. Unsafe metadata must discard even a previously valid label.
+    interact(home, env, view, [
+        ("iPhone Test · iOS 26.5 · 12345678".encode(), b"/"),
+        (b"Esc clear", b"\x1b[200~ios 26.5\x1b[201~"), (b"(1 match)", b"\r"),
+        (b"q quit", b"\r"), (uuid.encode(), b"b"), (b"iPhone Test", refresh_binary),
+        ("Renamed · visionOS 2 · 12345678".encode(), replace_by_link), (uuid.encode(), b"q"),
+    ])
+
+
 def verify_analyzer_trash(home):
     downloads = home / "Downloads"
     downloads.mkdir(mode=0o700)
@@ -834,6 +866,8 @@ if __name__ == "__main__":
     for executable in (BINARY, BINARY.parent / ".blood/compat/mo", BINARY.parent / ".blood/compat/mole"):
         with tempfile.TemporaryDirectory() as tmp:
             verify_permanent_purge(Path(tmp).resolve(), executable)
+    with tempfile.TemporaryDirectory() as tmp:
+        verify_simulator_labels(Path(tmp).resolve())
     with tempfile.TemporaryDirectory() as tmp:
         verify_analyzer_trash(Path(tmp).resolve())
     with tempfile.TemporaryDirectory() as tmp:

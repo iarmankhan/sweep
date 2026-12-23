@@ -2,6 +2,10 @@ name: Verify
 on:
   workflow_dispatch:
     inputs:
+      nightly:
+        description: Verify and publish a standalone nightly for this main commit
+        type: boolean
+        default: false
       macos:
         description: Apple silicon runner
         type: choice
@@ -15,7 +19,7 @@ permissions:
   contents: read
 concurrency:
   # Preserve verification of each main commit while Apple runners queue.
-  group: verify-${{ github.ref }}-${{ github.ref == 'refs/heads/main' && github.sha || 'latest' }}
+  group: verify-${{ github.ref }}-${{ github.ref == 'refs/heads/main' && github.sha || 'latest' }}-${{ inputs.nightly && 'nightly' || 'check' }}
   cancel-in-progress: true
 jobs:
   inventory:
@@ -32,6 +36,9 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Stamp nightly binaries with the exact source commit
+        if: inputs.nightly && github.ref == 'refs/heads/main'
+        run: python3 scripts/stamp-nightly.py
       - name: Install Blood 0.0.19
         run: |
           curl -fsSL --retry 3 https://raw.githubusercontent.com/anomalyco/blood/2d107f137191b2c89b36998034017627a48fbf34/tools/install/install.sh -o "$RUNNER_TEMP/install.sh"
@@ -128,3 +135,34 @@ jobs:
             sweep-*.tar.gz
             sweep-*.sha256
           if-no-files-found: error
+
+  nightly:
+    if: github.event_name == 'workflow_dispatch' && inputs.nightly && github.ref == 'refs/heads/main'
+    needs: inventory
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Publish only verified native packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="vnightly-$GITHUB_SHA"
+          test "$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+          gh run download "$GITHUB_RUN_ID" --pattern 'package-*' --dir packages
+          files=()
+          for platform in macos-arm64 linux-arm64 linux-x86_64; do
+            case "$platform" in
+              macos-arm64) runner="${{ inputs.macos == 'macos-15' && 'macos-15' || 'macos-26' }}" ;;
+              linux-arm64) runner=ubuntu-24.04-arm ;;
+              linux-x86_64) runner=ubuntu-24.04 ;;
+            esac
+            archive="packages/package-$runner/sweep-nightly-$GITHUB_SHA-$platform.tar.gz"
+            test -s "$archive"
+            files+=("$archive")
+          done
+          gh release create "$tag" "${files[@]}" --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "Sweep nightly ${GITHUB_SHA:0:12}" --notes "Verified main snapshot at $GITHUB_SHA."

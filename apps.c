@@ -52,6 +52,10 @@ static int64_t app_metadata(const char *file, uint64_t dir, uint8_t *out, size_t
     return (int64_t)used;
 }
 
+int64_t sweep_app_simulator_plist(uint64_t dir, uint8_t *out, size_t cap) {
+    return app_metadata("device.plist", dir, out, cap < 65536 ? cap : 65536);
+}
+
 int64_t sweep_app_info(uint64_t dir, uint8_t *out, size_t cap) {
     return app_metadata("Info.plist", dir, out, cap);
 }
