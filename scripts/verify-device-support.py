@@ -134,25 +134,38 @@ def check_browser(stage, home):
     assert (cache / "payload").read_bytes() == b"cache"
 
 
-def check_pyinstaller(stage, home):
+def check_guarded_cache(stage, home, relative, private, owners):
     binary = stage / "sweep"
     env = dict(HOME=str(home), TERM="dumb", PATH="/usr/bin:/bin", MO_NO_OPLOG="1")
-    root = home / "Library/Application Support/pyinstaller"
-    cache = root / "bincache00py311"
+    root = home / "Library/Application Support"
+    cache = root / relative
     verify_clean.put(cache / "module.bin", b"fixture")
-    verify_clean.put(root / "hooks/user.py", b"private")
+    verify_clean.put(root / private, b"private")
     command = [binary, "quarantine", cache, "--apply"]
-    for exe in ("/fixture/pyinstaller", "/fixture/python3.13", "/fixture/PyPy3", ""):
+    for owner in (*owners, ""):
+        exe = f"/fixture/{owner}" if owner else ""
         result = subprocess.run(command, env=dict(env, FIXTURE_EXECUTABLE=exe), capture_output=True)
         assert result.returncode and cache.is_dir(), result
     subprocess.run(command, env=env, check=True, capture_output=True)
-    assert not cache.exists() and (root / "hooks/user.py").read_bytes() == b"private"
+    assert not cache.exists() and (root / private).read_bytes() == b"private"
     [receipt] = json.loads(subprocess.check_output([binary, "history", "--receipts", "--json"], env=env))
     restore = [binary, "restore", receipt["receipt"], "--apply"]
-    result = subprocess.run(restore, env=dict(env, FIXTURE_EXECUTABLE="/fixture/Python"), capture_output=True)
+    result = subprocess.run(restore, env=dict(env, FIXTURE_EXECUTABLE=f"/fixture/{owners[-1]}"), capture_output=True)
     assert result.returncode and not cache.exists()
     subprocess.run(restore, env=env, check=True, capture_output=True)
     assert (cache / "module.bin").read_bytes() == b"fixture"
+
+
+def check_guarded_caches(stage, home):
+    check_guarded_cache(stage, home, "pyinstaller/bincache00py311", "pyinstaller/hooks/user.py",
+                        ("pyinstaller", "python3.13", "PyPy3", "Python"))
+    check_guarded_cache(stage, home, "CodeBuddyExtension/logs", "CodeBuddyExtension/User/state",
+                        ("CodeBuddy", "CodeBuddy CN.app/Contents/Frameworks/Helper", "WorkBuddy"))
+    check_guarded_cache(stage, home, "Zed/node/node-v24.11.0-darwin-arm64/cache", "Zed/db/state", ("Zed",))
+    check_guarded_cache(stage, home, "Notion/Partitions/default/Code Cache", "Notion/Partitions/default/IndexedDB/state",
+                        ("Notion", "Notion Helper"))
+    check_guarded_cache(stage, home, "Postman/Partitions/dev/Cache", "Postman/Partitions/dev/IndexedDB/state",
+                        ("Postman", "Postman Helper"))
 
 
 if __name__ == "__main__":
@@ -167,5 +180,5 @@ if __name__ == "__main__":
         check(stage, home)
         (home / "busy").unlink()
         check_browser(stage, home)
-        check_pyinstaller(stage, home)
-    print("PyInstaller and browser caches, DeviceSupport retention, restore and synthetic activity guards passed")
+        check_guarded_caches(stage, home)
+    print("Application and browser caches, DeviceSupport retention, restore and synthetic activity guards passed")

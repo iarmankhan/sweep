@@ -57,6 +57,18 @@ priv fn pyinstaller_cache(name: str) -> bool {
     false
 }
 
+// Zed keeps managed Node runtimes beside its system Node scratch cache.
+// Never treat arbitrary directories with a node-v prefix as runtime roots.
+priv fn zed_node_runtime(name: str) -> bool {
+    if !name.starts_with("node-v") { return false }
+    let parts = name[6..].clone().split("-")
+    if parts.len() != 3 || parts[1] != "darwin" || (parts[2] != "arm64" && parts[2] != "x64") { return false }
+    let version = parts[0].split(".")
+    if version.len() != 3 { return false }
+    for n in version { if decimal_field(n).is_none() { return false } }
+    true
+}
+
 // Only these application/leaf pairs may move. Discovery also lists other
 // rebuildable paths for review, including browser caches.
 priv fn cache_owner(home: str, path: str) -> str {
@@ -81,6 +93,8 @@ priv fn cache_owner(home: str, path: str) -> str {
     // Mole's named Electron cache targets. Session data, settings and
     // service worker storage beside these directories are not disposable.
     match relative {
+        "Zed/node/cache" => { return "Zed" },
+        "CodeBuddyExtension/Cache" | "CodeBuddyExtension/logs" => { return "CodeBuddyExtension" },
         "discord/Cache" => { return "Discord" },
         "legcord/Cache" => { return "Legcord" },
         "vesktop/sessionData/Cache" | "vesktop/sessionData/Code Cache" => { return "Vesktop" },
@@ -91,16 +105,18 @@ priv fn cache_owner(home: str, path: str) -> str {
         _ => {},
     }
     let parts = relative.split("/")
-    if parts.len() == 4 && parts[0] == "Postman" && parts[1] == "Partitions" &&
+    if parts.len() == 4 && parts[0] == "Zed" && parts[1] == "node" &&
+       zed_node_runtime(parts[2]) && parts[3] == "cache" { return "Zed" }
+    if parts.len() == 4 && (parts[0] == "Postman" || parts[0] == "Notion") && parts[1] == "Partitions" &&
        !parts[2].is_empty() && !parts[2].starts_with(".") && !protected(parts[2], true) &&
-       (parts[3] == "Cache" || parts[3] == "Code Cache") { return "Postman" }
+       (parts[3] == "Cache" || parts[3] == "Code Cache") { return parts[0].clone() }
     if parts.len() != 2 { return "" }
     match parts[0] {
         "Code" => match parts[1] {
             "Cache" | "CachedData" | "CachedExtensionVSIXs" | "logs" => "Visual Studio Code",
             _ => "",
         },
-        "Cursor" | "Qoder" => match parts[1] {
+        "Cursor" | "Qoder" | "CodeBuddy CN" => match parts[1] {
             "Cache" | "Code Cache" | "GPUCache" | "CachedData" | "CachedExtensionVSIXs" |
             "DawnWebGPUCache" | "DawnGraphiteCache" | "logs" => parts[0].clone(),
             _ => "",
@@ -121,8 +137,8 @@ priv fn cache_processes_idle(owner: str) -> bool needs { Directory } {
         "dotnet" => ["msbuild", "mono"],
         "Arduino" => ["Arduino IDE", "arduino-cli"],
         "docker" => ["docker-buildx", "buildkitd", "buildctl"],
-        "Postman" => ["Postman Helper"],
-        "Ardia" | "Dia" | "Dew" | "BrowserOS" => ["${owner} Helper"],
+        "CodeBuddyExtension" => ["CodeBuddy", "CodeBuddy CN", "WorkBuddy"],
+        "Postman" | "Notion" | "Ardia" | "Dia" | "Dew" | "BrowserOS" => ["${owner} Helper"],
         _ => [],
     }
     helpers.push(owner.clone())
@@ -138,7 +154,11 @@ priv fn cache_owner_idle(home: str, path: str) -> bool needs { Directory, std.sy
 
 priv fn cache_restore_ready(home: str, path: str) -> bool needs { Directory } {
     let owner = cache_owner(home, path)
-    (owner != "PyInstaller" && browser_folder(owner).is_empty()) || (cache_unlocked(home, path, owner) && cache_processes_idle(owner))
+    match owner {
+        "PyInstaller" | "Zed" | "Postman" | "Notion" | "CodeBuddy CN" | "CodeBuddyExtension" => {},
+        _ => { if browser_folder(owner).is_empty() { return true } },
+    }
+    cache_unlocked(home, path, owner) && cache_processes_idle(owner)
 }
 
 priv fn cache_unlocked(home: str, path: str, owner: str) -> bool needs { Directory } {
@@ -146,7 +166,9 @@ priv fn cache_unlocked(home: str, path: str, owner: str) -> bool needs { Directo
     if !folder.is_empty() && !browser_unlocked(home, folder) { return false }
     if owner == "Antigravity" && path.starts_with(join(home, "${ANTIGRAVITY}/Default/")) &&
        Directory.probe(join(home, "${ANTIGRAVITY}/SingletonLock")) != 0 { return false }
-    if owner == "Postman" && Directory.probe(join(home, "Library/Application Support/Postman/SingletonLock")) != 0 { return false }
+    if owner == "Zed" && Directory.probe(join(home, "Library/Application Support/Zed/node/SingletonLock")) != 0 { return false }
+    if (owner == "Postman" || owner == "Notion" || owner == "Zed") &&
+       Directory.probe(join(home, "Library/Application Support/${owner}/SingletonLock")) != 0 { return false }
     let root = picker_parent(path)
     if !folder.is_empty() && browser_profile(basename(root), owner == "Ardia") {
         return browser_unlocked(home, join(folder, basename(root)))

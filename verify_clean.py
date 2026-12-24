@@ -215,6 +215,11 @@ def check_clean(home):
                       home / ".local/share/NuGet/v3-cache", home / ".dartServer/.analysis-driver",
                       home / "Library/Arduino15/staging/packages", home / "Library/Arduino15/staging/libraries",
                       home / ".docker/buildx/cache", partitions / "dev/Cache", partitions / "test/Code Cache"}
+    notion = support / "Notion/Partitions"
+    zed = support / "Zed/node"
+    guarded_caches.update({notion / "notion/Cache", notion / "second/Code Cache",
+                           zed / "cache", zed / "node-v24.11.0-darwin-arm64/cache",
+                           support / "CodeBuddy CN/GPUCache", support / "CodeBuddyExtension/logs"})
     profile = home / ".gemini/antigravity-browser-profile"
     guarded_caches.update(profile / leaf for leaf in (
         "Default/Cache", "Default/Code Cache", "Default/GPUCache", "Default/DawnGraphiteCache",
@@ -225,6 +230,10 @@ def check_clean(home):
     put(home / ".sonar/cache/nested/empty")
 
     for path in [
+        notion / "notion/IndexedDB/data", notion / "notion/Service Worker/CacheStorage/offline",
+        notion / "locked/Cache/data", notion / "locked/SingletonLock",
+        zed / "node-v24.11.0-darwin-arm64/bin/node", zed / "node-vbackup/cache/private",
+        support / "CodeBuddyExtension/User/settings", support / "CodeBuddy CN/User/keybindings",
         partitions / "dev/IndexedDB/data", partitions / "test/Service Worker/CacheStorage/data",
         partitions / "keep/Cache/private", home / ".docker/buildx/instances/current",
         home / ".dartServer/plugins/code", home / "Library/Arduino15/packages/installed",
@@ -281,6 +290,7 @@ def check_clean(home):
     (caches / "ms-playwright-mcp/mcp-linked/Default/GPUCache").symlink_to(home)
     put(home / "unrelated/GPUCache/entry", b"private")
     (support / "com.ardia.browser/Chromium/Profile p-13").symlink_to(home / "unrelated")
+    (notion / "linked").symlink_to(notion / "notion")
     (caches / "shortcut").symlink_to(home)
     put(home / "unrelated/cache2/document", b"private")
     (support / "Firefox/Profiles/linked").symlink_to(home / "unrelated")
@@ -329,7 +339,9 @@ def check_clean(home):
         checked.update({support / "Slack/Cache", support / "obsidian/Cache",
                         support / "vesktop/sessionData/Code Cache", support / "Microsoft/Teams/GPUCache"})
     assert eligible == checked, eligible
-    for target in [profile / "Default/Service Worker/CacheStorage", profile / "Default/Local Storage",
+    for target in [notion / "notion/IndexedDB", notion / "notion/Service Worker/CacheStorage",
+                   zed / "node-vbackup/cache", support / "CodeBuddyExtension/User",
+                   profile / "Default/Service Worker/CacheStorage", profile / "Default/Local Storage",
                    profile / "extensions_crx_cache", home / ".gemini/tmp", partitions / "dev/IndexedDB", partitions / "test/Service Worker/CacheStorage",
                    partitions / "keep/Cache", home / ".docker/buildx/instances", home / ".dartServer/plugins",
                    home / "Library/Arduino15/packages", home / ".nuget/packages", home / ".local/share/NuGet/plugin-cache",
@@ -381,7 +393,8 @@ def check_clean(home):
     assert not locked["errors"] and not any("BrowserOS/" in row["path"] for row in locked["items"])
     assert not any("antigravity-browser-profile/" in row["path"] for row in locked["items"])
     assert snapshot(home) == protected
-    for blocked in (caches / "Dew/SingletonLock", caches / "Dia/User Data/Profile 2/SingletonLock"):
+    for blocked in (support / "Notion/SingletonLock", support / "Zed/SingletonLock",
+                    support / "CodeBuddyExtension/SingletonLock", caches / "Dew/SingletonLock", caches / "Dia/User Data/Profile 2/SingletonLock"):
         blocked.symlink_to("missing")
         rows = json.loads(subprocess.check_output([BIN, "clean", "-n", "--json"], env=env))["items"]
         assert not any(blocked.parent in Path(row["path"]).parents for row in rows)

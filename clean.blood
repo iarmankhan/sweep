@@ -246,11 +246,25 @@ priv fn clean_inventory(base: str, protected_paths: Vec<str>, debug: bool, previ
                      "Microsoft/Teams/GPUCache", "Microsoft/Teams/logs", "Microsoft/Teams/tmp"] {
         clean_folder(join(support, relative), keep, mut report)
     }
-    let postman = join(support, "Postman")
-    let partitions = join(postman, "Partitions")
-    if Directory.probe(partitions) == 1 && Directory.probe(join(postman, "SingletonLock")) == 0 &&
-       (!login || cache_processes_idle("Postman")) {
-        profile_caches(partitions, ["Cache", "Code Cache"], .All, keep, mut report)
+    for owner in ["Postman", "Notion", "Zed", "CodeBuddy CN", "CodeBuddyExtension"] {
+        let root = join(support, owner)
+        if Directory.probe(root) != 1 || Directory.probe(join(root, "SingletonLock")) != 0 ||
+           (login && !cache_processes_idle(owner)) { continue }
+        match owner {
+            "Postman" | "Notion" => {
+                profile_caches(join(root, "Partitions"), ["Cache", "Code Cache"], .Partition, keep, mut report)
+            },
+            "Zed" => {
+                let node = join(root, "node")
+                if Directory.probe(join(node, "SingletonLock")) != 0 { continue }
+                clean_folder(join(node, "cache"), keep, mut report)
+                profile_caches(node, ["cache"], .Zed, keep, mut report)
+            },
+            _ => {
+                let leaves: Vec<str> = if owner == "CodeBuddy CN" { editor_cache_names() } else { ["Cache", "logs"] }
+                for leaf in leaves { clean_folder(join(root, leaf), keep, mut report) }
+            },
+        }
     }
     profile_caches(join(support, "Firefox/Profiles"), ["cache2"], .All, keep, mut report)
     profile_caches(join(support, "Figma/DesktopProfile"),
@@ -354,7 +368,7 @@ priv fn agent_browser_caches(base: str, keep: Vec<str>, mut report: Report) need
 }
 
 @derive(Copy)
-priv enum ProfileScope { All, Chromium, Ardia, T3, Playwright }
+priv enum ProfileScope { All, Chromium, Ardia, T3, Playwright, Partition, Zed }
 
 priv fn profile_caches(path: str, leaves: Vec<str>, scope: ProfileScope, keep: Vec<str>, mut report: Report, sibling: str = "") needs { Directory, std.sys.Stdio } {
     let dir = Directory.open(0, path)
@@ -376,8 +390,9 @@ priv fn profile_caches(path: str, leaves: Vec<str>, scope: ProfileScope, keep: V
         if profile.starts_with(".") || protected(profile, true) { continue }
         if (scope is .Chromium || scope is .Ardia) && !browser_profile(profile, scope is .Ardia) { continue }
         if scope is .T3 && !profile.starts_with("t3code-preview-") { continue }
+        if scope is .Zed && !zed_node_runtime(profile) { continue }
         let root = join(path, profile)
-        if (scope is .Chromium || scope is .Ardia) && Directory.probe(join(root, "SingletonLock")) != 0 { continue }
+        if (scope is .Chromium || scope is .Ardia || scope is .Partition || scope is .Zed) && Directory.probe(join(root, "SingletonLock")) != 0 { continue }
         if !sibling.is_empty() && Directory.probe(join(sibling, "${profile}/SingletonLock")) != 0 { continue }
         if scope is .Playwright {
             if !profile.starts_with("mcp-") { continue }
