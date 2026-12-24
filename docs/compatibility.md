@@ -279,6 +279,8 @@ Use `sweep history --receipts` and then `sweep restore RECEIPT --apply` to resto
 
 ## Evidence
 
+[Development revision 209b99d](https://github.com/iarmankhan/sweep/commit/209b99d69f69d4600c2b73cb96a99067c5adbcf1) passed 42 Blood tests on Linux x86-64 and Apple silicon. Linux passed 141 selected unchanged upstream CLI cases, ten integration suites, four C harnesses and 21 simulated LaunchAgent cases. Three benchmark runs recorded 242 samples. Apple silicon passed strict signature verification, the staged LaunchAgent and cache fixtures, and the same two upstream Homebrew version tests as Mole in isolation. The 28 cask confirmation scenarios used synthetic Homebrew and Launch Services. These checks do not establish live service or package removal behavior.
+
 [Development revision 3c844ac](https://github.com/iarmankhan/sweep/commit/3c844acf826bf956106a584aa995e34e483981c4) passed 41 Blood tests on Linux and Apple silicon. Linux passed 140 selected unchanged Mole CLI cases, ten integration suites, four C harnesses and 12 LaunchAgent scenarios. Three benchmark runs recorded 242 samples. The macOS release build passed strict signature verification. A separate staged Mac build with simulated processes and disabled platform probes passed clean inventory, readable and unreadable purge exclusions, compiled model protection and the upstream Homebrew version case.
 
 [RC 27 release packages](https://github.com/iarmankhan/sweep/releases/tag/v0.3.0-rc.27) and their 792 timing samples came from [one hosted run](https://github.com/iarmankhan/sweep/actions/runs/51426642352). It passed 135 selected unchanged Mole CLI cases on macOS 26.7.3 arm64 and 136 on each Linux architecture. The macOS 27.2.1 results below come from a separate isolated run.
