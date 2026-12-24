@@ -69,6 +69,18 @@ def check_history(home):
     assert [row["path"] for row in recent] == ["/latest", "/foo\tbar"], recent
     assert recent[1]["size_kb"] == 4
 
+    # Missing timestamps do not erase session boundaries. Order a run with
+    # a blank start by its end time, but preserve the original empty field.
+    put(ops, b"# ========== purge run=p session started at  ==========\n"
+             b"# ========== purge run=p session ended at 11:00, 2 items, 88KB ==========\n"
+             b"# ========== slim session started at 10:10 ==========\n"
+             b"# ========== slim session ended at , 1 items, 7KB ==========\n"
+             b"[10:20] [slim] TRASHED /next\n")
+    purge, later, earlier = json.loads(history("--json", "--limit", "3"))["sessions"]
+    assert (purge["run_id"], purge["started_at"], purge["ended_at"]) == ("p", "", "11:00")
+    assert (later["started_at"], later["actions"]["trashed"]) == ("10:20", 1)
+    assert (earlier["started_at"], earlier["operation_count"]) == ("10:10", 0)
+
     # Ignore non-regular inputs without following a link or blocking on a pipe.
     ops.rename(home / "target")
     ops.symlink_to(home / "target")

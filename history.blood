@@ -39,7 +39,7 @@ priv struct LogPaths { operations: str, deletions: str }
 @derive(std.Json)
 priv struct Audit { logs: LogPaths, limit: u64, sessions: Vec<Session>, deletions: Vec<Deletion> }
 
-priv struct Run { row: Session, seq: u64, marked: bool, generation: u64 }
+priv struct Run { row: Session, seq: u64, marked: bool, ended: bool = false, generation: u64 }
 priv struct Runs { rows: Vec<Run> = [], latest: Map<str,u64>, generation: u64 = 0, retained: u64 = 0 }
 
 priv fn decimal_field(s: str) -> Option<u64> {
@@ -80,7 +80,7 @@ priv fn record(mut runs: Runs, field: str, at: str, kind: LogRecord, tail: str) 
     let fresh = index == runs.rows.len()
     let attribution = if id.is_empty() { "command" } else { "run" }
     if !fresh {
-        let ended = !runs.rows[index].row.ended_at.is_empty()
+        let ended = runs.rows[index].ended
         if kind is .Start {
             if id.is_empty() && !ended && runs.rows[index].marked {
                 runs.rows[index].row.attribution = "ambiguous"
@@ -110,6 +110,8 @@ priv fn record(mut runs: Runs, field: str, at: str, kind: LogRecord, tail: str) 
     }
     if kind is .End {
         runs.retained += at.len() + tail.len()
+        // A legacy end marker closes the run even when its timestamp is missing.
+        runs.rows[index].ended = true
         runs.rows[index].row.ended_at = at.clone()
         let summary = tail.split(" items, ")
         if summary.len() == 2 {
@@ -327,7 +329,10 @@ priv fn log_history(json: bool, limit: u64) -> u8 needs { std.sys.Env, Directory
         return refuse("cannot read complete deletion history. Check for changes or exceeded limits (16 MiB per row, 64 MiB retained)")
     }
     runs.rows.sort_by { (a: Run, b: Run) -> Ordering =>
-        if a.row.started_at != b.row.started_at { b.row.started_at.cmp(a.row.started_at) }
+        // Fall back to the end time for ordering without inventing a start time.
+        let left = if a.row.started_at.is_empty() { a.row.ended_at } else { a.row.started_at }
+        let right = if b.row.started_at.is_empty() { b.row.ended_at } else { b.row.started_at }
+        if left != right { right.cmp(left) }
         else if a.seq > b.seq { .Less } else if a.seq < b.seq { .Greater } else { .Equal }
     }
     for run in move runs.rows {
