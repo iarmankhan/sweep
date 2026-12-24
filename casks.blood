@@ -34,7 +34,7 @@ priv fn receipt_target(parent: str, raw: str) -> str {
 }
 
 priv struct CaskScan {
-    expected_app: str = "", matched: bool = false,
+    expected_app: str = "", matched_version: str = "",
     deadline: u64, remaining: u64 = 50000,
     owners: Map<str, str> = Map.new<str, str>(),
 }
@@ -84,7 +84,7 @@ priv fn cask_links(dir: u64, path: str, depth: u64, token: str, mut scan: CaskSc
             std.Malformed { .. } => { return false },
         }
         if depth == 2 && !scan.expected_app.is_empty() && suffix_matches(name, ".app") &&
-           (meta[0] != 0 || name.starts_with(".") || scan.matched) { return false }
+           (meta[0] != 0 || name.starts_with(".") || !scan.matched_version.is_empty()) { return false }
         if name.starts_with(".") { continue }
         if depth < 2 && meta[0] == 2 {
             let child = Directory.open(dir, name)
@@ -103,7 +103,7 @@ priv fn cask_links(dir: u64, path: str, depth: u64, token: str, mut scan: CaskSc
             if target.is_empty() { return false }
             if !scan.expected_app.is_empty() {
                 if target != scan.expected_app { return false }
-                scan.matched = true
+                scan.matched_version = basename(path)
             }
             remember_link(mut scan.owners, folded(target), if basename(raw) == name { token } else { "" })
         }

@@ -2,45 +2,145 @@
 namespace sweep
 
 @derive(std.Json)
-priv struct CaskReceipt { uninstall_artifacts: Vec<Map<str, Vec<str>>> }
+priv struct CaskSource { version: str }
 
-priv fn app_only_receipt(text: str, name: str) -> bool {
-    let receipt = try { std.json.decode<CaskReceipt>(text)? } catch { std.json.Bad { .. } => { return false }, }
-    if receipt.uninstall_artifacts.len() != 1 { return false }
-    let entry = receipt.uninstall_artifacts[0]
-    let .Some(names) = entry.lookup("app") else { return false }
-    entry.len() == 1 && names.len() == 1 && names[0] == name
+@derive(std.Json)
+priv struct CaskReceipt {
+    uninstall_artifacts: Vec<std.json.Value>,
+    uninstall_flight_blocks: Option<bool>, source: CaskSource,
 }
 
-priv fn installed_artifact(room: u64, name: str) -> bool needs { Directory } {
+priv struct CaskDefinition { version: str, json: str }
+
+@derive(Copy)
+priv enum CaskAction { Block, App, QuitApp }
+
+// Like Mole's nozap call, uninstall never asks brew to process zap directives.
+// Treat those as inert metadata. The only active directive allowed alongside
+// the app is a quit for the selected bundle, already checked for open files.
+priv fn matching_receipt(text: str, name: str, id: str, definition: CaskDefinition) -> CaskAction {
+    let receipt = try { std.json.decode<CaskReceipt>(text)? } catch { std.json.Bad { .. } => { return .Block }, }
+    if receipt.uninstall_flight_blocks == .Some(true) { return .Block }
+    if receipt.source.version != definition.version { return .Block }
+    if !matching_caskfile(definition.json, receipt.uninstall_artifacts) { return .Block }
+    let found = false
+    let quit = false
+    for entry in receipt.uninstall_artifacts {
+        if !entry.is_object() || entry.len() != 1 { return .Block }
+        if entry.get_view("app") is .Some(names) {
+            let .Some(bundle) = names.at_view(0) else { return .Block }
+            if found || names.len() != 1 || bundle.as_str() != .Some(name.clone()) { return .Block }
+            found = true
+        } else if entry.get_view("zap") is .Some(zap) {
+            if !zap.is_array() { return .Block }
+        } else if entry.get_view("uninstall") is .Some(actions) {
+            let .Some(action) = actions.at_view(0) else { return .Block }
+            let .Some(target) = action.get_view("quit") else { return .Block }
+            if quit || id.is_empty() || actions.len() != 1 || action.len() != 1 { return .Block }
+            if target.is_array() {
+                let .Some(single) = target.at_view(0) else { return .Block }
+                if target.len() != 1 || single.as_str() != .Some(id.clone()) { return .Block }
+            } else if target.as_str() != .Some(id.clone()) { return .Block }
+            quit = true
+        } else { return .Block }
+    }
+    if !found { .Block } else if quit { .QuitApp } else { .App }
+}
+
+// Homebrew loads the installed JSON first. Compact records inherit receipt
+// artifacts. Explicit overrides must describe exactly the same operations.
+priv fn matching_caskfile(text: str, artifacts: Vec<std.json.Value>) -> bool {
+    let doc = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => { return false }, }
+    if !doc.is_object() { return false }
+    let fields = 0u64
+    if doc.get_view("url_specs") is .Some(spec) {
+        let .Some(path) = spec.get_view("only_path") else { return false }
+        if spec.len() != 1 || !path.is_str() { return false }
+        fields += 1
+    }
+    if doc.get_view("artifacts") is .Some(items) {
+        if !items.is_null() && std.json.encode(items) != std.json.encode(artifacts) { return false }
+        fields += 1
+    }
+    doc.len() == fields
+}
+
+// Reject ambiguous version or timestamp choices, links, and competing Ruby
+// or internal JSON definitions. The metadata root also holds receipt files.
+priv fn cask_child(dir: u64, kind: u64, allow_files: bool = false) -> Option<str> needs { Directory } {
+    let modified = Directory.modified(dir)
+    let buf = std.bytes.Bytes.zeroed(4096)
+    let meta: Vec<u64> = [0,0]
+    let child: Option<str> = .None
+    for _ in 0..256 {
+        let n = Directory.next(dir, mut buf.slice_mut(0, 4096), mut meta.items.slice_mut(0, 2))
+        if n == 0 && modified != 0 && Directory.modified(dir) == modified { return move child }
+        if n <= 0 { return .None }
+        if allow_files && meta[0] == 1 { continue }
+        if meta[0] != kind || !child.is_none() { return .None }
+        let name = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
+            std.Malformed { .. } => { return .None },
+        }
+        if name.starts_with(".") { return .None }
+        child = .Some(move name)
+    }
+    .None
+}
+
+priv fn installed_artifact(room: u64, app: AppListing, version: str) -> Option<str> needs { Directory } {
     let meta = Directory.open(room, ".metadata")
-    if meta == 0 { return false }
+    if meta == 0 { return .None }
     defer Directory.close(meta)
     let buf = std.bytes.Bytes.zeroed(262144)
     let n = Directory.app_receipt(meta, mut buf.slice_mut(0, 262144))
-    if n <= 0 { return false }
+    if n <= 0 { return .None }
     let text = try { std.text.from_utf8_slice(buf.view_range(0, n.to_u64()))? } catch {
-        std.Malformed { .. } => { return false },
+        std.Malformed { .. } => { return .None },
     }
-    app_only_receipt(text, name)
+    if cask_child(meta, 2, true) != .Some(version.clone()) { return .None }
+    let folder = Directory.open(meta, version)
+    if folder == 0 { return .None }
+    defer Directory.close(folder)
+    let .Some(stamp) = cask_child(folder, 2) else { return .None }
+    let casks = Directory.open(folder, join(stamp, "Casks"))
+    if casks == 0 { return .None }
+    defer Directory.close(casks)
+    let file = "${app.uninstall_name}.json"
+    if cask_child(casks, 1) != .Some(file.clone()) { return .None }
+    let fd = Directory.slim_open(casks, file)
+    if fd < 0 { return .None }
+    defer Directory.slim_close(fd)
+    let size = Directory.slim_read(fd, 0, mut buf.slice_mut(0, 262144))
+    if size <= 0 || size >= 262144 || Directory.slim_size(fd) != size { return .None }
+    let installed = try { std.text.from_utf8_slice(buf.view_range(0, size.to_u64()))? } catch {
+        std.Malformed { .. } => { return .None },
+    }
+    let definition = CaskDefinition { version: version.clone(), json: move installed }
+    match matching_receipt(text, basename(app.path), app.bundle_id, definition) {
+        .Block => { return .None },
+        .QuitApp => { if Directory.app_unique(app.path, app.bundle_id) != 1 { return .None } },
+        .App => {},
+    }
+    let snapshot: Vec<str> = [version.clone(), move stamp, move text, move definition.json]
+    .Some(std.json.encode(snapshot))
 }
 
 // A token can install multiple bundles. Never use a selection of one app
 // as approval to remove siblings, even when they share the same receipt.
-priv fn sole_cask(app: AppListing, brew: str) -> bool needs { Directory, std.sys.Env } {
+priv fn sole_cask(app: AppListing, brew: str) -> Option<str> needs { Directory, std.sys.Env } {
     let token = app.uninstall_name
-    if !valid_cask_token(token) || !brew.ends_with("/bin/brew") { return false }
-    let .Some(owners) = cask_owners() else { return false }
+    if !valid_cask_token(token) || !brew.ends_with("/bin/brew") { return .None }
+    let .Some(owners) = cask_owners() else { return .None }
     let key = folded(app.path)
-    if owners.lookup(key) != .Some(token.clone()) { return false }
+    if owners.lookup(key) != .Some(token.clone()) { return .None }
     let path = join(join(brew[..brew.len()-9], "Caskroom"), token)
     let room = Directory.open(0, path)
-    if room == 0 { return false }
+    if room == 0 { return .None }
     defer Directory.close(room)
-    if !installed_artifact(room, basename(app.path)) { return false }
     let scan = CaskScan { expected_app: app.path.clone(), deadline: Directory.clock_ms()+2000 }
-    cask_links(room, path, 1, token, mut scan) && scan.matched &&
-        scan.owners.lookup(key) == .Some(token.clone())
+    if !cask_links(room, path, 1, token, mut scan) || scan.matched_version.is_empty() ||
+       scan.owners.lookup(key) != .Some(token.clone()) { return .None }
+    installed_artifact(room, app, scan.matched_version)
 }
 
 priv fn cask_listed(base: str, brew: str, token: str) -> Option<bool> needs { Directory } {
@@ -64,11 +164,12 @@ priv fn uninstall_cask(base: str, app: AppListing, item: TrashEntry, trash: u64,
     if Directory.login_home(base) != 1 { return refuse(cask_guidance(app)) }
     let .Some(brew) = verified_brew() else { return refuse(cask_guidance(app)) }
     let token = app.uninstall_name
-    if !sole_cask(app, brew) || cask_listed(base, brew, token) != .Some(true) {
+    let receipt = sole_cask(app, brew)
+    if receipt.is_none() || cask_listed(base, brew, token) != .Some(true) {
         return refuse("cannot verify a single installed Homebrew app")
     }
     if Directory.browse_prepare() != 1 { return refuse("terminal unavailable") }
-    std.sys.Stdio.write_out("App  ${terminal_path(app.path)}\n${brew} uninstall --cask ${token}\nHomebrew may run uninstall scripts. No --zap or Sweep rollback.\n")?
+    std.sys.Stdio.write_out("App  ${terminal_path(app.path)}\n${brew} uninstall --cask ${token}\nHomebrew may quit the app and run uninstall scripts. No --zap or Sweep rollback.\n")?
     if answer("Type uninstall ${token} to confirm, or Enter to cancel > ")? != "uninstall ${token}" {
         std.sys.Stdio.write_out("Cancelled. Nothing moved.\n")?
         return 0
@@ -79,7 +180,7 @@ priv fn uninstall_cask(base: str, app: AppListing, item: TrashEntry, trash: u64,
     let removal = AppRemoval { app: app.clone(), items: [item.clone()] }
     let code = validate_removal(base, mut removal, trash, device)?
     if code != 0 { return code }
-    if !sole_cask(app, brew) { return refuse("Homebrew receipt changed") }
+    if sole_cask(app, brew) != receipt { return refuse("Homebrew receipt changed") }
     let timeout = if bytes >= 17179869184 { 900 } else if bytes >= 6442450944 { 600 } else { 300 }
     let buf = std.bytes.Bytes.zeroed(262144)
     if Directory.cask_run(base, brew, token, timeout, mut buf.slice_mut(0, 262144)) < 0 ||
@@ -91,9 +192,31 @@ priv fn uninstall_cask(base: str, app: AppListing, item: TrashEntry, trash: u64,
     0
 }
 
-test "a cask selection only permits a matching standalone app artifact" {
-    assert app_only_receipt("{\"version\":\"1\",\"uninstall_artifacts\":[{\"app\":[\"Toy.app\"]}]}", "Toy.app")
-    assert !app_only_receipt("{\"uninstall_artifacts\":[{\"app\":[\"Toy.app\",\"Two.app\"]}]}", "Toy.app")
-    assert !app_only_receipt("{\"uninstall_artifacts\":[{\"app\":[\"Toy.app\"],\"uninstall\":[\"script\"]}]}", "Toy.app")
-    assert !app_only_receipt("{\"uninstall_artifacts\":[{\"app\":[\"toy.app\"]}]}", "Toy.app")
+test "cask uninstall accepts only the selected app and its own quit directive without zap" {
+    let compact = CaskDefinition { version: "1", json: "{}" }
+    assert matching_receipt("{\"source\":{\"version\":\"1\"},\"uninstall_artifacts\":[{\"app\":[\"Toy.app\"]}]}", "Toy.app", "org.toy", compact) is .App
+    assert matching_receipt("{\"source\":{\"version\":\"1\"},\"uninstall_artifacts\":[{\"app\":[\"Toy.app\",\"Two.app\"]}]}", "Toy.app", "org.toy", compact) is .Block
+    assert matching_receipt("{\"source\":{\"version\":\"1\"},\"uninstall_artifacts\":[{\"app\":[\"Toy.app\"],\"uninstall\":[\"script\"]}]}", "Toy.app", "org.toy", compact) is .Block
+    assert matching_receipt("{\"source\":{\"version\":\"1\"},\"uninstall_artifacts\":[{\"app\":[\"toy.app\"]}]}", "Toy.app", "org.toy", compact) is .Block
+    assert matching_receipt("{\"source\":{\"version\":\"1\"},\"uninstall_artifacts\":[{\"uninstall\":[{\"quit\":\"org.toy\"}]},{\"app\":[\"Toy.app\"]},{\"zap\":[{\"trash\":[\"~/Library/Toy\"]}]}]}", "Toy.app", "org.toy", compact) is .QuitApp
+    assert matching_receipt("{\"source\":{\"version\":\"1\"},\"uninstall_artifacts\":[{\"uninstall\":[{\"quit\":[\"org.toy\"]}]},{\"app\":[\"Toy.app\"]},{\"zap\":[{\"trash\":[\"~/Library/Toy\"]}]}]}", "Toy.app", "org.toy", compact) is .QuitApp
+    assert matching_receipt("{\"source\":{\"version\":\"1\"},\"uninstall_artifacts\":[{\"uninstall\":[{\"quit\":[\"org.toy\",\"org.other\"]}]},{\"app\":[\"Toy.app\"]},{\"zap\":[{\"trash\":[\"~/Library/Toy\"]}]}]}", "Toy.app", "org.toy", compact) is .Block
+    assert matching_receipt("{\"source\":{\"version\":\"1\"},\"uninstall_artifacts\":[{\"app\":[\"Toy.app\"]},{\"uninstall\":[{\"quit\":\"org.other\"}]}]}", "Toy.app", "org.toy", compact) is .Block
+    assert matching_receipt("{\"source\":{\"version\":\"1\"},\"uninstall_artifacts\":[{\"app\":[\"Toy.app\"]},{\"uninstall\":[{\"quit\":\"org.toy\",\"delete\":\"~/Library/Toy\"}]}]}", "Toy.app", "org.toy", compact) is .Block
+    assert matching_receipt("{\"source\":{\"version\":\"1\"},\"uninstall_artifacts\":[{\"app\":[\"Toy.app\"]},{\"app\":[\"Two.app\"]}]}", "Toy.app", "org.toy", compact) is .Block
+    assert matching_receipt("{\"source\":{\"version\":\"1\"},\"uninstall_artifacts\":[{\"app\":[\"Toy.app\"]},{\"binary\":[\"one\"]}]}", "Toy.app", "org.toy", compact) is .Block
+    assert matching_receipt("{\"source\":{\"version\":\"1\"},\"uninstall_flight_blocks\":true,\"uninstall_artifacts\":[{\"app\":[\"Toy.app\"]}]}", "Toy.app", "org.toy", compact) is .Block
+}
+
+test "installed cask JSON cannot replace the reviewed receipt actions" {
+    let receipt = "{\"source\":{\"version\":\"1\"},\"uninstall_artifacts\":[{\"app\":[\"Toy.app\"]}]}"
+    let saved = CaskDefinition { version: "1", json: "{\"artifacts\":[{\"app\":[\"Toy.app\"]}]}" }
+    assert matching_receipt(receipt, "Toy.app", "org.toy", saved) is .App
+    let changed = CaskDefinition { version: "1", json: "{\"artifacts\":[{\"app\":[\"Other.app\"]}]}" }
+    assert matching_receipt(receipt, "Toy.app", "org.toy", changed) is .Block
+    assert matching_receipt(receipt, "Toy.app", "org.toy", CaskDefinition { version: "2", json: "{}" }) is .Block
+    let inherited = CaskDefinition { version: "1", json: "{\"artifacts\":null}" }
+    assert matching_receipt(receipt, "Toy.app", "org.toy", inherited) is .App
+    let missing = "{\"version\":\"1\",\"uninstall_artifacts\":[{\"app\":[\"Toy.app\"]}]}"
+    assert matching_receipt(missing, "Toy.app", "org.toy", inherited) is .Block
 }
