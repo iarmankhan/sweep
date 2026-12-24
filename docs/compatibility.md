@@ -20,6 +20,9 @@ The [command map](#command-map) covers accepted arguments and defaults. The [tes
 
 ## Latest development changes
 
+- On Tahoe, Sweep recognizes the distinct `launchctl` messages for missing services in the user and GUI domains. After a confirmed unload it checks both domains again before moving the app. A new registration or an unexpected response stops the move.
+- Touch ID status recognizes the standard module at `/usr/lib/pam/pam_tid.so` and an include followed by a separate comment. Sweep still requires manual review for changes to those custom policies.
+
 - History sorts sessions with a missing start time by their end time. A blank end timestamp still closes the session, so later actions start a new one.
 - Bash completes directories after `clean --external` and shell names after `completion --`. Fish offers more help, debug and short options. Existing completion blocks are preserved. Run `sweep completion bash` or `sweep completion fish` to print the updated definitions for manual refresh.
 - Touch ID previews show the target file for a standard change and report when no change is needed. With a non-root test policy specified by `MOLE_PAM_SUDO_FILE`, either `MOLE_TEST_MODE=1` or `MOLE_TEST_NO_AUTH=1` enables read-only fixture inspection. The companion defaults to `sudo_local` beside the test policy. Privileged commands still reject test settings.
@@ -282,6 +285,12 @@ Cleanup and quarantine read protection paths from `~/.config/mole/whitelist`. Te
 Use `sweep history --receipts` and then `sweep restore RECEIPT --apply` to restore quarantined items. For an external move, keep the printed receipt path. If the mount name changes, use the new path, for example `sweep restore "/Volumes/New Name/.sweep-quarantine/TICKET" --apply`. Sweep checks the volume UUID and file identities before restoring. App and installer moves go straight to Finder Trash, where they can be recovered manually.
 
 ## Evidence
+
+[Development revision 75fc2a1](https://github.com/iarmankhan/sweep/commit/75fc2a118469b650e4460e6ce6dac94d7ec84358) passed all 42 Blood tests and 22 simulated LaunchAgent cases on Linux and Apple silicon. Linux passed 141 selected upstream cases, ten integration suites and four C harnesses. Three benchmark runs recorded 242 samples.
+
+In a disconnected macOS 26.6.2 clone, a synthetic app had a stopped GUI LaunchAgent and no user-domain registration. After separate confirmation, Sweep unloaded the job and moved both the bundle and its plist to Trash. The executable and plist matched their original bytes. Both launchd lookups returned 113 after removal. The same build passed the Touch ID policy checks described below. Running services, unrelated apps and biometric authentication were outside this test.
+
+[Development revision 8f1717a](https://github.com/iarmankhan/sweep/commit/8f1717a942f51463702da7f9049933f7947ee31a) passed 137 selected upstream CLI cases on Apple silicon and 138 on each Linux architecture in [the hosted verification run](https://github.com/iarmankhan/sweep/actions/runs/51567557912). A separate disconnected macOS 26.6.2 guest confirmed that a dry run left the sudo policy unchanged. Enabling and disabling Touch ID updated only `sudo_local`, retained root ownership and mode 0444, and left guest sudo functional. Disabling comments out the rule. The VM does not verify biometric authentication. A root-owned marker created during isolation testing was absent in a fresh clone.
 
 [Development revision 209b99d](https://github.com/iarmankhan/sweep/commit/209b99d69f69d4600c2b73cb96a99067c5adbcf1) passed 42 Blood tests on Linux x86-64 and Apple silicon. Linux passed 141 selected unchanged upstream CLI cases, ten integration suites, four C harnesses and 21 simulated LaunchAgent cases. Three benchmark runs recorded 242 samples. Apple silicon passed strict signature verification, the staged LaunchAgent and cache fixtures, and the same two upstream Homebrew version tests as Mole in isolation. The 28 cask confirmation scenarios used synthetic Homebrew and Launch Services. These checks do not establish live service or package removal behavior.
 
