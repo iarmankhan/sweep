@@ -13,8 +13,9 @@ priv fn pam_fields(line: str) -> str {
 
 priv fn pam_enabled(text: str) -> bool {
     for line in text.lines() {
-        let rule = pam_fields(line)
-        if rule == "auth sufficient pam_tid.so" || rule.starts_with("auth sufficient pam_tid.so ") { return true }
+        let fields = pam_fields(line).split(" ")
+        if fields.len() >= 3 && fields[0] == "auth" && fields[1] == "sufficient" &&
+           (fields[2] == "pam_tid.so" || fields[2] == "/usr/lib/pam/pam_tid.so") { return true }
     }
     false
 }
@@ -63,8 +64,12 @@ priv fn touch_command(opts: Options) -> u8 needs { Directory, std.sys.Env, std.s
         let .Some(contents) = read_log(overlay) else { return refuse("cannot inspect sudo_local") }
         contents
     }
+    // Detection accepts a separate trailing comment. The edit plans still
+    // require the exact unannotated include and bare module name.
     let included = for line in policy.lines() {
-        if !line.contains("#") && pam_fields(line) == "auth include sudo_local" { break true }
+        let prefix = line.split("#")[0]
+        if (prefix == line || prefix.ends_with(" ") || prefix.ends_with("\t")) &&
+           pam_fields(prefix) == "auth include sudo_local" { break true }
     } else { false }
     let active = pam_enabled(policy) || (included && pam_enabled(local))
     let state = if active { "enabled" } else { "not configured" }

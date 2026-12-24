@@ -90,6 +90,19 @@ def verify_touchid(home):
         assert subprocess.run([BIN, "touchid", action], env=pam, input=b"yes\n", capture_output=True).returncode
         assert (policy.read_bytes(), overlay.read_bytes()) == before
 
+    # Recognize active custom policies without offering to rewrite them.
+    overlay.chmod(0o600)
+    for include, module in (("sudo_local # local settings", "pam_tid.so"),
+                            ("sudo_local", "/usr/lib/pam/pam_tid.so")):
+        policy.write_text(f"auth include {include}\nauth required pam_opendirectory.so\n")
+        overlay.write_text(f"auth sufficient {module}\n")
+        before = policy.read_bytes(), overlay.read_bytes()
+        assert b"is enabled" in subprocess.check_output([BIN, "touchid", "status"], env=pam)
+        preview = subprocess.check_output([BIN, "touchid", "disable", "-n"], env=pam)
+        assert b"Manual review required" in preview and b"Would disable" not in preview
+        assert subprocess.run([BIN, "touchid", "disable"], env=pam, capture_output=True).returncode
+        assert (policy.read_bytes(), overlay.read_bytes()) == before
+
 
 def verify_databases(home):
     home.mkdir(mode=0o700)

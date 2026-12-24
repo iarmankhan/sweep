@@ -64,6 +64,7 @@ if [ "$1" = bootout ]; then
     case "$state" in
       registered) echo absent > "$root/state"; exit 0 ;;
       stuck) exit 0 ;;
+      user-race) echo loaded > "$root/state"; exit 0 ;;
       *) exit 5 ;;
     esac
 fi
@@ -72,7 +73,7 @@ case $state:$2 in
   loaded:user/*) exit 0 ;;
   denied:*) echo 'Not permitted'; exit 113 ;;
   unknown:*) exit 112 ;;
-  registered:gui/*|wrongpath:gui/*|wrongexe:gui/*|running:gui/*|failed:gui/*|stuck:gui/*)
+  registered:gui/*|wrongpath:gui/*|wrongexe:gui/*|running:gui/*|failed:gui/*|stuck:gui/*|user-race:gui/*)
     agent="$root/home/Library/LaunchAgents/org.demo.fixture.plist"
     exe="$root/home/Applications/Fixture.app/Contents/MacOS/Fixture"
     status='not running'
@@ -82,9 +83,9 @@ case $state:$2 in
     printf '%s = {\n\tactive count = 0\n\tpath = %s\n\ttype = LaunchAgent\n\tstate = %s\n\n\tprogram = %s\n}\n' "$job" "$agent" "$status" "$exe"
     exit 0 ;;
 esac
-case $2 in gui/*) suffix=" gui";; user/*) suffix="";; *) exit 1;; esac
+case $2 in gui/*) domain="user gui";; user/*) domain="uid";; *) exit 1;; esac
 echo 'Bad request.'
-printf 'Could not find service "org.demo.fixture" in domain for user%s: %s\n' "$suffix" "$(id -u)"
+printf 'Could not find service "org.demo.fixture" in domain for %s: %s\n' "$domain" "$(id -u)"
 exit 113
 """)
     query.chmod(0o700)
@@ -134,13 +135,14 @@ def check(stage, home, case):
     prompts = [(b"by number", b"1\n"), (b"Type yes", b"yes\n")]
     if case in ("approve", "decline", "race", "duplicate"):
         prompts.append((b"Move inactive LaunchAgent", confirm))
-    if case.endswith("-job") or case in ("registered", "failed", "stuck"):
+    expect_bootout = case in ("registered", "failed", "stuck", "user-race")
+    if case.endswith("-job") or expect_bootout:
         prompts.append((b"Unload registered LaunchAgent", confirm))
     option = "--keep-data" if case == "keep" else "--with-data"
-    blocked = case in ("replace-job", "duplicate-job", "cask-job", "failed", "stuck")
+    blocked = case in ("replace-job", "duplicate-job", "cask-job", "failed", "stuck", "user-race")
     interact(home, env, ("uninstall", app, option), prompts, expected=int(blocked),
              prompt_timeout=5, exit_timeout=8, binary=stage / "sweep")
-    if case in ("registered", "failed", "stuck"):
+    if expect_bootout:
         assert attempt.read_text().splitlines() == [f"gui/{os.getuid()}/{ident}"], case
     else:
         assert not attempt.exists(), case
@@ -166,7 +168,7 @@ if __name__ == "__main__":
         for case in ("approve", "decline", "loaded", "denied", "unknown", "label",
                      "program", "nonexec", "duplicate", "race", "link", "keep",
                      "registered", "decline-job", "replace-job", "cask-job", "duplicate-job",
-                     "wrongpath", "running", "failed", "stuck"):
+                     "wrongpath", "running", "failed", "stuck", "user-race"):
             check(stage, home, case)
             shutil.rmtree(home)
             print(f"LaunchAgent {case} passed")

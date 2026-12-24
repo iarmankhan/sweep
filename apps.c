@@ -416,11 +416,16 @@ int32_t sweep_app_purge(uint64_t handle, uint64_t trash, const uint8_t *ticket,
 extern int sweep_capture_root(char *const [], char *, size_t, size_t *, int);
 extern int32_t sweep_login_home(const uint8_t *, size_t);
 
+struct agent_domain {
+    char target[300], missing[360];
+};
+
 // launchctl print has no stable schema. Require the complete identity prefix
 // before any arguments or user-supplied environment strings. Changes to the
 // layout, another domain, or a job in transition leave the service alone.
-static int agent_status(const char *target, const char *missing, const char *plist,
+static int agent_status(const struct agent_domain *domain, const char *plist,
                         const uint8_t *program, size_t width) {
+    const char *target = domain->target;
     char result[16384], expected[2 * PATH_MAX + 512];
     char *argv[] = {"/bin/launchctl", "print", (char *)target, NULL};
     size_t used = 0;
@@ -430,7 +435,7 @@ static int agent_status(const char *target, const char *missing, const char *pli
     if (status == 113) {
         const char *line = result;
         if (!strncmp(line, "Bad request.\n", 13)) line += 13;
-        return !strcmp(line, missing);
+        return !strcmp(line, domain->missing);
     }
     if (status || !plist) return 0;
     int size = snprintf(expected, sizeof expected,
@@ -441,6 +446,14 @@ static int agent_status(const char *target, const char *missing, const char *pli
     return 2;
 }
 
+// A user-domain registration can appear while launchd removes the GUI job.
+// Require it to be absent on both sides of bootout, before moving the app.
+static int agent_domains(const struct agent_domain domains[2], const char *plist,
+                         const uint8_t *program, size_t width) {
+    if (agent_status(&domains[0], NULL, program, width) != 1) return 0;
+    return agent_status(&domains[1], plist, program, width);
+}
+
 int32_t sweep_app_agent_state(const uint8_t *base, size_t len, const uint8_t *id, size_t n,
                               const uint8_t *program, size_t width, const uint64_t *stamp,
                               size_t count, int32_t unload) {
@@ -448,18 +461,18 @@ int32_t sweep_app_agent_state(const uint8_t *base, size_t len, const uint8_t *id
         len >= PATH_MAX || !n || n > 249 || memchr(id, '/', n) || memchr(id, 0, n) ||
         count != 6 || !width || width >= PATH_MAX || memchr(program, 0, width)) return 0;
     unsigned long uid = (unsigned long)geteuid();
-    char target[300], missing[360], plist[PATH_MAX];
+    char plist[PATH_MAX];
+    struct agent_domain domains[2];
     int size = snprintf(plist, sizeof plist, "%.*s/Library/LaunchAgents/%.*s.plist",
                         (int)len, (const char *)base, (int)n, (const char *)id);
     if (size <= 0 || (size_t)size >= sizeof plist) return 0;
-    int state = 0;
     for (int gui = 0; gui <= 1; ++gui) {
-        snprintf(target, sizeof target, "%s/%lu/%.*s", gui ? "gui" : "user", uid, (int)n, (const char *)id);
-        snprintf(missing, sizeof missing, "Could not find service \"%.*s\" in domain for user%s: %lu\n",
-                 (int)n, (const char *)id, gui ? " gui" : "", uid);
-        state = agent_status(target, missing, gui ? plist : NULL, program, width);
-        if (!state) return 0;
+        struct agent_domain *domain = &domains[gui];
+        snprintf(domain->target, sizeof domain->target, "%s/%lu/%.*s", gui ? "gui" : "user", uid, (int)n, (const char *)id);
+        snprintf(domain->missing, sizeof domain->missing, "Could not find service \"%.*s\" in domain for %s: %lu\n",
+                 (int)n, (const char *)id, gui ? "user gui" : "uid", uid);
     }
+    int state = agent_domains(domains, plist, program, width);
     if (!unload) return state;
 
     // Never let launchctl reopen a mutable plist to choose which job to
@@ -470,9 +483,9 @@ int32_t sweep_app_agent_state(const uint8_t *base, size_t len, const uint8_t *id
         (uint64_t)st.st_ino != stamp[1] || (uint64_t)APP_MTIME(&st).tv_sec != stamp[2] ||
         (uint64_t)APP_MTIME(&st).tv_nsec != stamp[3] || (uint64_t)APP_CTIME(&st).tv_sec != stamp[4] ||
         (uint64_t)APP_CTIME(&st).tv_nsec != stamp[5]) return 0;
-    char *argv[] = {"/bin/launchctl", "bootout", target, NULL};
+    char *argv[] = {"/bin/launchctl", "bootout", domains[1].target, NULL};
     char result[1024];
     size_t used = 0;
     return !sweep_capture_root(argv, result, sizeof result, &used, 5000) &&
-        agent_status(target, missing, NULL, program, width) == 1;
+        agent_domains(domains, NULL, program, width) == 1;
 }
