@@ -5,13 +5,17 @@ priv fn completion_lines(shell: str) -> Vec<str> {
     match shell {
         "bash" => [
         "_mole_completions() {",
-        "    local word=\"$${COMP_WORDS[COMP_CWORD]}\" cmd=\"$${COMP_WORDS[1]}\" choices=\"\" literal=0 i item",
+        "    local word=\"$${COMP_WORDS[COMP_CWORD]}\" cmd=\"$${COMP_WORDS[1]}\" choices=\"\" literal=0 path_mode=-f i item",
         "    COMPREPLY=()",
         "    for ((i=2; i<COMP_CWORD; i++)); do",
         "        if [[ $${COMP_WORDS[i]} == -- ]]; then literal=1; fi",
         "    done",
         "    if (( COMP_CWORD == 1 )); then",
         "        choices='${NAMES}'",
+        "    elif [[ $$cmd == completion && ( $$literal == 0 || $$COMP_CWORD == 3 ) ]]; then",
+        "        choices='bash zsh fish'",
+        "    elif [[ $$cmd == clean && $$literal == 0 && $${COMP_WORDS[COMP_CWORD-1]} == --external ]]; then",
+        "        path_mode=-d",
         "    elif (( !literal )); then",
         "        case \"$$cmd\" in",
         "            clean) choices='--dry-run -n --external --whitelist --debug --help -h --json' ;;",
@@ -24,7 +28,6 @@ priv fn completion_lines(shell: str) -> Vec<str> {
         "            update) choices='--force -f --dry-run -n --help' ;;",
         "            remove) choices='--dry-run -n --help' ;;",
         "            touchid) choices='status enable disable --dry-run --help' ;;",
-        "            completion) choices='bash zsh fish' ;;",
         "            quarantine|restore|trash) choices='--apply --dry-run --help' ;;",
         "            *) choices='--help --debug' ;;",
         "        esac",
@@ -32,10 +35,10 @@ priv fn completion_lines(shell: str) -> Vec<str> {
         "    if [[ -n \"$$choices\" ]]; then",
         "        while IFS= read -r item; do COMPREPLY+=(\"$$item\"); done < <(compgen -W \"$$choices\" -- \"$$word\")",
         "    fi",
-        "    if (( COMP_CWORD > 1 )) && [[ $$literal == 1 || $$word != -* ]]; then",
+        "    if (( COMP_CWORD > 1 )) && [[ $$literal == 1 || $$path_mode == -d || $$word != -* ]]; then",
         "        case \"$$cmd\" in",
         "            clean|scan|analyze|analyse|purge|browse|large|apps|slim|installer|uninstall|restore|trash|quarantine)",
-        "                while IFS= read -r item; do COMPREPLY+=(\"$$(printf '%q' \"$$item\")\"); done < <(compgen -f -- \"$$word\")",
+        "                while IFS= read -r item; do COMPREPLY+=(\"$$(printf '%q' \"$$item\")\"); done < <(compgen \"$$path_mode\" -- \"$$word\")",
         "                ;;",
         "        esac",
         "    fi",
@@ -146,8 +149,8 @@ priv fn fish_completion() -> Vec<str> {
     let lines: Vec<str> = ["function __fish_mole_no_subcommand", "    __fish_use_subcommand", "end"]
     for cmd in ["mole", "mo", "sweep"] {
         lines.push("complete -f -c ${cmd} -n '__fish_mole_no_subcommand' -a '${NAMES}'")
-        for group in ["clean:dry-run,external,whitelist,debug", "purge:paths,include-empty,yes,permanent,dry-run", "history:limit,json,receipts",
-                      "analyze analyse:json", "update:force,dry-run", "remove:dry-run", "uninstall:list,with-data,keep-data,permanent,dry-run", "status:json,interval,watch,ndjson,proc-cpu-alerts,proc-cpu-threshold,proc-cpu-window"] {
+        for group in ["clean:dry-run,external,whitelist,debug,help", "purge:paths,include-empty,yes,permanent,dry-run,debug,help", "history:limit,json,receipts,help",
+                      "analyze analyse:json,help", "update:force,dry-run", "remove:dry-run", "uninstall:list,with-data,keep-data,permanent,dry-run", "status:json,interval,watch,ndjson,proc-cpu-alerts,proc-cpu-threshold,proc-cpu-window"] {
             let pair = group.split(":")
             for flag in pair[1].split(",") {
                 if flag == "yes" {
@@ -155,6 +158,8 @@ priv fn fish_completion() -> Vec<str> {
                     continue
                 }
                 let extra = if flag == "external" { " -r -a '(__fish_complete_directories)'" }
+                    else if flag == "help" { " -s h" }
+                    else if flag == "dry-run" { " -s n" }
                     else if flag == "limit" || flag == "interval" || flag == "proc-cpu-threshold" || flag == "proc-cpu-window" { " -r" } else { "" }
                 lines.push("complete -f -c ${cmd} -n '__fish_seen_subcommand_from ${pair[0]}' -l ${flag}${extra}")
             }

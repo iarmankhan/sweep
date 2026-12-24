@@ -48,12 +48,18 @@ priv fn touch_command(opts: Options) -> u8 needs { Directory, std.sys.Env, std.s
     if opts.json || opts.words.len() > 1 { return usage_error("expected touchid [status|enable|disable]") }
     let op = if opts.words.is_empty() { "" } else { opts.words[0].clone() }
     if !op.is_empty() && op != "status" && op != "enable" && op != "disable" { return usage_error("unknown touchid command") }
-    let fixture = (std.os.current_euid() ?? 0u32) != 0 && (std.sys.Env.var("MOLE_TEST_MODE") ?? "") == "1" && !(std.sys.Env.var("MOLE_PAM_SUDO_FILE") ?? "").is_empty()
-    let primary = if fixture { std.sys.Env.var("MOLE_PAM_SUDO_FILE") ?? "" } else { "/private/etc/pam.d/sudo" }
-    let overlay = if fixture { std.sys.Env.var("MOLE_PAM_SUDO_LOCAL_FILE") ?? "" } else { "/private/etc/pam.d/sudo_local" }
+    let testing = (std.sys.Env.var("MOLE_TEST_MODE") ?? "") == "1" || (std.sys.Env.var("MOLE_TEST_NO_AUTH") ?? "") == "1"
+    let override = std.sys.Env.var("MOLE_PAM_SUDO_FILE") ?? ""
+    let fixture = (std.os.current_euid() ?? 0u32) != 0 && testing && !override.is_empty()
+    let primary = if fixture { override.clone() } else { "/private/etc/pam.d/sudo" }
+    let overlay = "/private/etc/pam.d/sudo_local"
+    if fixture {
+        overlay = std.sys.Env.var("MOLE_PAM_SUDO_LOCAL_FILE") ?? ""
+        if overlay.is_empty() { overlay = "${primary[..primary.len()-basename(primary).len()]}sudo_local" }
+    }
     if !fixture && !std.os.macos() { return refuse("Touch ID status requires macOS") }
     let .Some(policy) = read_log(primary) else { return refuse("cannot inspect sudo policy") }
-    let local = if overlay.is_empty() || Directory.probe(overlay) == 0 { "" } else {
+    let local = if Directory.probe(overlay) == 0 { "" } else {
         let .Some(contents) = read_log(overlay) else { return refuse("cannot inspect sudo_local") }
         contents
     }
@@ -80,12 +86,19 @@ priv fn touch_command(opts: Options) -> u8 needs { Directory, std.sys.Env, std.s
     if pam_enabled(policy) {
         return legacy_touch(policy, local, enable, opts.preview, fixture, op.is_empty())?
     }
-    if active == enable { return 0 }
+    if active == enable {
+        let detail = if active { "already enabled, no changes needed" } else { "not currently enabled" }
+        std.sys.Stdio.write_out("Touch ID is ${detail}\n")?
+        return 0
+    }
     let .Some(next) = pam_plan(policy, local, enable) else {
         if opts.preview { std.sys.Stdio.write_out("Custom or legacy PAM configuration. Manual review required.\n")?; return 0 }
         return refuse("custom or legacy PAM configuration. No changes made")
     }
-    if opts.preview { std.sys.Stdio.write_out("Would ${action} Touch ID for sudo.\n")?; return 0 }
+    if opts.preview {
+        std.sys.Stdio.write_out("[DRY RUN] Would ${action} Touch ID for sudo\nTarget file: ${terminal_path(overlay)}\n")?
+        return 0
+    }
     if op.is_empty() {
         std.sys.Stdio.write_out("To ${action} Touch ID, run sudo sweep touchid ${action} and confirm the local policy edit.\n")?
         return 0

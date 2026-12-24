@@ -69,6 +69,12 @@ def verify_touchid(home):
     policy.write_text("auth include sudo_local\nauth required pam_opendirectory.so\n")
     overlay.write_text("auth sufficient pam_tid.so\n")
     overlay.chmod(0o444)
+    for flag in ("MOLE_TEST_MODE", "MOLE_TEST_NO_AUTH"):
+        fixture = dict(env, MOLE_PAM_SUDO_FILE=str(policy), **{flag: "1"})
+        assert b"already enabled" in subprocess.check_output([BIN, "touchid", "enable", "-n"], env=fixture)
+        preview = subprocess.check_output([BIN, "touchid", "disable", "-n"], env=fixture)
+        assert b"Would disable" in preview and json.loads(preview.split(b"Target file: ", 1)[1]) == str(overlay)
+    overlay = overlay.rename(home / "explicit-local")
     pam = dict(env, MOLE_TEST_MODE="1", MOLE_PAM_SUDO_FILE=str(policy), MOLE_PAM_SUDO_LOCAL_FILE=str(overlay))
     verify_quarantine.interact(home, pam, ("touchid",), [(b"show instructions (disable)", b"q")])
     verify_quarantine.interact(home, pam, ("touchid", "-n"), [(b"preview (disable)", b"\r"), (b"Would disable Touch ID", b"")])
@@ -652,9 +658,20 @@ fi
     assert b"~/.bash_profile" in subprocess.check_output([BIN, "completion", "-n"], env=bash)
     verify_quarantine.interact(home, bash, ("completion",), [(b"~/.bash_profile?", b"yes\n")])
     assert not bashrc.exists()
-    subprocess.run(["/bin/bash", "--noprofile", "--norc", "-c",
-                    'source "$HOME/.bash_profile" && [[ $PREVIOUS == yes ]] && complete -p sweep >/dev/null'],
-                   env=bash, cwd=home, timeout=10, check=True)
+    (home / "volume").mkdir()
+    (home / "volume.zip").touch()
+    subprocess.run(["/bin/bash", "--noprofile", "--norc", "-ec", """
+        source "$HOME/.bash_profile"
+        [[ $PREVIOUS == yes ]]
+        complete -p sweep >/dev/null
+        COMP_CWORD=3
+        COMP_WORDS=(mo clean --external vol)
+        _mole_completions
+        [[ ${#COMPREPLY[@]} == 1 && ${COMPREPLY[0]} == volume ]]
+        COMP_WORDS=(mo completion -- zs)
+        _mole_completions
+        [[ ${COMPREPLY[0]} == zsh ]]
+    """], env=bash, cwd=home, timeout=10, check=True)
     fish = dict(env, SHELL="/bin/fish")
     target = home / ".config/fish/conf.d/sweep.fish"
     for content in [b"set -gx OTHER 1\n", b"# Sweep shell completion\ncomplete -c sweep"]:

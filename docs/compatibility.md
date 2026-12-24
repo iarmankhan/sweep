@@ -20,6 +20,10 @@ The [command map](#command-map) covers accepted arguments and defaults. The [tes
 
 ## Latest development changes
 
+- History sorts sessions with a missing start time by their end time. A blank end timestamp still closes the session, so later actions start a new one.
+- Bash completes directories after `clean --external` and shell names after `completion --`. Fish offers more help, debug and short options. Existing completion blocks are preserved. Run `sweep completion bash` or `sweep completion fish` to print the updated definitions for manual refresh.
+- Touch ID previews show the target file for a standard change and report when no change is needed. With a non-root test policy specified by `MOLE_PAM_SUDO_FILE`, either `MOLE_TEST_MODE=1` or `MOLE_TEST_NO_AUTH=1` enables read-only fixture inspection. The companion defaults to `sudo_local` beside the test policy. Privileged commands still reject test settings.
+
 - Sweep now checks the Homebrew receipt’s `source.version`, the installed cask JSON and the application link before and after confirmation. A single quit action may name the selected bundle if Launch Services confirms unique ownership. Sweep never passes `--zap`. Ruby definitions, hook scripts, multiple apps, conflicting artifacts, and missing or ambiguous metadata require manual review. This also means some older receipts that RC 27 accepted now require manual review.
 
 - For one unmanaged app directly under `~/Applications`, `uninstall --with-data` can offer to unload a registered but stopped GUI LaunchAgent before moving the app and plist to Trash. The job must have zero active instances, the expected plist and executable, and no competing user-domain registration. The prompt requires separate consent. An ownership change or an unverified unload stops the move. If interrupted after unloading, restore moved items and sign in again to reload the job. Running services, permanent deletion and batch uninstall remain excluded.
