@@ -416,26 +416,63 @@ int32_t sweep_app_purge(uint64_t handle, uint64_t trash, const uint8_t *ticket,
 extern int sweep_capture_root(char *const [], char *, size_t, size_t *, int);
 extern int32_t sweep_login_home(const uint8_t *, size_t);
 
-// A stopped but registered job is still loaded. Only accept launchd's
-// explicit unknown-service response for this label in both user domains.
-int32_t sweep_app_agent_idle(const uint8_t *base, size_t len, const uint8_t *id, size_t n) {
-    if (!sweep_login_home(base, len) || getenv("MOLE_TEST_MODE") || getenv("MOLE_TEST_NO_AUTH") ||
-        !n || n > 249 || memchr(id, '/', n) || memchr(id, 0, n)) return 0;
-    const char *domains[] = {"gui", "user"};
-    char target[300], missing[360], result[1024];
-    unsigned long uid = (unsigned long)geteuid();
-    for (size_t i = 0; i < 2; ++i) {
-        snprintf(target, sizeof target, "%s/%lu/%.*s", domains[i], uid, (int)n, (const char *)id);
-        snprintf(missing, sizeof missing, "Could not find service \"%.*s\" in domain for user%s: %lu\n",
-                 (int)n, (const char *)id, i ? "" : " gui", uid);
-        char *argv[] = {"/bin/launchctl", "print", target, NULL};
-        size_t used = 0;
-        if (sweep_capture_root(argv, result, sizeof result - 1, &used, 2000) != 113 ||
-            memchr(result, 0, used)) return 0;
-        result[used] = 0;
+// launchctl print has no stable schema. Require the complete identity prefix
+// before any arguments or user-supplied environment strings. Changes to the
+// layout, another domain, or a job in transition leave the service alone.
+static int agent_status(const char *target, const char *missing, const char *plist,
+                        const uint8_t *program, size_t width) {
+    char result[16384], expected[2 * PATH_MAX + 512];
+    char *argv[] = {"/bin/launchctl", "print", (char *)target, NULL};
+    size_t used = 0;
+    int status = sweep_capture_root(argv, result, sizeof result - 1, &used, 2000);
+    if (memchr(result, 0, used)) return 0;
+    result[used] = 0;
+    if (status == 113) {
         const char *line = result;
         if (!strncmp(line, "Bad request.\n", 13)) line += 13;
-        if (strcmp(line, missing)) return 0;
+        return !strcmp(line, missing);
     }
-    return 1;
+    if (status || !plist) return 0;
+    int size = snprintf(expected, sizeof expected,
+        "%s = {\n\tactive count = 0\n\tpath = %s\n\ttype = LaunchAgent\n"
+        "\tstate = not running\n\n\tprogram = %.*s\n", target, plist, (int)width, (const char *)program);
+    if (size <= 0 || (size_t)size >= sizeof expected || (size_t)size >= used ||
+        memcmp(result, expected, size) || strcmp(result + used - 2, "}\n")) return 0;
+    return 2;
+}
+
+int32_t sweep_app_agent_state(const uint8_t *base, size_t len, const uint8_t *id, size_t n,
+                              const uint8_t *program, size_t width, const uint64_t *stamp,
+                              size_t count, int32_t unload) {
+    if (!sweep_login_home(base, len) || getenv("MOLE_TEST_MODE") || getenv("MOLE_TEST_NO_AUTH") ||
+        len >= PATH_MAX || !n || n > 249 || memchr(id, '/', n) || memchr(id, 0, n) ||
+        count != 6 || !width || width >= PATH_MAX || memchr(program, 0, width)) return 0;
+    unsigned long uid = (unsigned long)geteuid();
+    char target[300], missing[360], plist[PATH_MAX];
+    int size = snprintf(plist, sizeof plist, "%.*s/Library/LaunchAgents/%.*s.plist",
+                        (int)len, (const char *)base, (int)n, (const char *)id);
+    if (size <= 0 || (size_t)size >= sizeof plist) return 0;
+    int state = 0;
+    for (int gui = 0; gui <= 1; ++gui) {
+        snprintf(target, sizeof target, "%s/%lu/%.*s", gui ? "gui" : "user", uid, (int)n, (const char *)id);
+        snprintf(missing, sizeof missing, "Could not find service \"%.*s\" in domain for user%s: %lu\n",
+                 (int)n, (const char *)id, gui ? " gui" : "", uid);
+        state = agent_status(target, missing, gui ? plist : NULL, program, width);
+        if (!state) return 0;
+    }
+    if (!unload) return state;
+
+    // Never let launchctl reopen a mutable plist to choose which job to
+    // remove. Bind bootout to the exact service target we just inspected.
+    struct stat st;
+    if (state != 2 || lstat(plist, &st) || !S_ISREG(st.st_mode) || st.st_nlink != 1 ||
+        st.st_uid != geteuid() || (st.st_mode & 0022) || (uint64_t)st.st_dev != stamp[0] ||
+        (uint64_t)st.st_ino != stamp[1] || (uint64_t)APP_MTIME(&st).tv_sec != stamp[2] ||
+        (uint64_t)APP_MTIME(&st).tv_nsec != stamp[3] || (uint64_t)APP_CTIME(&st).tv_sec != stamp[4] ||
+        (uint64_t)APP_CTIME(&st).tv_nsec != stamp[5]) return 0;
+    char *argv[] = {"/bin/launchctl", "bootout", target, NULL};
+    char result[1024];
+    size_t used = 0;
+    return !sweep_capture_root(argv, result, sizeof result, &used, 5000) &&
+        agent_status(target, missing, NULL, program, width) == 1;
 }

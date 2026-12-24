@@ -7,10 +7,10 @@
 #ifdef __APPLE__
 #include <crt_externs.h>
 #include <mach-o/dyld.h>
-#include <limits.h>
 #elif defined(__linux__)
 #include <sys/auxv.h>
 #endif
+#include <limits.h>
 #include <stdio.h>
 #include <errno.h>
 #include <poll.h>
@@ -55,14 +55,45 @@ int32_t sweep_menu_purge_alias(void) {
     return !strcmp(leaf, name) && (!strcmp(name, "mo") || !strcmp(name, "mole"));
 }
 
+// self_path resolves symlinks. Keep the original opt prefix for the
+// version display, without giving the invocation path any install authority.
+int32_t sweep_menu_opt_prefix(const char *prefix, size_t len) {
+#ifdef __APPLE__
+    const char *path = (*_NSGetArgv())[0];
+#elif defined(__linux__)
+    const char *path = (const char *)getauxval(AT_EXECFN);
+#else
+    const char *path = NULL;
+#endif
+    if (!path) return 0;
+    const char suffix[] = "/opt/mole/bin/mole";
+    size_t size = strlen(path);
+    if (!strcmp(path, suffix + 1)) {
+        char cwd[PATH_MAX];
+        return getcwd(cwd, sizeof cwd) && strlen(cwd) == len && !memcmp(cwd, prefix, len);
+    }
+    if (size < sizeof suffix - 1) return 1;
+    size -= sizeof suffix - 1;
+    if (strcmp(path + size, suffix)) return 1;
+    if (size >= PATH_MAX) return 0;
+    char dir[PATH_MAX], resolved[PATH_MAX];
+    memcpy(dir, path, size);
+    dir[size] = 0;
+    return realpath(dir, resolved) && strlen(resolved) == len && !memcmp(resolved, prefix, len);
+}
+
 // OSC 7501 is only for interactive terminals. No user text enters the
 // escape sequence, including when invoked through an arbitrary symlink.
 void sweep_menu_state(int32_t state) {
-    if (!isatty(STDERR_FILENO) || !isatty(STDOUT_FILENO) || !isatty(STDIN_FILENO)) return;
+    if (!isatty(STDERR_FILENO)) return;
+    // Mole clean reports to terminal stderr even when stdout is a pipe.
+    if (state < 3 && (!isatty(STDOUT_FILENO) || !isatty(STDIN_FILENO))) return;
     const char *term = getenv("TERM");
-    if (term && !strcmp(term, "dumb")) return;
+    if (state < 3 && term && !strcmp(term, "dumb")) return;
     const char *app = sweep_menu_mole_alias() ? "mole" : "sweep";
-    const char *value = state == 1 ? "idle" : state == 2 ? "working" : "clear";
+    const char *states[] = {"clear", "idle", "working", "working", "done", "error"};
+    if (state < 0 || state >= 6) return;
+    const char *value = states[state];
     fprintf(stderr, "\033]7501;state=%s:app=%s\033\\", value, app);
 }
 
@@ -221,7 +252,6 @@ int32_t sweep_menu_prepare(void) {
 
 #ifdef __APPLE__
 #include <fcntl.h>
-#include <limits.h>
 #include <spawn.h>
 #include <sys/wait.h>
 

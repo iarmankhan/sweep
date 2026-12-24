@@ -55,11 +55,32 @@ int32_t unused_app_unique(""")
 
     query = stage / "query"
     query.write_text(r"""#!/bin/sh
+root=$(dirname "$0")
+state=$(cat "$root/state")
+job="gui/$(id -u)/org.demo.fixture"
+if [ "$1" = bootout ]; then
+    echo "$2" >> "$root/attempt"
+    [ "$2" = "$job" ] && [ "$#" -eq 2 ] || exit 1
+    case "$state" in
+      registered) echo absent > "$root/state"; exit 0 ;;
+      stuck) exit 0 ;;
+      *) exit 5 ;;
+    esac
+fi
 [ "$1" = print ] || exit 1
-case $(cat "$(dirname "$0")/state"):$2 in
+case $state:$2 in
   loaded:user/*) exit 0 ;;
   denied:*) echo 'Not permitted'; exit 113 ;;
   unknown:*) exit 112 ;;
+  registered:gui/*|wrongpath:gui/*|wrongexe:gui/*|running:gui/*|failed:gui/*|stuck:gui/*)
+    agent="$root/home/Library/LaunchAgents/org.demo.fixture.plist"
+    exe="$root/home/Applications/Fixture.app/Contents/MacOS/Fixture"
+    status='not running'
+    [ "$state" = wrongpath ] && agent="$agent.other"
+    [ "$state" = wrongexe ] && exe="$exe.other"
+    [ "$state" = running ] && status=running
+    printf '%s = {\n\tactive count = 0\n\tpath = %s\n\ttype = LaunchAgent\n\tstate = %s\n\n\tprogram = %s\n}\n' "$job" "$agent" "$status" "$exe"
+    exit 0 ;;
 esac
 case $2 in gui/*) suffix=" gui";; user/*) suffix="";; *) exit 1;; esac
 echo 'Bad request.'
@@ -93,23 +114,42 @@ def check(stage, home, case):
         agent.rename(home / "other")
         agent.symlink_to(home / "other")
     state = stage / "state"
-    state.write_text(case)
+    attempt = stage / "attempt"
+    attempt.unlink(missing_ok=True)
+    state.write_text("registered" if case.endswith("-job") else case)
 
     def confirm():
         if case == "race":
             state.write_text("loaded")
-        if case == "duplicate":
+        if case == "replace-job":
+            state.write_text("wrongexe")
+        if case in ("duplicate", "duplicate-job"):
             shutil.copytree(app, app.with_name("Duplicate.app"))
-        return b"no\n" if case == "decline" else b"yes\n"
+        if case == "cask-job":
+            link = home / "brew/Caskroom/fixture/1" / app.name
+            link.parent.mkdir(parents=True)
+            link.symlink_to(app)
+        return b"no\n" if case in ("decline", "decline-job") else b"yes\n"
 
     prompts = [(b"by number", b"1\n"), (b"Type yes", b"yes\n")]
     if case in ("approve", "decline", "race", "duplicate"):
         prompts.append((b"Move inactive LaunchAgent", confirm))
+    if case.endswith("-job") or case in ("registered", "failed", "stuck"):
+        prompts.append((b"Unload registered LaunchAgent", confirm))
     option = "--keep-data" if case == "keep" else "--with-data"
-    interact(home, env, ("uninstall", app, option), prompts, prompt_timeout=5, exit_timeout=8, binary=stage / "sweep")
+    blocked = case in ("replace-job", "duplicate-job", "cask-job", "failed", "stuck")
+    interact(home, env, ("uninstall", app, option), prompts, expected=int(blocked),
+             prompt_timeout=5, exit_timeout=8, binary=stage / "sweep")
+    if case in ("registered", "failed", "stuck"):
+        assert attempt.read_text().splitlines() == [f"gui/{os.getuid()}/{ident}"], case
+    else:
+        assert not attempt.exists(), case
+    if blocked:
+        assert exe.read_text() == "fixture" and agent.read_bytes() == original and not list(trash.iterdir()), case
+        return
     moved = trash / f"Sweep - LaunchAgents - {agent.name}"
     assert (trash / app.name).is_dir() and not app.exists(), case
-    if case == "approve":
+    if case in ("approve", "registered"):
         assert moved.read_bytes() == original and not agent.exists(), case
     else:
         assert agent.read_bytes() == original and not moved.exists(), case
@@ -124,7 +164,9 @@ if __name__ == "__main__":
         home = stage / "home"
         build(stage, home)
         for case in ("approve", "decline", "loaded", "denied", "unknown", "label",
-                     "program", "nonexec", "duplicate", "race", "link", "keep"):
+                     "program", "nonexec", "duplicate", "race", "link", "keep",
+                     "registered", "decline-job", "replace-job", "cask-job", "duplicate-job",
+                     "wrongpath", "running", "failed", "stuck"):
             check(stage, home, case)
             shutil.rmtree(home)
             print(f"LaunchAgent {case} passed")

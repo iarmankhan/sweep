@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import re
 import select
 import struct
 import subprocess
@@ -379,6 +380,27 @@ def purge_build_outputs(home):
     assert refused.returncode and b"protected" in refused.stderr and cache.is_dir(), refused
 
 
+def clean_terminal_reports(home):
+    home.mkdir()
+    env = dict(HOME=str(home), TERM="xterm", MOLE_TEST_MODE="1", MOLE_TEST_NO_AUTH="1")
+    cmd = [BIN.parent / ".blood/compat/mo", "clean", "-n"]
+    master, slave = pty.openpty()
+    try:
+        run = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=slave, timeout=15, check=True)
+        assert b"7501;" not in run.stdout
+        reports = b""
+        while select.select([master], [], [], 0)[0]:
+            reports += os.read(master, 8192)
+        assert re.findall(rb"\x1b\]7501;([^\x1b]*)\x1b\\", reports) == [
+            b"state=working:app=mole", b"state=done:app=mole"
+        ], reports
+        piped = subprocess.check_output(cmd, env=env, stderr=subprocess.STDOUT, stdin=slave, timeout=15)
+        assert b"7501;" not in piped
+    finally:
+        os.close(slave)
+        os.close(master)
+
+
 def interactive_analyzer(root):
     put(root / "Alpha/inside", b"data")
     old = time.time() - 100 * 86400
@@ -694,6 +716,7 @@ if __name__ == "__main__":
         purge_build_outputs(physical / "outputs")
         if sys.platform.startswith("linux"):
             overview(physical / "overview")
+        clean_terminal_reports(physical / "terminal")
         interactive_analyzer(physical / "browser")
         inventory(Path(tmp).resolve())
         slim(Path(tmp).resolve())

@@ -11,10 +11,10 @@ priv fn brew_label(keg: str) -> str {
 
 // A drop-in executable can occupy Mole's libexec layout. This is a
 // display hint only. Package changes still require a Sweep keg receipt.
-priv fn mole_install_label() -> str needs { std.sys.Process } {
+priv fn mole_install_label() -> str needs { Directory, std.sys.Process } {
     let binary = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => { return "Manual" }, }
     let parts = binary.split("/Cellar/mole/")
-    if parts.len() != 2 || !physical(parts[0]) { return "Manual" }
+    if parts.len() != 2 || !physical(parts[0]) || Directory.opt_prefix(parts[0]) != 1 { return "Manual" }
     let keg = parts[1].split("/")
     if keg.len() != 3 || keg[0].is_empty() || keg[1] != "libexec" || keg[2] != "mole" { return "Manual" }
     brew_label(keg[0])

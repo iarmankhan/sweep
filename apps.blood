@@ -647,7 +647,7 @@ priv fn live_leftover(base: str, app: AppListing, path: str) -> bool {
     leaf == id || leaf == "${id}.plist" || leaf == "${id}.savedstate" || leaf == "${id}.binarycookies"
 }
 
-priv struct TrashEntry { path: str, destination: str, kind: i32, stamp: Vec<u64> }
+priv struct TrashEntry { path: str, destination: str, kind: i32, stamp: Vec<u64>, unload: bool = false }
 
 priv fn trash_entry(path: str, bundle: bool, trash: u64, device: u64, rules: Vec<str>, destination: str = "") -> Option<TrashEntry> needs { Directory, Quarantine, std.sys.Stdio } {
     if !physical(path) || excluded(path, rules) { return .None }
@@ -770,11 +770,23 @@ priv fn uninstall_selection(report: Report, apps: Vec<AppListing>, chosen: Vec<u
             let code = validate_removal(base, mut batch[i], trash, target[0])?
             if code != 0 { return removal_failed(moved) }
         }
+        // Only a single, reversible uninstall can include a confirmed job.
+        // Leave the app in place if launchd refuses or the job has changed.
+        for item in batch[i].items {
+            if !item.unload { continue }
+            let app = batch[i].app
+            if !unmanaged_bundle(app.path) { return refuse("Cannot rule out Homebrew ownership. Nothing moved.") }
+            if !pinned(trash_path, target, 1) || !pinned(app.path, batch[i].items[0].stamp, 0) ||
+               app_agent_state(base, app, item, app.path, 1) != 1 {
+                return refuse("Cannot verify LaunchAgent removal. Nothing moved. Check the job and sign in again if needed.")
+            }
+            std.sys.Stdio.write_out("Unloaded ${terminal_path(item.path)}. If interrupted, restore moved items and sign in again to reload.\n")?
+        }
         for item in batch[i].items {
             if item.path.starts_with(join(base, "Library/LaunchAgents/")) {
                 let bundle = batch[i].items[0]
                 let moved_app = join(trash_path, bundle.destination)
-                if !pinned(moved_app, bundle.stamp, 0) || !inactive_app_agent(base, batch[i].app, item.path, moved_app) {
+                if !pinned(moved_app, bundle.stamp, 0) || app_agent_state(base, batch[i].app, item, moved_app) != 1 {
                     std.sys.Stdio.write_out("Kept  ${terminal_path(item.path)}\n")?
                     continue
                 }
@@ -815,10 +827,13 @@ priv fn review_removal(base: str, app: AppListing, move bundle: TrashEntry, owne
                         selected.push(with_data || row.disposable.contains(path))
                         continue
                     }
-                    if entry.kind == 1 && inactive_app_agent(base, app, path, app.path) &&
-                        Directory.app_unique(app.path, app.bundle_id) == 1 {
-                        pending = .Some(move entry)
-                        continue
+                    if entry.kind == 1 && Directory.app_unique(app.path, app.bundle_id) == 1 {
+                        let state = app_agent_state(base, app, entry, app.path)
+                        if state > 0 {
+                            entry.unload = state == 2
+                            pending = .Some(move entry)
+                            continue
+                        }
                     }
                 }
             }
@@ -842,7 +857,8 @@ priv fn review_removal(base: str, app: AppListing, move bundle: TrashEntry, owne
     for i in 0..plan.len() { if selected[i] { items.push(plan[i].clone()) } }
     if pending is .Some(entry) {
         if Directory.browse_prepare() != 1 { return .None }
-        if answer("Move inactive LaunchAgent ${terminal_path(entry.path)} to Trash too? Type yes > ")? == "yes" {
+        let action = if entry.unload { "Unload registered LaunchAgent and move" } else { "Move inactive LaunchAgent" }
+        if answer("${action} ${terminal_path(entry.path)} to Trash too? Type yes > ")? == "yes" {
             items.push(entry.clone())
         }
     }
@@ -867,6 +883,9 @@ priv fn validate_removal(base: str, mut removal: AppRemoval, trash: u64, device:
         if !state_owners(user_apps, 0, false, app.path, mut others, mut buf, mut budget) ||
            !state_owners("/Applications", 0, false, app.path, mut others, mut buf, mut budget) ||
            others.contains(folded(app.bundle_id)) || Directory.app_unique(app.path, app.bundle_id) != 1 {
+            for item in removal.items {
+                if item.unload { return refuse("Cannot establish unique LaunchAgent ownership. Nothing moved.") }
+            }
             std.sys.Stdio.write_out("Cannot establish unique ownership. Keeping all associated data.\n")?
             removal.items = [removal.items[0].clone()]
         }

@@ -124,8 +124,20 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, Direc
         if command.is_empty() || command == "help" || command == "version" { Directory.menu_state(0) }
     }
     if !opts.json && !opts.watch && command != "version" && command != "help" && !command.is_empty() && command != "completion" {
+        if command == "clean" && Directory.mole_alias() == 1 {
+            Directory.menu_state(3)
+            let result = try { run_command(command, mut opts)? } catch {
+                std.sys.IoError { .. } => { Directory.menu_state(5); return 1 },
+            }
+            Directory.menu_state(if result == 0 { 4 } else { 5 })
+            return result
+        }
         Directory.menu_state(2)
     }
+    run_command(command, mut opts)?
+}
+
+priv fn run_command(command: str, mut opts: Options) -> u8 needs { std.sys.Env, std.sys.Stdio, Directory, Quarantine, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     if command.is_empty() { return 0 }
     if command == "help" { return help("")? }
     if command == "purge" && opts.permanent && (!opts.yes || opts.paths || !opts.words.is_empty() || opts.json) {
